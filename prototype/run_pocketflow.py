@@ -110,7 +110,7 @@ def main() -> int:
     extraction = build_manifest(repo)
     manifest = extraction.manifest
     publish("manifest extracted", len(manifest["files"]) == 207,
-            f"{len(manifest['files'])} files, {len(extraction.authorable)} authorable")
+            f"{len(manifest['files'])} files, {len(extraction.authorable)} authorable, {manifest['manifest_hash']}")
     canonical_a = canonical_bytes({"b": 1, "a": {"d": 4, "c": 3}})
     canonical_b = canonical_bytes({"a": {"c": 3, "d": 4}, "b": 1})
     publish("canonical form is key-order independent", canonical_a == canonical_b,
@@ -124,7 +124,8 @@ def main() -> int:
     print("== Step 2: plan ==")
     plan = build_plan(extraction)
     publish("plan covers the worked-example scope", plan["stats"]["files"] == 9 and plan["stats"]["tasks"] == 14,
-            f"files={plan['stats']['files']} tasks={plan['stats']['tasks']} lines={plan['stats']['authorable_lines']}")
+            f"files={plan['stats']['files']} tasks={plan['stats']['tasks']} "
+            f"lines={plan['stats']['authorable_lines']} {plan['plan_id']}")
     publish("provisioning covers every non-authorable HEAD file",
             len(plan["provisioning"]) == 198,
             f"{len(plan['provisioning'])} provisioning entries")

@@ -195,7 +195,11 @@ def resolve_original_path(path: str, renames: list[RenameEvent]) -> tuple[str, l
 
 
 def commit_count_for_path(repo: str, path: str) -> int:
-    out = text(repo, "log", "--full-history", "--format=%H", "--", path)
+    # Default history simplification is what section 2.5 means by "commits
+    # touching the current path"; --full-history is reserved for add/delete and
+    # rename mining (2.7 pitfall 1).  The worked-example counts (nodes.py 20,
+    # utils/call_llm.py 13, ...) use this form.
+    out = text(repo, "log", "--format=%H", "--", path)
     return len([line for line in out.splitlines() if line.strip()])
 
 
