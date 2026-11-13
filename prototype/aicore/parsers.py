@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ast
 import json
+import posixpath
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -75,6 +77,8 @@ def syntax_ok(data: bytes, language: str, allow_container_closure: bool = False)
     """
     if not data:
         return True, {"synthetic_closure": False}
+    if language == CSS:
+        data = _css_parse_data(data)
     try:
         result = tree(language, data)
     except ValueError:
@@ -82,6 +86,20 @@ def syntax_ok(data: bytes, language: str, allow_container_closure: bool = False)
     ok = not result.root_node.has_error
     if ok:
         return True, {"synthetic_closure": False}
+    if allow_container_closure and language == HTML:
+        lower = data.lower()
+        suffix = b""
+        if lower.count(b"<style") > lower.count(b"</style"):
+            suffix += b"\n</style>\n"
+        if lower.count(b"<script") > lower.count(b"</script"):
+            suffix += b"\n</script>\n"
+        if b"<head" in lower and b"</head>" not in lower:
+            suffix += b"</head>\n"
+        suffix += b"</body>\n</html>\n"
+        result2 = tree(HTML, data + suffix)
+        if not result2.root_node.has_error:
+            return True, {"synthetic_closure": True, "suffix": suffix.decode("ascii")}
+        return False, {"reason": "parse_error", "suffix": suffix.decode("ascii")}
     if allow_container_closure and language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"}:
         opens = data.count(b"{") - data.count(b"}")
         closes = b"\n" + b"}\n" * max(0, opens)
@@ -327,16 +345,593 @@ def python_imports(data: bytes, path: str, files: set[str]) -> tuple[list[Import
     return imports, warnings
 
 
-def module_imports(language: str, data: bytes, path: str, files: set[str]) -> tuple[list[Import], list[str]]:
+def _string_value(node, data: bytes) -> str | None:
+    if node is None:
+        return None
+    if node.type in {"string", "template_string"}:
+        for child in node.named_children:
+            if child.type in {"string_fragment", "string_content"}:
+                return data[child.start_byte:child.end_byte].decode("utf-8", "replace")
+        return data[node.start_byte:node.end_byte].decode("utf-8", "replace").strip("'\"`")
+    return None
+
+
+# --------------------------------------------------------------------------
+# JavaScript / TypeScript / JSX
+
+
+JS_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".css", ".svg", ".png"]
+
+
+def _normalise_candidate(path: str) -> str | None:
+    path = posixpath.normpath(path.replace("\\", "/"))
+    if path == "." or path.startswith("../") or path.startswith("/"):
+        return None
+    return path
+
+
+def _alias_candidates(spec: str, aliases: list[tuple[str, str]]) -> list[str]:
+    out = []
+    for pattern, target in aliases:
+        if pattern.endswith("*") and spec.startswith(pattern[:-1]):
+            rest = spec[len(pattern) - 1:]
+            out.append(target.replace("*", rest) if "*" in target else target + rest)
+        elif pattern == spec:
+            out.append(target)
+    return out
+
+
+def resolve_js_path(spec: str, importer: str, files: set[str],
+                    aliases: list[tuple[str, str]] | None = None) -> str | None:
+    """Resolve a JS/TS specifier to a current HEAD path, or None.
+
+    Handles relative paths, tsconfig/jsconfig ``paths`` aliases, directory
+    ``index.*`` files and the common TypeScript habit of importing ``./x.js``
+    while the source is ``./x.ts``.
+    """
+    aliases = aliases or []
+    candidates: list[str] = []
+    if spec.startswith("."):
+        base = posixpath.dirname(importer)
+        candidate = _normalise_candidate(posixpath.join(base, spec))
+        if candidate:
+            candidates.append(candidate)
+    elif spec.startswith("/"):
+        candidate = _normalise_candidate(spec.lstrip("/"))
+        if candidate:
+            candidates.append(candidate)
+    else:
+        for alias in _alias_candidates(spec, aliases):
+            candidate = _normalise_candidate(alias)
+            if candidate:
+                candidates.append(candidate)
+        if not candidates:
+            return None
+
+    expanded: list[str] = []
+    for candidate in candidates:
+        expanded.append(candidate)
+        root, ext = posixpath.splitext(candidate)
+        if ext == ".js":
+            expanded.extend([root + ".ts", root + ".tsx"])
+        elif ext == ".jsx":
+            expanded.extend([root + ".tsx"])
+        if not ext:
+            expanded.extend(candidate + suffix for suffix in JS_EXTENSIONS)
+            expanded.extend(posixpath.join(candidate, "index" + suffix) for suffix in JS_EXTENSIONS)
+        elif ext not in set(JS_EXTENSIONS):
+            # A dot in a basename (time-stretch.worker) is not a file extension.
+            expanded.extend(candidate + suffix for suffix in JS_EXTENSIONS)
+        else:
+            expanded.append(posixpath.join(candidate, "index" + ext))
+    for candidate in expanded:
+        if candidate in files:
+            return candidate
+    return None
+
+
+def js_imports(data: bytes, path: str, files: set[str], language: str,
+               aliases: list[tuple[str, str]] | None = None) -> tuple[list[Import], list[str]]:
+    result = tree(language if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"} else JAVASCRIPT, data)
+    imports: list[Import] = []
+    warnings: list[str] = ["parse_error"] if result.root_node.has_error else []
+    seen: set[tuple[int, str, str]] = set()
+
+    def add(raw: str | None, line: int, kind: str, resolved_symbol: str | None = None):
+        if not raw:
+            return
+        key = (line, raw, kind)
+        if key in seen:
+            return
+        seen.add(key)
+        resolved = resolve_js_path(raw, path, files, aliases)
+        imports.append(Import(raw, kind, line, resolved, resolved_symbol, resolved is None))
+
+    def walk(node):
+        ntype = node.type
+        if ntype == "import_statement":
+            text = data[node.start_byte:node.end_byte]
+            source = node.child_by_field_name("source")
+            if source is None:
+                source = next((c for c in reversed(node.named_children) if c.type == "string"), None)
+            kind = "type-only" if re.match(rb"^\s*import\s+type\b", text) else "static"
+            has_clause = any(c.type == "import_clause" for c in node.named_children)
+            if not has_clause:
+                kind = "side-effect"
+            add(_string_value(source, data), node.start_point[0] + 1, kind)
+            return
+        if ntype == "export_statement":
+            source = node.child_by_field_name("source")
+            if source is not None:
+                text = data[node.start_byte:node.end_byte]
+                kind = "type-only" if re.match(rb"^\s*export\s+type\b", text) else "static"
+                add(_string_value(source, data), node.start_point[0] + 1, kind)
+            # Exported declarations can contain dynamic imports; continue.
+        if ntype == "call_expression":
+            fn = node.child_by_field_name("function")
+            args = node.child_by_field_name("arguments")
+            if fn is not None and args is not None:
+                fn_text = data[fn.start_byte:fn.end_byte].decode("utf-8", "replace").strip()
+                spec = None
+                if fn_text in {"require", "import"}:
+                    for child in args.named_children:
+                        if child.type in {"string", "template_string"}:
+                            spec = _string_value(child, data)
+                            break
+                    if spec is not None:
+                        add(spec, node.start_point[0] + 1, "require" if fn_text == "require" else "dynamic")
+        for child in node.named_children:
+            walk(child)
+
+    walk(result.root_node)
+    imports.sort(key=lambda i: (i.line, i.kind, i.raw))
+    return imports, warnings
+
+
+def _js_kind_for_value(value_node, name: str, language: str) -> str:
+    if name.startswith("use") and len(name) > 3 and name[3].isupper():
+        return "hook"
+    if value_node is not None and value_node.type in {
+        "arrow_function", "function_expression", "function", "generator_function",
+    }:
+        has_jsx = any(
+            child.type in {"jsx_element", "jsx_self_closing_element", "jsx_fragment"}
+            for child in _walk_named(value_node)
+        )
+        if name[:1].isupper() or has_jsx:
+            return "component"
+        return "function"
+    return "const"
+
+
+def _walk_named(node):
+    for child in node.named_children:
+        yield child
+        yield from _walk_named(child)
+
+
+def js_symbols(data: bytes, language: str) -> list[Symbol]:
+    result = tree(language if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"} else JAVASCRIPT, data)
+    symbols: list[Symbol] = []
+
+    def add(name: str, kind: str, node, parent: str | None, exported: bool):
+        if not name:
+            return
+        symbols.append(Symbol(
+            name=name,
+            kind=kind,
+            start_line=node.start_point[0] + 1,
+            end_line=node.end_point[0] + 1,
+            start_byte=node.start_byte,
+            end_byte=node.end_byte,
+            parent=parent,
+            exported=exported,
+        ))
+
+    def declaration(node, parent: str | None = None, exported: bool = True):
+        ntype = node.type
+        if ntype == "export_statement":
+            for child in node.named_children:
+                if child.type == "export_clause":
+                    continue
+                if child.type in {
+                    "function_declaration", "class_declaration", "lexical_declaration",
+                    "variable_declaration", "interface_declaration", "type_alias_declaration",
+                    "enum_declaration", "abstract_class_declaration", "ambient_declaration",
+                }:
+                    declaration(child, parent, exported=True)
+            return
+        if ntype in {"function_declaration", "generator_function_declaration"}:
+            name = data[node.child_by_field_name("name").start_byte:node.child_by_field_name("name").end_byte].decode("utf-8", "replace")
+            kind = "component" if name[:1].isupper() else ("hook" if name.startswith("use") and len(name) > 3 and name[3].isupper() else "function")
+            add(name, kind, node, parent, exported)
+            return
+        if ntype in {"class_declaration", "abstract_class_declaration"}:
+            name_node = node.child_by_field_name("name")
+            if name_node is None and node.named_children:
+                name_node = node.named_children[0]
+            name = data[name_node.start_byte:name_node.end_byte].decode("utf-8", "replace") if name_node else "class"
+            add(name, "class", node, parent, exported)
+            body = node.child_by_field_name("body")
+            if body is not None:
+                for child in body.named_children:
+                    if child.type == "method_definition":
+                        meth = child.child_by_field_name("name")
+                        if meth is not None:
+                            mname = data[meth.start_byte:meth.end_byte].decode("utf-8", "replace")
+                            add(mname, "method", child, name, False)
+            return
+        if ntype in {"lexical_declaration", "variable_declaration"}:
+            for child in node.named_children:
+                if child.type != "variable_declarator":
+                    continue
+                name_node = child.child_by_field_name("name")
+                value = child.child_by_field_name("value")
+                if name_node is None or name_node.type not in {"identifier", "type_identifier"}:
+                    continue
+                name = data[name_node.start_byte:name_node.end_byte].decode("utf-8", "replace")
+                if name in {"React", "ReactDOM"}:
+                    continue
+                add(name, _js_kind_for_value(value, name, language), child, parent, exported)
+            return
+        if ntype == "interface_declaration":
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                add(data[name_node.start_byte:name_node.end_byte].decode("utf-8", "replace"), "interface", node, parent, exported)
+            return
+        if ntype == "type_alias_declaration":
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                add(data[name_node.start_byte:name_node.end_byte].decode("utf-8", "replace"), "type", node, parent, exported)
+            return
+        if ntype == "enum_declaration":
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                add(data[name_node.start_byte:name_node.end_byte].decode("utf-8", "replace"), "enum", node, parent, exported)
+            return
+        if ntype == "ambient_declaration":
+            for child in node.named_children:
+                declaration(child, parent, exported)
+
+    for child in result.root_node.named_children:
+        declaration(child)
+        if child.type not in {
+            "import_statement", "export_statement", "comment",
+            "function_declaration", "generator_function_declaration",
+            "class_declaration", "abstract_class_declaration",
+            "lexical_declaration", "variable_declaration",
+            "interface_declaration", "type_alias_declaration", "enum_declaration",
+            "ambient_declaration",
+        }:
+            text = data[child.start_byte:min(child.end_byte, child.start_byte + 60)].decode("utf-8", "replace")
+            name = re.sub(r"\s+", " ", text).strip()[:50] or child.type
+            add(name, "module", child, None, True)
+    symbols.sort(key=lambda s: (s.start_byte, s.end_byte, s.name))
+    return symbols
+
+
+# --------------------------------------------------------------------------
+# CSS and HTML
+
+
+def css_symbols(data: bytes) -> list[Symbol]:
+    result = tree(CSS, data)
+    symbols: list[Symbol] = []
+    for child in result.root_node.named_children:
+        if child.type in {"rule_set", "at_rule", "keyframes_statement", "import_statement"}:
+            head = data[child.start_byte:min(child.end_byte, child.start_byte + 160)].decode("utf-8", "replace")
+            name = head.split("{", 1)[0].strip().replace("\n", " ")[:120] or child.type
+            kind = "css-keyframes" if child.type == "keyframes_statement" or "@keyframes" in head else "css-rule"
+            symbols.append(Symbol(
+                name=name, kind=kind,
+                start_line=child.start_point[0] + 1,
+                end_line=child.end_point[0] + 1,
+                start_byte=child.start_byte,
+                end_byte=child.end_byte,
+                parent=None,
+                exported=True,
+            ))
+    return symbols
+
+
+def css_imports(data: bytes, path: str, files: set[str]) -> tuple[list[Import], list[str]]:
+    text = data.decode("utf-8", "replace")
+    imports: list[Import] = []
+    for match in re.finditer(r"@import\s+(?:url\()?['\"]([^'\"]+)['\"]", text):
+        spec = match.group(1)
+        line = text[: match.start()].count("\n") + 1
+        resolved = _resolve_asset(spec, path, files)
+        imports.append(Import(spec, "style", line, resolved, None, resolved is None))
+    for match in re.finditer(r"url\(\s*['\"]?([^)'\"\s]+)['\"]?\s*\)", text):
+        spec = match.group(1)
+        if spec.startswith(("data:", "http:", "https:", "#")):
+            continue
+        line = text[: match.start()].count("\n") + 1
+        resolved = _resolve_asset(spec, path, files)
+        imports.append(Import(spec, "asset", line, resolved, None, resolved is None))
+    imports.sort(key=lambda i: (i.line, i.kind, i.raw))
+    return imports, []
+
+
+def _resolve_asset(spec: str, importer: str, files: set[str]) -> str | None:
+    if spec.startswith(("http:", "https:", "//", "data:", "#")):
+        return None
+    base = posixpath.dirname(importer)
+    if spec.startswith("/"):
+        candidate = posixpath.normpath(spec.lstrip("/"))
+    else:
+        candidate = posixpath.normpath(posixpath.join(base, spec))
+    if candidate.startswith("../") or candidate.startswith("/"):
+        return None
+    if candidate in files:
+        return candidate
+    for suffix in ("", ".css", ".js", ".svg", ".png", ".woff2", ".woff"):
+        if candidate + suffix in files:
+            return candidate + suffix
+    return None
+
+
+def html_imports(data: bytes, path: str, files: set[str]) -> tuple[list[Import], list[str]]:
+    text = data.decode("utf-8", "replace")
+    imports: list[Import] = []
+    for match in re.finditer(r"<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*['\"]([^'\"]+)['\"]", text, re.I):
+        spec = match.group(1)
+        if spec.startswith(("http:", "https:", "//", "data:", "#")):
+            continue
+        line = text[: match.start()].count("\n") + 1
+        resolved = _resolve_asset(spec, path, files)
+        imports.append(Import(spec, "asset", line, resolved, None, resolved is None))
+    imports.sort(key=lambda i: (i.line, i.kind, i.raw))
+    return imports, []
+
+
+def html_symbols(data: bytes) -> list[Symbol]:
+    result = tree(HTML, data)
+    symbols: list[Symbol] = []
+
+    def tag_name(node) -> str:
+        for child in node.children:
+            if child.type == "tag_name":
+                return data[child.start_byte:child.end_byte].decode("utf-8", "replace")
+        return "element"
+
+    def walk(node):
+        for child in node.named_children:
+            if child.type == "element":
+                name = tag_name(child)
+                if name in {"html", "head", "body"} and child.start_point[0] == 0:
+                    walk(child)
+                    continue
+                symbols.append(Symbol(name=name, kind="html-element",
+                                      start_line=child.start_point[0] + 1,
+                                      end_line=child.end_point[0] + 1,
+                                      start_byte=child.start_byte, end_byte=child.end_byte,
+                                      parent=None, exported=True))
+                walk(child)
+            elif child.type in {"script_element", "style_element"}:
+                name = "script" if child.type == "script_element" else "style"
+                symbols.append(Symbol(name=name, kind="html-element",
+                                      start_line=child.start_point[0] + 1,
+                                      end_line=child.end_point[0] + 1,
+                                      start_byte=child.start_byte, end_byte=child.end_byte,
+                                      parent=None, exported=True))
+                raw = next((c for c in child.named_children if c.type == "raw_text"), None)
+                if raw is not None and raw.end_byte > raw.start_byte:
+                    inner = data[raw.start_byte:raw.end_byte]
+                    inner_symbols = js_symbols(inner, JAVASCRIPT) if name == "script" else css_symbols(inner)
+                    for sym in inner_symbols:
+                        symbols.append(Symbol(
+                            name=sym.name, kind=sym.kind,
+                            start_line=raw.start_point[0] + sym.start_line,
+                            end_line=raw.start_point[0] + sym.end_line,
+                            start_byte=raw.start_byte + sym.start_byte,
+                            end_byte=raw.start_byte + sym.end_byte,
+                            parent=name, exported=sym.exported,
+                        ))
+            else:
+                walk(child)
+
+    walk(result.root_node)
+    symbols.sort(key=lambda s: (s.start_byte, s.end_byte, s.name))
+    return symbols
+
+
+# --------------------------------------------------------------------------
+# Syntax and AST-normalised comparison
+
+
+def _css_parse_data(data: bytes) -> bytes:
+    """Make Tailwind at-rules parseable without changing byte positions.
+
+    tree-sitter-css 0.25 does not know ``@config`` (same length as
+    ``@import``) and errors on it.  Replacing the keyword keeps offsets, line
+    numbers and the directive value, so AST comparison still checks the value.
+    """
+    return data.replace(b"@config", b"@import")
+
+
+def _close_braces(data: bytes) -> bytes:
+    opens = data.count(b"{") - data.count(b"}")
+    return data + b"\n" + b"}\n" * max(0, opens)
+
+
+def _node_text(data: bytes, node) -> str:
+    return data[node.start_byte:node.end_byte].decode("utf-8", "replace")
+
+
+LEAF_TEXT_TYPES = {
+    "identifier", "property_identifier", "type_identifier", "shorthand_property_identifier",
+    "shorthand_property_identifier_pattern", "private_property_identifier", "statement_identifier",
+    "number", "number_literal", "integer", "float", "predefined_type", "regex_pattern",
+    "jsx_identifier", "tag_name", "attribute_name", "namespace_name", "function_name",
+    "property_name", "class_name", "string_fragment", "string_content", "escape_sequence",
+    "unit", "keyframes_name", "css_property_name",
+}
+
+
+def _canonical_node(language: str, data: bytes, node):
+    ntype = node.type
+    if ntype in {"comment", "html_comment", "line_comment", "block_comment"}:
+        return None
+    if ntype in {"parenthesized_expression"} and len(node.named_children) == 1:
+        return _canonical_node(language, data, node.named_children[0])
+    if ntype == "string":
+        value = _string_value(node, data)
+        return ("string", value if value is not None else _node_text(data, node))
+    if ntype == "template_string":
+        return ("template_string", tuple(_canonical_node(language, data, c) for c in node.named_children if c.type != "comment"))
+    if ntype in {"jsx_text", "text"}:
+        value = re.sub(r"\s+", " ", _node_text(data, node)).strip()
+        if not value:
+            return None
+        return ("text", value)
+    if ntype == "attribute":
+        name = next((c for c in node.named_children if c.type == "attribute_name"), None)
+        value = next((c for c in node.named_children if c.type in {"quoted_attribute_value", "attribute_value"}), None)
+        name_text = _node_text(data, name) if name is not None else ""
+        value_text = _node_text(data, value).strip("'\"") if value is not None else ""
+        return ("attribute", name_text, value_text)
+    if ntype == "element":
+        start = next((c for c in node.named_children if c.type == "start_tag"), None)
+        tag = ""
+        attrs = []
+        if start is not None:
+            for c in start.named_children:
+                if c.type == "tag_name":
+                    tag = _node_text(data, c)
+                elif c.type == "attribute":
+                    attrs.append(_canonical_node(language, data, c))
+        attrs.sort()
+        children = tuple(x for x in (_canonical_node(language, data, c) for c in node.named_children
+                                     if c.type not in {"start_tag", "end_tag"}) if x is not None)
+        return ("element", tag, tuple(attrs), children)
+    if len(node.named_children) == 0:
+        if ntype in LEAF_TEXT_TYPES:
+            return (ntype, _node_text(data, node))
+        if ntype in {"string_value"}:
+            return ("string", _node_text(data, node).strip("'\""))
+        return (ntype,)
+    children = tuple(
+        x for x in (_canonical_node(language, data, c) for c in node.named_children
+                    if c.type not in {"comment", "html_comment", "line_comment", "block_comment"})
+        if x is not None
+    )
+    return (ntype, children)
+
+
+def canonical_ast(language: str, data: bytes, allow_container_closure: bool = False):
+    if language == CSS:
+        data = _css_parse_data(data)
+    if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"} and allow_container_closure:
+        try:
+            if tree(language, data).root_node.has_error:
+                data = _close_braces(data)
+        except Exception:
+            data = _close_braces(data)
+    try:
+        result = tree(language, data)
+    except ValueError:
+        return None
+    if result.root_node.has_error:
+        return None
+    return _canonical_node(language, data, result.root_node)
+
+
+def ast_equal(language: str, actual: bytes, expected: bytes,
+              allow_container_closure: bool = False) -> bool:
+    if language == PYTHON:
+        return python_ast_equal(actual, expected)
+    left = canonical_ast(language, actual, allow_container_closure)
+    right = canonical_ast(language, expected, allow_container_closure)
+    return left is not None and left == right
+
+
+def module_imports(language: str, data: bytes, path: str, files: set[str],
+                   aliases: list[tuple[str, str]] | None = None) -> tuple[list[Import], list[str]]:
     if language == PYTHON:
         return python_imports(data, path, files)
+    if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"}:
+        return js_imports(data, path, files, language, aliases)
+    if language == CSS:
+        return css_imports(data, path, files)
+    if language == HTML:
+        return html_imports(data, path, files)
     return [], []
 
 
 def module_symbols(language: str, data: bytes) -> list[Symbol]:
     if language == PYTHON:
         return python_symbols(data)
+    if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"}:
+        return js_symbols(data, language)
+    if language == CSS:
+        return css_symbols(data)
+    if language == HTML:
+        return html_symbols(data)
     return []
+
+
+def _strip_jsonc(text: str) -> str:
+    """Remove // and /* */ comments outside strings, plus trailing commas."""
+    out: list[str] = []
+    i = 0
+    in_string = False
+    quote = ""
+    while i < len(text):
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < len(text):
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                in_string = False
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            in_string = True
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < len(text) and text[i + 1] == "/":
+            while i < len(text) and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < len(text) and text[i + 1] == "*":
+            i += 2
+            while i + 1 < len(text) and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    stripped = "".join(out)
+    return re.sub(r",(\s*[}\]])", r"\1", stripped)
+
+
+def module_aliases(language: str, data: bytes) -> list[tuple[str, str]]:
+    if language not in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"}:
+        return []
+    text = _strip_jsonc(data.decode("utf-8", "replace"))
+    try:
+        config = json.loads(text)
+    except ValueError:
+        return []
+    options = config.get("compilerOptions") or {}
+    base = options.get("baseUrl") or "."
+    paths = options.get("paths") or {}
+    aliases = []
+    for pattern, targets in paths.items():
+        if not isinstance(targets, list) or not targets:
+            continue
+        target = str(targets[0])
+        combined = posixpath.normpath(posixpath.join(base, target))
+        aliases.append((pattern, combined))
+    return aliases
 
 
 def check_syntax(language: str, data: bytes, allow_container_closure: bool = False) -> dict:

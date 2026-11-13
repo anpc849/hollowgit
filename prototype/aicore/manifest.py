@@ -179,7 +179,7 @@ def _growth(lines: int, birth_added: int, commit_count: int, cls: str) -> str:
     return "incremental"
 
 
-def build_manifest(repo: str) -> Extraction:
+def build_manifest(repo: str, include_docs: set[str] | None = None) -> Extraction:
     head = gitio.head_sha(repo)
     entries = gitio.ls_tree(repo, head)
     paths = {e.path for e in entries}
@@ -194,6 +194,13 @@ def build_manifest(repo: str) -> Extraction:
     authorable: list[str] = []
     warnings: list[dict] = []
 
+    aliases: list[tuple[str, str]] = []
+    for config_path in ("tsconfig.json", "jsconfig.json"):
+        config_entry = next((e for e in entries if e.path == config_path), None)
+        if config_entry is not None:
+            config_data = gitio.blob(repo, config_entry.oid)
+            aliases.extend(parsers.module_aliases("typescript", config_data))
+
     for entry in entries:
         data = gitio.blob(repo, entry.oid)
         blobs[entry.path] = data
@@ -205,7 +212,7 @@ def build_manifest(repo: str) -> Extraction:
         excluded = classify.excluded_reason(cls, entry.path, data)
         is_authorable = (
             excluded is None
-            and classify.path_is_authorable(entry.path, cls, role_name)
+            and classify.path_is_authorable(entry.path, cls, role_name, include_docs)
             and not binary
             and lang not in {"binary", "unknown"}
         )
@@ -216,18 +223,15 @@ def build_manifest(repo: str) -> Extraction:
         symbols: list[parsers.Symbol] = []
         parser_info = None
         if cls == "source" and lang in {parsers.PYTHON, parsers.JAVASCRIPT, parsers.TYPESCRIPT, parsers.TSX, "jsx", parsers.HTML, parsers.CSS}:
-            imports, parse_warnings = parsers.module_imports(lang, data, entry.path, paths)
+            imports, parse_warnings = parsers.module_imports(lang, data, entry.path, paths, aliases)
             symbols = parsers.module_symbols(lang, data)
-            parse_result = parsers.tree(lang, data) if data else None
-            errors = len([1 for _ in []])
-            if parse_result is not None and parse_result.root_node.has_error:
-                errors = 1
+            syntax_meta = parsers.check_syntax(lang, data)
             parser_info = {
                 "name": f"tree-sitter-{lang}",
                 "version": "installed",
                 "mode": "tree-sitter",
                 "coverage": "syntax",
-                "errors": errors,
+                "errors": 0 if syntax_meta.get("ok") else 1,
             }
             for code in parse_warnings:
                 warnings.append({"code": code, "path": entry.path, "message": "parser reported an error"})
