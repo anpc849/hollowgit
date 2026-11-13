@@ -538,6 +538,38 @@ This is recorded as 10.3 decision 6. The old open question was removed and the
 remaining questions were renumbered. Manifest verification against GitHub (2.9
 Layer 3) is unchanged: that is verification of manifest claims, not of excerpts.
 
+## Visualiser
+
+```bash
+prototype/.venv-hollowgit-proto/bin/python -I prototype/visualize.py \
+    [--variant good|notests|failing|hanging] [--open-path-only]
+```
+
+It builds the selected deterministic sample repo in an OS temp directory, runs
+manifest -> plan -> validators, writes one self-contained static page to
+`prototype/out/<variant>.html` (git-ignored), prints the absolute path, and deletes
+the temp repo. `--open-path-only` prints only the path.
+
+The page embeds the plan data and every task's source bytes as JSON. It shows the
+header (repo, HEAD, hashes, versions, counts, warnings, validator issues); tasks in
+plan order grouped by phase, expandable with dependencies, checks, milestone and
+teaching fields; the task's target slice and expected partial file with the new lines
+highlighted; an inline SVG file/import graph coloured by phase with cycle/cut
+markers; a first-add history timeline with growth and commit groups; provisioning and
+milestones; and a pure-JS learner simulator that grows a workspace tree and shows
+locked/unlocked/passed tasks. It reads only the embedded JSON: no external assets,
+network calls or URL literals.
+
+Verified on all four variants (good 7 tasks, notests 5, failing 7, hanging 7). A
+Python `html.parser` check loads the embedded JSON, compares every target slice and
+expected partial byte-for-byte with the manifest git blob, and confirms zero
+`http://` / `https://` literals. The page script passes `node --check` and executes
+in a small Node DOM stub, including three simulator steps. No headless browser is
+installed on this machine, so no screenshot or real rendered-layout check was made.
+Limitations: the simulator replays the validated order without checking code;
+milestones are displayed, not executed; and sample repos inherit the prototype's
+hardcoded manifest repo identity (`The-Pocket/PocketFlow-...`).
+
 ## Limitations and unverified items
 
 - `history_trust` is `"unverified"`: no GitHub sampling/token was used, so ordering
@@ -561,6 +593,7 @@ Layer 3) is unchanged: that is verification of manifest claims, not of excerpts.
 
 New on `proto/milestones`: `prototype/aicore/milestones.py`,
 `prototype/sample_repo/build_sample.py`, `prototype/run_milestones.py`.
+The visualiser adds `prototype/visualize.py`; its output is ignored under `prototype/out/`.
 Earlier JS/TS work added `prototype/aicore/{negatives,runner}.py`,
 `prototype/run_gitdiagram.py`, `prototype/run_codeflow.py`, plus the JS/TS/CSS/HTML
 extractor/splitter changes.
