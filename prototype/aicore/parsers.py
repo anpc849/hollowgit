@@ -783,26 +783,170 @@ def _normalise_python_string(value: str) -> str:
         return inner
 
 
-def _directive_comment(text: str, language: str) -> bool:
-    """True for a tooling directive, not for prose that mentions a tool."""
-    body = text.strip()
-    if body.startswith("#!"):
+DIRECTIVE_LANGUAGES = {PYTHON, JAVASCRIPT, TYPESCRIPT, TSX, "jsx"}
+
+
+def _normalise_directive_text(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _normalise_anchor_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip())
+
+
+def _comment_only_line(line: str, language: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
         return True
     if language == PYTHON:
-        body = body.lstrip("#").strip()
-        return re.match(
-            r"^(type:|noqa\b|pyright:|pylint:|mypy:|fmt:|isort:|pragma:|"
-            r"coding[:=]|-\*- coding)",
-            body,
-        ) is not None
-    body = re.sub(r"^/\*+", "", body)
-    body = re.sub(r"\*+/$", "", body).strip()
-    body = re.sub(r"^//+", "", body).strip().lstrip("*").strip()
-    return re.match(
-        r"^(@ts-(check|ignore|expect-error|nocheck)\b|eslint-(disable|enable)\b|"
-        r"prettier-ignore\b|istanbul\s+ignore\b|@flow\b|global\s|exported\s)",
-        body,
-    ) is not None
+        return stripped.startswith("#")
+    return stripped.startswith(("//", "/*", "*", "*/"))
+
+
+def _anchor_code_text(line: str, language: str) -> str:
+    """Code on a line with comments removed, so comment prose never anchors."""
+    if language == PYTHON:
+        return _normalise_anchor_text(line.split("#", 1)[0])
+    text = re.sub(r"/\*.*?\*/", "", line).split("//", 1)[0]
+    return _normalise_anchor_text(text)
+
+
+def _directive_anchor(lines: list[str], start_line: int, end_line: int,
+                      before_text: str, after_text: str, language: str) -> str:
+    """Anchor a directive to the code it applies to, not to an absolute line.
+
+    Ordinary comments can be inserted or removed without moving the anchor, so
+    deleting an ordinary comment never changes the directive sequence.
+    """
+    if before_text.strip():
+        text = _anchor_code_text(before_text, language)
+        if text:
+            return "inline:" + text
+    if after_text.strip():
+        text = _anchor_code_text(after_text, language)
+        if text:
+            return "inline:" + text
+    for line in lines[end_line:]:
+        if _comment_only_line(line, language):
+            continue
+        text = _anchor_code_text(line, language)
+        if text:
+            return "before:" + text
+    for line in reversed(lines[: start_line - 1]):
+        if _comment_only_line(line, language):
+            continue
+        text = _anchor_code_text(line, language)
+        if text:
+            return "after:" + text
+    return "file"
+
+
+def _directive_kind(text: str, language: str, line: int) -> str | None:
+    """Return the spec directive kind, or None for an ordinary comment."""
+    stripped = text.strip()
+    if language == PYTHON:
+        if line == 1 and stripped.startswith("#!"):
+            return "shebang"
+        if line <= 2 and re.search(r"coding[:=]", stripped):
+            return "encoding"
+        body = stripped.lstrip("#").strip()
+        if re.match(r"^(type:|noqa\b|pylint:|pyright:|mypy:|fmt:|isort:|pragma\b)", body):
+            return "python-line"
+        return None
+    if stripped.startswith("//"):
+        body = stripped[2:].lstrip()
+        if body.startswith("@ts-") or re.match(
+            r"^(eslint-(disable|enable)\b|prettier-ignore\b|@jsx\b)", body,
+        ):
+            return "js-line"
+        return None
+    if stripped.startswith("/*"):
+        if re.match(r"^/\*\*\s*@jsx\b", stripped):
+            return "js-block"
+        if re.match(
+            r"^/\*+\s*(eslint-(disable|enable)\b|prettier-ignore\b|istanbul\s+ignore\b)",
+            stripped,
+        ):
+            return "js-block"
+    return None
+
+
+def _directive_comment(text: str, language: str, line: int = 1) -> bool:
+    """Backward-compatible predicate used by token streams."""
+    return _directive_kind(text, language, line) is not None
+
+
+def directives(language: str, data: bytes) -> list[dict]:
+    """Directive comments in source order, with text and a code anchor."""
+    if language == PYTHON:
+        return _python_directives(data)
+    if language in DIRECTIVE_LANGUAGES:
+        return _tree_directives(language, data)
+    return []
+
+
+def _python_directives(data: bytes) -> list[dict]:
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    found: list[dict] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type != tokenize.COMMENT:
+                continue
+            line_no = tok.start[0]
+            kind = _directive_kind(tok.string, PYTHON, line_no)
+            if kind is None:
+                continue
+            before = lines[line_no - 1][: tok.start[1]] if line_no <= len(lines) else ""
+            anchor = "header" if kind in {"shebang", "encoding"} else _directive_anchor(
+                lines, line_no, line_no, before, "", PYTHON,
+            )
+            found.append({
+                "kind": kind,
+                "text": _normalise_directive_text(tok.string),
+                "anchor": anchor,
+                "line": line_no,
+            })
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return found
+
+
+def _tree_directives(language: str, data: bytes) -> list[dict]:
+    result = tree(language, data)
+    raw_lines = data.split(b"\n")
+    lines = [line.decode("utf-8", "replace").rstrip("\r") for line in raw_lines]
+    found: list[dict] = []
+
+    def walk(node):
+        if node.type in {"comment", "html_comment", "line_comment", "block_comment"}:
+            text = data[node.start_byte:node.end_byte].decode("utf-8", "replace")
+            start_line = node.start_point[0] + 1
+            end_line = node.end_point[0] + 1
+            kind = _directive_kind(text, language, start_line)
+            if kind is None:
+                return
+            start_col = node.start_point[1]
+            end_col = node.end_point[1]
+            before = raw_lines[start_line - 1][:start_col].decode("utf-8", "replace") if start_line <= len(raw_lines) else ""
+            after = raw_lines[end_line - 1][end_col:].decode("utf-8", "replace") if end_line <= len(raw_lines) else ""
+            anchor = _directive_anchor(lines, start_line, end_line, before, after, language)
+            found.append({
+                "kind": kind,
+                "text": _normalise_directive_text(text),
+                "anchor": anchor,
+                "line": start_line,
+            })
+            return
+        for child in node.children:
+            walk(child)
+
+    walk(result.root_node)
+    return found
+
+
+def directive_signature(items: list[dict]) -> tuple:
+    return tuple((item.get("kind"), item.get("text"), item.get("anchor")) for item in items)
 
 
 def python_token_stream(data: bytes) -> list[tuple[str, str]]:
@@ -819,8 +963,8 @@ def python_token_stream(data: bytes) -> list[tuple[str, str]]:
             if tok.type in {tokenize.NEWLINE, tokenize.NL, tokenize.ENDMARKER, tokenize.ENCODING}:
                 continue
             if tok.type == tokenize.COMMENT:
-                if _directive_comment(tok.string, PYTHON):
-                    stream.append(("DIRECTIVE", tok.string.strip()))
+                if _directive_comment(tok.string, PYTHON, tok.start[0]):
+                    stream.append(("DIRECTIVE", _normalise_directive_text(tok.string)))
                 continue
             if tok.type == tokenize.INDENT:
                 stream.append(("INDENT", ""))
@@ -873,8 +1017,8 @@ def cst_token_stream(language: str, data: bytes) -> list[tuple[str, str]]:
     def walk(node, in_for: bool = False):
         if node.type in {"comment", "html_comment", "line_comment", "block_comment"}:
             text = data[node.start_byte:node.end_byte].decode("utf-8", "replace")
-            if _directive_comment(text, language):
-                stream.append(("DIRECTIVE", text.strip()))
+            if _directive_comment(text, language, node.start_point[0] + 1):
+                stream.append(("DIRECTIVE", _normalise_directive_text(text)))
             return
         if node.type == "string":
             stream.append(("STRING", _string_value(node, data) or ""))

@@ -99,7 +99,7 @@ worked-example counts use the default-log definition (2.5).
 | 4.7 concatenation | byte partition, slice hashes, prefix hashes, `create` then `append` | ✅ |
 | 5 plan schema | envelope, phases, tasks, `depends_on`/`unlocks`, `source_ref`, checks, provisioning, stats | ✅ (optional `evidence` omitted) |
 | 6.1–6.2 validators | schema-ish, hashes, order, DAG, phases, coverage, cuts, provisioning, teaching ranges, Python hard forward refs | ✅ |
-| 6.3 code match | AST+closure (default) and token-stream modes; Python CPython `ast`/tokenize; JS/TS/TSX/CSS canonical tree-sitter/tokens; comments/whitespace ignored, strings/import order kept | ✅ both modes; HTML exact text exception |
+| 6.3 code match | AST+closure (default), token-stream modes and separate `directive_match` (kind/text/anchor); Python CPython `ast`/tokenize; JS/TS/TSX/CSS canonical tree-sitter/tokens; ordinary comments/whitespace ignored, strings/import order kept | ✅ both modes; HTML exact text exception |
 | 6.4 parser provenance | tree-sitter parser metadata is retained for ordering/confidence, not used as a pass gate | ✅ |
 | 8 milestones | unittest detection, placement and consent-gated execution; no-tests repos have no milestones | ✅ |
 | 9 worked example | 14 tasks and all task IDs exactly match 9.4; `nodes.py` cuts 1–83…753–880 match 9.6 | ✅ |
@@ -537,6 +537,44 @@ All spec text that said the server fetches source from GitHub for teaching now s
 This is recorded as 10.3 decision 6. The old open question was removed and the
 remaining questions were renumbered. Manifest verification against GitHub (2.9
 Layer 3) is unchanged: that is verification of manifest claims, not of excerpts.
+
+## Directive-comment check
+
+Implemented in both AST and token modes. `parsers.directives` returns each directive's
+kind, normalised text, source line and a code anchor. `plan.py` emits
+`directive_match` for every task prefix that contains a directive; `validate.py`
+compares kind, text and anchor in order and returns `DIRECTIVE_MISMATCH` on any
+missing, extra, altered or moved directive. Ordinary comments remain ignored: the
+anchor is the code before an inline directive, otherwise the next code line (or the
+previous one at EOF), so deleting or changing an ordinary comment does not change
+the sequence. The anchor is `header` for shebangs and encoding cookies. Text is
+normalised for CRLF and outer whitespace; internal spacing is exact.
+
+Supported kinds: Python `# type:`, `# noqa`, `# pylint:`, `# fmt:`, `# isort:`,
+`# pragma`, shebang and encoding cookie (plus `# pyright:`/`# mypy:` retained from
+the earlier token helper), and JS/TS/JSX/TSX `// @ts-`, `// eslint-disable|enable`,
+`// prettier-ignore`, `// @jsx`, `/* eslint-disable|enable`, `/* prettier-ignore`,
+`/* istanbul ignore`, `/** @jsx`. The broad `// eslint-` and `/* prettier-` patterns
+from the earlier helper were narrowed to actual disable/enable and prettier-ignore
+forms, because gitdiagram has a prose comment beginning `eslint-plugin-...`; that
+prose is correctly ordinary. HTML/CSS directives are out of scope per the spec.
+
+Tests are in `prototype/aicore/negatives.py` and run from both `run_pocketflow.py`
+and the generic runner used by gitdiagram/codeflow. There are 14 synthetic Python/JS
+cases: remove/alter/add/move a directive, remove a shebang, and remove/change an
+ordinary comment, including an inline comment (accepted). Real directive tasks
+are also mutated per language.
+Counts: PocketFlow 0 directives/0 tasks; codeflow 0/0; gitdiagram 8 directives in
+7 files and 7 tasks; the `good` sample has 2 directives in 1 file/1 task. Gitdiagram
+JavaScript and TSX remove/alter/add tests all reject; ordinary-comment changes pass.
+
+All four runners PASS after the change. `compare_modes.py` also PASSes with 0 false
+accepts and 0 false rejects. The sample's directive lines are marked in the
+visualiser with a `D` line marker and a directive badge; all four visualiser variants
+were regenerated. Limits: the anchor is line-text based rather than a full statement
+identity, so two identical adjacent code lines could make a move indistinguishable;
+HTML/CSS directives are not checked; `# pyright:`/`# mypy:` are an intentional
+deviation from the requested list, kept for compatibility with token mode.
 
 ## Visualiser
 

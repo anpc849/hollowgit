@@ -818,6 +818,12 @@ def _checks_for(path: str, entry: dict, fp: FilePlan, data: bytes, final: bool,
                 "expected_prefix_sha256": sha256_hex(data[:fp.end_byte]),
                 "encoding": "utf-8",
             })
+        expected_directives = parsers.directives(language, data[:fp.end_byte])
+        if expected_directives:
+            checks.append({
+                "type": "directive_match", "path": path,
+                "expected": expected_directives,
+            })
     else:
         checks.append({
             "type": "text_match", "path": path,

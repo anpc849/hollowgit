@@ -30,7 +30,11 @@ A tiny sample project used only by the aicore milestone prototype.
 """,
     "sampletool/__init__.py": """\"\"\"Tiny sample package.\"\"\"
 """,
-    "sampletool/util.py": """def add(left, right):
+    "sampletool/util.py": """# type: ignore
+# noqa: E501
+
+
+def add(left, right):
     \"\"\"Return the sum of two numbers.\"\"\"
     return left + right
 

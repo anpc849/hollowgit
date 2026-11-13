@@ -25,6 +25,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from aicore import parsers  # noqa: E402
 from aicore.manifest import build_manifest  # noqa: E402
 from aicore.plan import build_plan  # noqa: E402
 from aicore.validate import validate_plan  # noqa: E402
@@ -212,6 +213,10 @@ def build_payload(repo: str, variant: str) -> dict:
                 "highlightEnd": ref.get("end_line", 1),
                 "expectedLines": _text(blob[:ref.get("end_byte", 0)]).count("\n")
                 + (1 if blob[:ref.get("end_byte", 0)] and not blob[:ref.get("end_byte", 0)].endswith(b"\n") else 0),
+                "directives": parsers.directives(
+                    next(f for f in extraction.manifest["files"] if f["path"] == path)["language"],
+                    blob[:ref.get("end_byte", 0)],
+                ),
             })
         tasks.append({
             "id": task["id"],
@@ -479,6 +484,7 @@ header.hero { padding: 20px; margin-bottom: 14px; }
 .code-table td.src { padding: 0 10px; white-space: pre; tab-size: 4; }
 .code-table tr.hl td { background: var(--code-hl); }
 .code-table tr.hl td.ln { color: #c8d7f5; }
+.code-table tr.directive td.ln { color: #fbbf24; font-weight: 700; }
 .empty { padding: 12px 16px; color: var(--muted); font-style: italic; }
 .teaching { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; padding: 0 16px 16px; }
 .teach-box { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; }
@@ -820,12 +826,15 @@ function renderTaskDetail(task) {
   });
 }
 
-function codeTable(lines, firstLine, highlightStart, highlightEnd) {
+function codeTable(lines, firstLine, highlightStart, highlightEnd, directiveLines) {
+  const directives = directiveLines || new Set();
   const rows = lines.map((line, index) => {
     const number = firstLine + index;
     const highlight = highlightStart != null && highlightEnd != null &&
       number >= highlightStart && number <= highlightEnd;
-    return `<tr${highlight ? ' class="hl"' : ""}><td class="ln">${number}</td><td class="src">${esc(line) || " "}</td></tr>`;
+    const directive = directives.has(number);
+    const classes = [highlight ? "hl" : "", directive ? "directive" : ""].filter(Boolean).join(" ");
+    return `<tr${classes ? ` class="${classes}"` : ""}><td class="ln"${directive ? ' title="directive comment"' : ""}>${number}${directive ? " D" : ""}</td><td class="src">${esc(line) || " "}</td></tr>`;
   }).join("");
   return `<table class="code-table"><tbody>${rows || `<tr><td class="ln">—</td><td class="src muted">(empty file)</td></tr>`}</tbody></table>`;
 }
@@ -838,14 +847,20 @@ function renderCode(task) {
     grid.style.padding = "0";
     const targetLines = splitLines(target.targetCode);
     const expectedLines = splitLines(target.expectedCode);
+    const directiveLines = new Set((target.directives || []).map(item => item.line));
+    const targetDirectiveLines = new Set([...directiveLines].filter(
+      line => line >= (target.startLine || 1) && line <= (target.endLine || 0)));
+    const badge = count => count
+      ? `<span class="badge warn">${count} directive${count === 1 ? "" : "s"}</span>`
+      : "";
     const targetCard = el("div", "code-card");
     targetCard.innerHTML = `<h3><span>Target slice · ${esc(target.path)}</span>` +
-      `<span class="muted">lines ${esc(target.startLine)}–${esc(target.endLine)} · ${esc(target.mode)}</span></h3>` +
-      `<div class="code-scroll">${codeTable(targetLines, target.startLine || 1)}</div>`;
+      `<span class="muted">lines ${esc(target.startLine)}–${esc(target.endLine)} · ${esc(target.mode)} ${badge(targetDirectiveLines.size)}</span></h3>` +
+      `<div class="code-scroll">${codeTable(targetLines, target.startLine || 1, null, null, targetDirectiveLines)}</div>`;
     const expectedCard = el("div", "code-card");
     expectedCard.innerHTML = `<h3><span>Expected partial file · ${esc(target.path)}</span>` +
-      `<span class="muted">lines 1–${esc(target.endLine)}</span></h3>` +
-      `<div class="code-scroll">${codeTable(expectedLines, 1, target.highlightStart, target.highlightEnd)}</div>`;
+      `<span class="muted">lines 1–${esc(target.endLine)} ${badge(directiveLines.size)}</span></h3>` +
+      `<div class="code-scroll">${codeTable(expectedLines, 1, target.highlightStart, target.highlightEnd, directiveLines)}</div>`;
     grid.append(targetCard, expectedCard);
     holder.appendChild(grid);
   });

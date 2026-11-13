@@ -354,6 +354,13 @@ def run_checks(task: dict, workspace: str, extraction: Extraction, skip_exec: bo
                     }),
                 )
                 detail = "code match" if ok else "code differs"
+            elif kind == "directive_match":
+                language = _file_language(path, extraction)
+                actual = parsers.directives(language, data)
+                ok = parsers.directive_signature(actual) == parsers.directive_signature(
+                    check.get("expected") or [],
+                )
+                detail = "directives match" if ok else "directive mismatch"
             elif kind == "text_match":
                 expected = extraction.blobs[path][: target_file["source_ref"]["end_byte"]]
                 ok = parsers.text_equal(data, expected)
@@ -365,7 +372,10 @@ def run_checks(task: dict, workspace: str, extraction: Extraction, skip_exec: bo
                 detail = "exec requires the milestone executor"
             else:
                 detail = f"unsupported check {kind}"
-            results.append({"type": kind, "path": path, "ok": ok, "detail": detail})
+            result = {"type": kind, "path": path, "ok": ok, "detail": detail}
+            if kind == "directive_match" and not ok:
+                result["code"] = "DIRECTIVE_MISMATCH"
+            results.append(result)
     return results
 
 

@@ -118,6 +118,155 @@ def before_dependency(plan: dict, extraction: Extraction) -> dict:
             "path": task["target"]["files"][0]["path"], "error": result.get("error")}
 
 
+def _directive_fixture(language: str, path: str, source: bytes) -> tuple[dict, Extraction]:
+    manifest = {"files": [{"path": path, "language": language}]}
+    extraction = Extraction(manifest=manifest, authorable=[path], blobs={path: source})
+    task = {
+        "id": "t_directive",
+        "target": {"files": [{"path": path, "source_ref": {"end_byte": len(source)}}]},
+        "pass": {
+            "tier": "task",
+            "checks": [
+                {"type": "ast_match", "path": path, "mode": "ast",
+                 "expected": "prefix", "prefix_sha256": ""},
+                {"type": "directive_match", "path": path,
+                 "expected": parsers.directives(language, source)},
+            ],
+        },
+    }
+    return task, extraction
+
+
+def _run_directive_case(language: str, source: bytes, changed: bytes, accepted: bool) -> bool:
+    task, extraction = _directive_fixture(language, "fixture.py" if language == parsers.PYTHON else "fixture.js", source)
+    path = task["target"]["files"][0]["path"]
+    with tempfile.TemporaryDirectory(dir=tempfile.gettempdir(), prefix="aicore-dir-") as workspace:
+        _write(workspace, path, changed)
+        results = run_checks(task, workspace, extraction)
+    return all(result["ok"] for result in results) if accepted else not all(result["ok"] for result in results)
+
+
+def _directive_synthetic_negatives() -> list[dict]:
+    py = (
+        b"#!/usr/bin/env python3\n"
+        b"# type: ignore[x]\n"
+        b"# noqa: E501\n"
+        b"# an ordinary comment\n"
+        b"def f():\n"
+        b"    return 1\n"
+    )
+    js = (
+        b"// an ordinary comment\n"
+        b"// @ts-ignore\n"
+        b"/* eslint-disable */\n"
+        b"const x = 1;\n"
+    )
+    cases = [
+        ("directive: remove python # noqa", parsers.PYTHON, py,
+         py.replace(b"# noqa: E501\n", b""), False),
+        ("directive: alter python # type", parsers.PYTHON, py,
+         py.replace(b"ignore[x]", b"ignore[y]"), False),
+        ("directive: add python # noqa", parsers.PYTHON, py,
+         py.replace(b"def f():", b"# noqa\ndef f():"), False),
+        ("directive: move python # noqa", parsers.PYTHON, py,
+         py.replace(b"# noqa: E501\n", b"") + b"# noqa: E501\n", False),
+        ("directive: remove python shebang", parsers.PYTHON, py,
+         py.replace(b"#!/usr/bin/env python3\n", b"", 1), False),
+        ("directive: remove ordinary python comment", parsers.PYTHON, py,
+         py.replace(b"# an ordinary comment\n", b""), True),
+        ("directive: change ordinary python comment", parsers.PYTHON, py,
+         py.replace(b"an ordinary comment", b"different prose"), True),
+        ("directive: remove js // @ts-ignore", parsers.JAVASCRIPT, js,
+         js.replace(b"// @ts-ignore\n", b""), False),
+        ("directive: alter js /* eslint-disable */", parsers.JAVASCRIPT, js,
+         js.replace(b"/* eslint-disable */", b"/* eslint-disable-next-line */"), False),
+        ("directive: add js // @ts-ignore", parsers.JAVASCRIPT, js,
+         js.replace(b"const x = 1;", b"// @ts-ignore\nconst x = 1;"), False),
+        ("directive: move js // @ts-ignore", parsers.JAVASCRIPT, js,
+         js.replace(b"// @ts-ignore\n", b"") + b"// @ts-ignore\n", False),
+        ("directive: change ordinary js comment", parsers.JAVASCRIPT, js,
+         js.replace(b"an ordinary comment", b"different prose"), True),
+        ("directive: change inline ordinary python comment", parsers.PYTHON,
+         b"# noqa\nx = 1  # ordinary\n", b"# noqa\nx = 1  # changed prose\n", True),
+        ("directive: change inline ordinary js comment", parsers.JAVASCRIPT,
+         b"// @ts-ignore\nconst x = 1; // ordinary\n",
+         b"// @ts-ignore\nconst x = 1; // changed prose\n", True),
+    ]
+    results = []
+    for name, language, source, changed, accepted in cases:
+        ok = _run_directive_case(language, source, changed, accepted)
+        if accepted:
+            results.append({"name": name, "accepted_by_design": ok})
+        else:
+            results.append({"name": name, "rejected": ok})
+    return results
+
+
+def _real_directive_negatives(plan: dict, extraction: Extraction) -> list[dict]:
+    candidates = []
+    seen_languages: set[str] = set()
+    for task in plan["tasks"]:
+        for check in task["pass"]["checks"]:
+            if check.get("type") != "directive_match" or not check.get("expected"):
+                continue
+            path = check["path"]
+            entry = next(f for f in extraction.manifest["files"] if f["path"] == path)
+            language = entry["language"]
+            if language in seen_languages:
+                continue
+            seen_languages.add(language)
+            candidates.append((task, check, language))
+    results = []
+    for task, check, language in candidates:
+        path = check["path"]
+        target = next(tf for tf in task["target"]["files"] if tf["path"] == path)
+        source = extraction.blobs[path][: target["source_ref"]["end_byte"]]
+        first = check["expected"][0]
+        text = first["text"].encode("utf-8")
+        cases = []
+        if text in source:
+            cases.append(("directive: remove real " + language, source.replace(text, b"", 1), False))
+            altered = text[:-2] + b" X */" if text.endswith(b"*/") else text + b" X"
+            cases.append(("directive: alter real " + language, source.replace(text, altered, 1), False))
+        extra = b"# noqa\n" if language == parsers.PYTHON else b"// @ts-ignore\n"
+        cases.append(("directive: add real " + language, extra + source, False))
+        for name, changed, accepted in cases:
+            ok = _run_directive_case(language, source, changed, accepted)
+            results.append({"name": name, "rejected": True if ok and not accepted else False,
+                            "path": path})
+    return results
+
+
+def _directive_plan_check(plan: dict, extraction: Extraction) -> list[dict]:
+    checked = 0
+    bad = []
+    for task in plan["tasks"]:
+        for check in task["pass"]["checks"]:
+            if check.get("type") != "directive_match":
+                continue
+            path = check["path"]
+            entry = next(f for f in extraction.manifest["files"] if f["path"] == path)
+            target = next(tf for tf in task["target"]["files"] if tf["path"] == path)
+            expected = parsers.directives(
+                entry["language"],
+                extraction.blobs[path][: target["source_ref"]["end_byte"]],
+            )
+            if parsers.directive_signature(expected) != parsers.directive_signature(check.get("expected", [])):
+                bad.append(path)
+            checked += 1
+    if not checked:
+        return []
+    return [{"name": f"plan: {checked} directive_match task(s)", "accepted_by_design": not bad,
+             "paths": sorted(set(bad))}]
+
+
+def directive_negatives(plan: dict, extraction: Extraction) -> list[dict]:
+    """Synthetic cases, plan-check consistency, and real directive mutations."""
+    return (_directive_synthetic_negatives()
+            + _directive_plan_check(plan, extraction)
+            + _real_directive_negatives(plan, extraction))
+
+
 def all_negatives(plan: dict, extraction: Extraction) -> list[dict]:
     return [
         wrong_character(plan, extraction),
@@ -126,4 +275,5 @@ def all_negatives(plan: dict, extraction: Extraction) -> list[dict]:
         whitespace_only(plan, extraction),
         comment_only(plan, extraction),
         before_dependency(plan, extraction),
+        *directive_negatives(plan, extraction),
     ]

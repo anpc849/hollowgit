@@ -78,6 +78,11 @@ def _repo_metrics(plan: dict, extraction) -> dict:
         i for f in files.values() for i in f["imports"]
         if (i.get("resolved_path") or "").rsplit("/", 1)[-1].startswith("index.")
     ]
+    directive_checks = [
+        check for task in tasks for check in task["pass"]["checks"]
+        if check.get("type") == "directive_match"
+    ]
+    directive_comments = sum(len(check.get("expected", [])) for check in directive_checks)
     reason_counts: dict[str, int] = {}
     for entry in plan["provisioning"]:
         reason_counts[entry["reason"]] = reason_counts.get(entry["reason"], 0) + 1
@@ -107,6 +112,8 @@ def _repo_metrics(plan: dict, extraction) -> dict:
         "sccs_before": plan["stats"]["sccs_before"],
         "sccs_after": plan["stats"]["sccs_after"],
         "cycle_edges_cut": plan["stats"]["cycle_edges_cut"],
+        "directive_tasks": len(directive_checks),
+        "directive_comments": directive_comments,
         "html_tasks": len(html_tasks),
         "html_step_lines": {
             "min": min(html_sizes) if html_sizes else 0,

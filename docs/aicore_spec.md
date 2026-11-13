@@ -1168,8 +1168,10 @@ assert sha256(prefix) == expected_prefix_sha256
   fails it rather than silently skipping it. The executor requires explicit consent
   and workspace trust, runs only in the learner workspace, and refuses server mode
   (8.4).
-- Check types: `ast_match` (with `mode:"ast"|"token"`), `text_match` (config/docs/HTML),
-  `json_value` (JSON config), `file_exists`, `file_sha256`, `exec` (milestone only).
+- Check types: `ast_match` (with `mode:"ast"|"token"`), `directive_match`
+  (Python/JS/TS/TSX source when the prefix contains a directive), `text_match`
+  (config/docs/HTML), `json_value` (JSON config), `file_exists`, `file_sha256`,
+  `exec` (milestone only).
 - `text_match` carries `expected_prefix_sha256` (or `expected_sha256` for a whole
   file) and `normalizer:"text-v1"`; the validator normalises CRLF and trailing
   whitespace per 6.5. `file_sha256` is a final-only **evidence** check for
@@ -1307,7 +1309,7 @@ Two comparison modes are implemented and selectable per plan
 |---|---|---|
 | Whitespace, indentation, blank lines | Ignored | Ignored (Python INDENT/DEDENT kept) |
 | Ordinary comments | Ignored | Ignored |
-| Directive comments (`# type:`, `# noqa`, `// @ts-`, `/* eslint-`, shebang) | Separate check | Kept as a directive token |
+| Directive comments (`# type:`, `# noqa`, `// @ts-`, `/* eslint-`, shebang) | Separate `directive_match` check | Separate `directive_match` check (also a directive token) |
 | Docstrings / string literals | **Kept** (semantic) | **Kept** (string value, quote style ignored) |
 | Quote style | Ignored | Ignored (value compared) |
 | Trailing commas / semicolons | Ignored | Ignored (trailing commas and semicolons dropped; `for(;;)` semicolons preserved) |
@@ -1318,11 +1320,20 @@ Two comparison modes are implemented and selectable per plan
 | CSS declaration order | **Order-sensitive** | **Order-sensitive** |
 | HTML attribute order | Ignored | n/a (HTML uses exact text) |
 
+The implemented directive set is Python (`# type:`, `# noqa`, `# pylint:`, `# fmt:`,
+`# isort:`, `# pragma`, shebang, encoding cookie) and JS/TS/JSX/TSX (`// @ts-`,
+`// eslint-disable|enable`, `// prettier-ignore`, `// @jsx`, `/* eslint-disable|enable`,
+`/* prettier-ignore`, `/* istanbul ignore`, `/** @jsx`). HTML/CSS directives are out of
+scope. The check compares kind, normalised text and the code anchor in order; line
+numbers are display data only, so removing or changing an ordinary comment does not
+move the anchor.
+
 Rules that apply to both modes:
 
 - **Comments ignored**: the product is retyping code, not reproducing commentary.
-  Directive comments are the exception because they change tooling behaviour and are
-  kept separately.
+  Directive comments are the exception because they change tooling behaviour. A
+  `directive_match` check compares their kind, normalised text and code anchor in
+  order; ordinary comments remain ignored, and HTML/CSS directives are out of scope.
 - **Whitespace/formatting ignored**: the check measures structure, not style. The
   original formatting is still shown in the task.
 - **Docstrings/strings kept**: they are runtime values (`__doc__`, messages), not
@@ -1355,7 +1366,7 @@ Verified Python oracle (CPython 3.12, ✅):
 | Blank lines changed | yes |
 | Docstring text changed | **no** (detected) |
 | Two imports swapped | **no** (detected) |
-| `# type: ignore` appended | yes (AST ignores it; separate check needed) |
+| `# type: ignore` appended | yes (AST ignores it; `directive_match` detects it) |
 | Trailing comma / quote style variant | yes |
 
 JS/TS/TSX/CSS profiles are verified on the two real repos and the sample repos by
