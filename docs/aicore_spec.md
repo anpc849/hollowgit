@@ -1963,33 +1963,19 @@ These are now constraints; the rest of this spec has been updated to match.
    plan carries an explicit scope flag so this can change later. Section 3.1 is
    aligned with the worked example (9.2).
 
-### 10.4 Remaining open questions for the human
+### 10.4 Decisions on the former open questions (accepted by the human, 2026-11-13)
 
-1. **Test command ambiguity.** When a repo has both `bun.lock` and `npm` scripts, or a
-   Python env is not on PATH, which command wins? Recommendation: declared
-   `packageManager`/lockfile first, then `npm`, then `pnpm`/`yarn`; Python uses the
-   interpreter the user selects, never an auto-install.
-2. **Squashed/imported repos.** Warn and continue with low confidence, or refuse?
-   Recommendation: warn, continue, and show `history_trust:"degraded"` prominently.
-3. **LLM provider and privacy/licensing.** Which provider(s), what retention, and how
-   to handle repos whose licence forbids sending code to a third party? Recommendation:
-   one provider with no-training terms; per-repo licence check; opt-out yields
-   metadata-only teaching. Upload limits for the new client-excerpt path also need a
-   decision.
-4. **Evaluation metric.** Is "correct order" historical first-add order or
-   buildability/completion? These disagree substantially (47% edge consistency in
-   gitdiagram). Recommendation: primary = learner can complete and run the repo;
-   secondary = similarity to historical order; measure both on a labelled sample.
-5. **Plan changes and progress.** When `planner_version` or the manifest changes,
-   how should completed tasks migrate? Recommendation: content-derived task IDs;
-   keep a completed task if its target hash is unchanged, otherwise revalidate and
-   lock dependents with an explanation.
-6. **Windows/macOS/remote workspaces.** Confirm the supported matrix (local Windows,
-   macOS, WSL, dev containers, SSH remote). Recommendation: local Windows/macOS/Linux
-   first; remote workspaces after the clone/parse worker is stable.
-7. **Submodules/LFS.** Are they in scope for MVP? Recommendation: detect, exclude
-   from authoring, materialise only if explicitly requested, warn; add full support
-   later.
+The human accepted the recommendations for all seven items:
+
+1. **Test command:** declared `packageManager`/lockfile first, then `npm`, then `pnpm`/`yarn`; Python uses the interpreter the user selects, never an auto-install.
+2. **Squashed/imported repos:** warn, continue, show `history_trust:"degraded"` prominently.
+3. **LLM provider:** OpenRouter (one provider, no-training terms preferred); per-repo licence check; opt-out yields metadata-only teaching. Upload limits for client excerpts are still an implementation detail to be set.
+4. **Evaluation metric:** primary = learner can complete and run the repo; secondary = similarity to historical order; measure both on a labelled sample.
+5. **Plan changes:** content-derived task IDs; keep a completed task if its target hash is unchanged, otherwise revalidate and lock dependents with an explanation.
+6. **Platforms:** local Windows/macOS/Linux first; remote workspaces later.
+7. **Submodules/LFS:** detect, exclude from authoring, warn; full support later.
+
+No open questions remain in this section; new ones go here as they appear.
 
 ---
 
