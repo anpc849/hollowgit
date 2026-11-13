@@ -1819,8 +1819,8 @@ Verified by slicing the real blobs (✅):
 | `main.py` | 1–111 | yes | yes |
 | `requirements.txt` | 1–8 | yes | n/a (text) |
 
-Every full SHA-256 value in this spec appears below. All are SHA-256 of raw bytes
-from the **HEAD blob** `05b24cb...`; `source_ref.commit` is always HEAD. The
+Every full source-blob SHA-256 value in this spec appears below. All are SHA-256 of
+raw bytes from the **HEAD blob** `05b24cb...`; `source_ref.commit` is always HEAD. The
 historical commits in `history` are where the lines originated, not the commit used
 to hash them.
 
@@ -2126,8 +2126,8 @@ prototype/.venv-hollowgit-proto/bin/python -I prototype/run_pocketflow.py
 Observed result:
 
 ```text
-manifest: 207 files, 9 authorable, sha256:d37cb92bdc4d26147de5c766fb006097f3f3b42164581192024cbb7c9efe57f0
-plan:     14 tasks, 6 phases, 198 provisioning entries, sha256:7f989605ae9206454489ff94c74c1a7cabe3267ebe1dad7ba73cb3cfde9d28ea
+manifest: 207 files, 9 authorable, sha256:d37cb92b…
+plan:     14 tasks, 6 phases, 198 provisioning entries, sha256:7f989605…
 validate: 0 issues
 simulate: 14/14 tasks, 207/207 files byte-identical to HEAD
 negative: wrong character rejected; swapped order rejected; missing chunk rejected;
