@@ -42,7 +42,10 @@ def materialize_provisioning(plan: dict, extraction: Extraction, workspace: str)
 
 
 def simulate(plan: dict, extraction: Extraction, workspace: str,
-             start_at_task: str | None = None) -> dict:
+             start_at_task: str | None = None,
+             milestone_executor=None,
+             stop_after_task: str | None = None,
+             mutate=None) -> dict:
     """Run every task in order, writing only the target slice.
 
     The workspace must equal the original prefix before a slice is written, so
@@ -87,16 +90,41 @@ def simulate(plan: dict, extraction: Extraction, workspace: str,
                 raise SimulationError(f"{path} already exists but mode is create")
             slice_bytes = blob[ref["start_byte"]: ref["end_byte"]]
             _write(workspace, path, current + slice_bytes)
-        checks = run_checks(task, workspace, extraction)
+        if mutate is not None:
+            mutate(task, workspace)
+        checks = run_checks(task, workspace, extraction, skip_exec=True)
         ok = all(check["ok"] for check in checks)
-        task_results.append({
+        task_result = {
             "id": task["id"], "order": task["order"], "ok": ok,
             "checks": checks, "error": None if ok else "pass checks failed",
-        })
-        if not ok:
+        }
+        if ok and task.get("pass", {}).get("tier") == "milestone":
+            milestone_id = task["pass"].get("milestone_id")
+            milestone = next(
+                (m for m in plan.get("milestones", []) if m["id"] == milestone_id),
+                None,
+            )
+            if milestone is None:
+                task_result.update({"ok": False, "error": f"missing milestone {milestone_id}"})
+            elif milestone_executor is None:
+                task_result.update({"ok": False, "error": "milestone executor required"})
+            else:
+                execution = milestone_executor.run(milestone, workspace)
+                task_result["exec"] = execution.as_dict()
+                if not execution.ok:
+                    task_result.update({
+                        "ok": False,
+                        "error": f"milestone {milestone_id}: {execution.code}",
+                    })
+        task_results.append(task_result)
+        if not task_result["ok"]:
             return {"ok": False, "tasks": task_results, "completed": sorted(completed),
-                    "workspace": workspace, "error": "a pass check failed"}
+                    "workspace": workspace,
+                    "error": task_result.get("error", "a pass check failed")}
         completed.add(task["id"])
+        if stop_after_task is not None and task["id"] == stop_after_task:
+            return {"ok": True, "partial": True, "tasks": task_results,
+                    "completed": sorted(completed), "workspace": workspace}
 
     # Final comparison: every HEAD file must be byte-identical.
     mismatches: list[dict] = []

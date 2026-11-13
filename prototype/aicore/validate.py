@@ -223,6 +223,38 @@ def validate_plan(plan: dict, extraction: Extraction) -> list[Issue]:
     if missing:
         issues.append(Issue("E_PROVISION", f"{len(missing)} HEAD files are neither typed nor provisioned"))
 
+    # Milestone structure and placement.
+    milestones = plan.get("milestones", [])
+    milestone_ids = {m.get("id") for m in milestones}
+    for milestone in milestones:
+        mid = milestone.get("id")
+        after = milestone.get("after_task_id")
+        if after not in by_id:
+            issues.append(Issue("E_MILESTONE", f"milestone {mid} after_task_id is unknown"))
+            continue
+        task = by_id[after]
+        if task["pass"].get("tier") != "milestone" or task["pass"].get("milestone_id") != mid:
+            issues.append(Issue("E_MILESTONE", f"milestone {mid} is not attached to its task", task_id=after))
+        commands = milestone.get("commands") or []
+        if not commands or not any(c.get("kind") == "test" for c in commands):
+            issues.append(Issue("E_MILESTONE", f"milestone {mid} has no test command", task_id=after))
+        if not any(c.get("type") == "exec" and c.get("milestone_id") == mid
+                   for c in task["pass"].get("checks", [])):
+            issues.append(Issue("E_MILESTONE", f"milestone {mid} has no exec check", task_id=after))
+        non_doc_after = [
+            t for t in tasks
+            if t["order"] > task["order"]
+            and next(f for f in files.values() if f["path"] == t["target"]["files"][0]["path"])["class"] != "doc"
+        ]
+        if non_doc_after:
+            issues.append(Issue("E_MILESTONE", f"milestone {mid} is before non-doc tasks", task_id=after))
+    for task in tasks:
+        exec_checks = [c for c in task["pass"].get("checks", []) if c.get("type") == "exec"]
+        if exec_checks and task["pass"].get("tier") != "milestone":
+            issues.append(Issue("E_MILESTONE", "exec check on a non-milestone task", task_id=task["id"]))
+        if task["pass"].get("milestone_id") and task["pass"]["milestone_id"] not in milestone_ids:
+            issues.append(Issue("E_MILESTONE", "task references a missing milestone", task_id=task["id"]))
+
     # Teaching ranges and lengths.
     for task in tasks:
         teaching = task.get("teaching") or {}
@@ -299,7 +331,7 @@ def _read(workspace: str, path: str) -> bytes | None:
         return None
 
 
-def run_checks(task: dict, workspace: str, extraction: Extraction) -> list[dict]:
+def run_checks(task: dict, workspace: str, extraction: Extraction, skip_exec: bool = False) -> list[dict]:
     results: list[dict] = []
     for target_file in task["target"]["files"]:
         path = target_file["path"]
@@ -308,6 +340,8 @@ def run_checks(task: dict, workspace: str, extraction: Extraction) -> list[dict]
             if check.get("path") not in {None, path}:
                 continue
             kind = check["type"]
+            if kind == "exec" and skip_exec:
+                continue
             ok = False
             detail = ""
             if kind == "file_exists":
@@ -341,6 +375,8 @@ def run_checks(task: dict, workspace: str, extraction: Extraction) -> list[dict]
             elif kind == "file_sha256":
                 ok = sha256_hex(data) == check.get("sha256")
                 detail = "sha256 equal" if ok else "sha256 differs"
+            elif kind == "exec":
+                detail = "exec requires the milestone executor"
             else:
                 detail = f"unsupported check {kind}"
             results.append({"type": kind, "path": path, "ok": ok, "detail": detail})

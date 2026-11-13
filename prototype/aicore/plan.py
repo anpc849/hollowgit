@@ -498,7 +498,7 @@ def _teaching(path: str, file_entry: dict) -> dict:
     }
 
 
-def build_plan(extraction: Extraction) -> dict:
+def build_plan(extraction: Extraction, enable_milestones: bool = True) -> dict:
     manifest = extraction.manifest
     by_path = _file_by_path(manifest)
     authorable = list(extraction.authorable)
@@ -674,6 +674,11 @@ def build_plan(extraction: Extraction) -> dict:
     provisioning.sort(key=lambda p: (p["after_task_id"] is not None,
                                      p["after_task_id"] or "", p["path"].encode("utf-8")))
 
+    plan_milestones = (
+        _place_milestones(plan_tasks=tasks, by_path=by_path, manifest=manifest)
+        if enable_milestones else []
+    )
+
     excluded = _stats_excluded(manifest, set(authorable))
     total_imports = sum(len(f["imports"]) for f in manifest["files"])
     unresolved_imports = sum(1 for f in manifest["files"] for i in f["imports"] if i.get("resolved_path") is None)
@@ -703,7 +708,7 @@ def build_plan(extraction: Extraction) -> dict:
         },
         "phases": list(phase_objects.values()),
         "tasks": tasks,
-        "milestones": [],
+        "milestones": plan_milestones,
         "provisioning": provisioning,
         "stats": {
             "files": len(authorable),
@@ -711,6 +716,7 @@ def build_plan(extraction: Extraction) -> dict:
             "authorable_lines": authorable_lines,
             "excluded": excluded,
             "phases": len(phase_objects),
+            "milestones": len(plan_milestones),
             "source_files": len(source_files),
             "total_files": len(manifest["files"]),
             "split_files": split_files,
@@ -755,6 +761,39 @@ def _normalizer_for(language: str) -> str:
         parsers.CSS: "css-tree-sitter-v1",
         parsers.HTML: "html-tree-sitter-v1",
     }.get(language, "text-v1")
+
+
+def _place_milestones(plan_tasks: list[dict], by_path: dict[str, dict], manifest: dict) -> list[dict]:
+    """Attach one single-package milestone after the last non-doc task (8.2)."""
+    test_commands = manifest.get("tooling", {}).get("test_commands") or []
+    if not test_commands:
+        return []
+    covered = [
+        t for t in plan_tasks
+        if by_path[t["target"]["files"][0]["path"]]["class"] != "doc"
+    ]
+    if not covered:
+        return []
+    last = max(covered, key=lambda t: t["order"])
+    milestone = {
+        "id": "m1",
+        "after_task_id": last["id"],
+        "commands": [
+            {
+                "kind": "test",
+                "command": c["command"],
+                "cwd": c.get("cwd", "."),
+                "timeout_s": 600,
+            }
+            for c in test_commands
+        ],
+        "required": True,
+        "detected_from": test_commands[0].get("source", "tooling.test_commands"),
+    }
+    last["pass"]["tier"] = "milestone"
+    last["pass"]["milestone_id"] = "m1"
+    last["pass"]["checks"].append({"type": "exec", "milestone_id": "m1"})
+    return [milestone]
 
 
 def _checks_for(path: str, entry: dict, fp: FilePlan, data: bytes, final: bool) -> list[dict]:

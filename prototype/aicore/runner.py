@@ -171,7 +171,8 @@ def run_repo(name: str, repo: str) -> int:
         )
 
         started = time.time()
-        plan = build_plan(extraction)
+        # Existing JS/TS runs are code-only: executing npm/bun is out of scope here.
+        plan = build_plan(extraction, enable_milestones=False)
         timings["plan_s"] = round(time.time() - started, 2)
         _publish(
             "plan built",
