@@ -107,7 +107,7 @@ def main() -> int:
     repo = os.path.abspath(args.repo)
 
     print("== Step 1: manifest ==")
-    extraction = build_manifest(repo)
+    extraction = build_manifest(repo, include_docs={"README.md"})
     manifest = extraction.manifest
     publish("manifest extracted", len(manifest["files"]) == 207,
             f"{len(manifest['files'])} files, {len(extraction.authorable)} authorable, {manifest['manifest_hash']}")
