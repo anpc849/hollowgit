@@ -1,7 +1,6 @@
 # aicore prototype report: PocketFlow, gitdiagram and codeflow
 
-Branch: `proto/js-ts-repos` (PocketFlow work was committed earlier on
-`proto/pocketflow-core`). Scope: `prototype/` and `docs/aicore_spec.md`. No LLM
+Branch: `proto/milestones` (PocketFlow and JS/TS work were committed earlier). Scope: `prototype/` and `docs/aicore_spec.md`. No LLM
 calls, no package installs, no writes to `repo_reference/`.
 
 One command per repository:
@@ -266,8 +265,8 @@ source     core             src/server/generate/source-context.ts
 Command: `prototype/.venv-hollowgit-proto/bin/python -I prototype/run_codeflow.py`
 
 ```text
-manifest: 178 files, 90 source, 47 authorable, sha256:aaec32f5...
-plan:     190 tasks, 6 phases, 131 provisioning, 91 append_in, sha256:171ceb66...
+manifest: 178 files, 90 source, 47 authorable, sha256:af73af71...
+plan:     190 tasks, 6 phases, 131 provisioning, 91 append_in, sha256:5313c300...
 validate: 0 issues
 simulate: 190/190 tasks, 178/178 files byte-identical
 negative: wrong char / swapped order / missing chunk / before-dependency rejected;
@@ -344,6 +343,81 @@ vendored   unknown          vendor/tree-sitter-wasms/tree-sitter-elixir.wasm
 vendored   unknown          vendor/tree-sitter-wasms/tree-sitter-lua.wasm
 ```
 
+## Milestone prototype (pure Python sample)
+
+Command:
+
+```bash
+prototype/.venv-hollowgit-proto/bin/python -I prototype/run_milestones.py
+```
+
+The generator creates four deterministic git repos under an OS temp dir (nothing
+inside this project or `repo_reference`):
+
+- `good`: 8 files, five commits, `unittest` suite passes.
+- `notests`: same package, no tests directory.
+- `failing`: one assertion deliberately wrong.
+- `hanging`: one test sleeps for 60 s.
+
+Output (all scenarios):
+
+```text
+[PASS] (a) good plan validates: no issues
+[PASS] (a) one milestone after the last non-doc task: t_46f62e579f == t_46f62e579f
+[PASS] (a) good learner simulation passes: 8/8 tasks, 8 files
+[PASS] (a) milestone test command passed: passed
+[PASS] (b) wrong code is caught before exec: failed=t_46f62e579f, exec_calls=0
+[PASS] (c) failing tests block the milestone and next task: exec=failed, next=README.md
+[PASS] (d) hanging tests time out and leave no process: timed_out=True, elapsed=1.01s, stray=0
+[PASS] (e) no-tests repo has no milestones and completes: milestones=0, tasks=6
+[PASS] (f) exec without consent/trust is refused and runs nothing: consent_required, workspace_trust_required, server_refused
+[PASS] (g) mid-plan milestone is rejected by placement evidence: early=failed, actual_after=t_46f62e579f
+[PASS] (h) tests run in the learner workspace: cwd=.../ws-provenance, source=.../good
+[PASS] all scenarios: no stray unittest processes: stray=0
+RESULT: PASS (milestones a-h)
+```
+
+What was implemented:
+
+- `_tooling` now detects `tests/` + unittest as
+  `python -m unittest discover -s tests -v` when no pytest config exists.
+- `build_plan(enable_milestones=True)` places one milestone after the last
+  **non-doc** task, sets that task to `tier:"milestone"`, adds an `exec` check, and
+  leaves docs after it. With no test command, `milestones: []`.
+- `simulate()` runs code checks first, then the milestone executor; a failure leaves
+  the next task locked. A mutator hook lets the runner corrupt a slice after writing
+  it, proving code-match failure happens before exec.
+- `prototype/aicore/milestones.py` enforces consent + workspace trust + client
+  location, runs with a minimal environment and process group, enforces timeout,
+  kills the group on timeout, and records exit code/duration/output tail.
+- It is explicitly **not a sandbox**; no filesystem/network isolation beyond cwd and
+  the minimal environment. It keeps only a 2,000-character output tail after
+  `communicate`; a streaming byte cap and network isolation are not enforced yet.
+
+Placement evidence for (g): taking the good plan, stopping after task 1, and running
+the real milestone command gives `failed` (tests directory is absent). The actual
+plan's milestone is after the last non-doc task and passes. The validator also
+rejects a milestone placed before a non-doc task, an `exec` check on a non-milestone
+task, and a missing/mismatched `after_task_id`.
+
+Spec findings from this run:
+
+1. **Python detection was pytest-only.** A `tests/` tree with stdlib `unittest` and
+   no pytest config was previously detected as no tests. Added unittest discovery.
+2. **"After the last source task" was ambiguous once tests are tasks.** The rule is
+   now after the last non-doc task, including test tasks, before docs.
+3. **`exec` was only a check-type name.** It now has executor semantics: deferred,
+   consent/trust gated, learner-workspace only, server refused.
+4. **Milestone invariants were not validated.** Added `after_task_id`, test-command,
+   `exec`-check and non-doc placement checks.
+5. **The executor is not a sandbox.** Section 8.4 now says so explicitly; a real
+   sandbox, streaming output cap and network isolation remain required before broad
+   untrusted-repo execution.
+
+Existing runners were re-run after these changes and still print `RESULT: PASS`:
+PocketFlow, gitdiagram and codeflow (the JS/TS runners explicitly disable milestone
+placement because this prototype does not execute npm/bun).
+
 ## Cross-repo spec findings from the JS/TS run
 
 Wrong or ambiguous statements found by the data:
@@ -379,8 +453,9 @@ Wrong or ambiguous statements found by the data:
     four; the spec now lists them.
 12. **Oversized JS/TS functions remain.** gitdiagram has 4 symbol tasks up to 1,080
     lines. The spec allows `W_OVERSIZED`; mid-function cutting is an open question.
-13. **Milestones are still unverified.** `tooling` is detected but no milestone is
-    placed or executed in this prototype.
+13. **JS/TS milestones are not executed here.** Python `unittest` milestones are
+    verified in the dedicated milestone section; npm/bun execution and a real
+    sandbox remain unverified.
 
 The HTML pass check uses exact `text_match` in the prototype (stronger than the
 planned whitespace-insensitive HTML AST); that is recorded as an unverified profile,
@@ -410,16 +485,18 @@ Layer 3) is unchanged: that is verification of manifest claims, not of excerpts.
   HTML normaliser remains unverified.
 - The prototype uses CPython `ast` for the Python oracle, as the spec's 6.3 oracle
   does. JS/TS/CSS use the tree-sitter canonical traversal described in 6.3.
-- No milestone was executed. `tooling` is detected (`vitest run` / `node --test`),
-  but milestone placement and consent-gated execution are not implemented.
+- Python `unittest` milestones are verified (see the milestone section); npm/bun
+  milestones are not executed, and the executor is not a sandbox.
 - The learner simulator compares the workspace prefix before every write, so a
   tampered/deleted chunk fails closed. It does not test a real editor save event.
 
 ## Files and commits
 
-New on `proto/js-ts-repos`: `prototype/aicore/{negatives,runner}.py`,
+New on `proto/milestones`: `prototype/aicore/milestones.py`,
+`prototype/sample_repo/build_sample.py`, `prototype/run_milestones.py`.
+Earlier JS/TS work added `prototype/aicore/{negatives,runner}.py`,
 `prototype/run_gitdiagram.py`, `prototype/run_codeflow.py`, plus the JS/TS/CSS/HTML
-extractors splitter changes in `prototype/aicore/{parsers,plan,classify,validate}.py`.
+extractor/splitter changes.
 Edited: `prototype/REPORT.md` and `docs/aicore_spec.md`.
 
 Use `git log --oneline proto/js-ts-repos` for the exact commit list. The earlier

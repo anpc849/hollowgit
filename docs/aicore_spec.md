@@ -1162,6 +1162,11 @@ assert sha256(prefix) == expected_prefix_sha256
 
 - `tier:"ast"` is the default. `tier:"milestone"` adds the referenced milestone
   command after the AST checks pass.
+- A milestone task also carries an `exec` check `{type:"exec", milestone_id}`. The
+  check is deferred to the milestone executor; a task runner without an executor
+  fails it rather than silently skipping it. The executor requires explicit consent
+  and workspace trust, runs only in the learner workspace, and refuses server mode
+  (8.4).
 - Check types: `syntax`, `ast_match`, `text_match` (config/docs without an AST),
   `json_value` (JSON config), `file_exists`, `file_sha256`, `exec` (milestone only).
 - `text_match` carries `expected_prefix_sha256` (or `expected_sha256` for a whole
@@ -1185,7 +1190,8 @@ assert sha256(prefix) == expected_prefix_sha256
 - The target slices cover every authorable file exactly once in source order.
 - `provisioning[]` paths exist at HEAD, hashes match, do not overlap task targets, and
   `after_task_id` is either null or a valid task.
-- A milestone's `after_task_id` is the last task it gates.
+- A milestone's `after_task_id` is the last non-doc task it gates, its task has
+  `pass.tier:"milestone"` plus an `exec` check, and no non-doc task follows it.
 - `plan_id` and `manifest_hash` match the envelope; the extension rejects a mismatch.
 
 ### 5.8 Provisioning entries (non-authorable files)
@@ -1484,9 +1490,11 @@ milestones. Detection is static (no execution).
 |---|---|---|---|
 | Node (gitdiagram) | `package.json` `scripts.test`, `packageManager`, `vitest.config.ts`, `*.test.ts(x)` | `bun run test` (because `packageManager: bun@1.3.14` and script is `vitest run`) | Files/scripts ✅; execution ❌ |
 | Node (codeflow) | `package.json` `scripts.test`, `tests/*.test.mjs`, `tests/*.smoke.js` | `npm test` (script is `node --test tests/*.test.mjs tests/*.smoke.js`) | Files/script ✅; execution ❌ |
-| Python | `pytest.ini`, `pyproject.toml [tool.pytest]`, `tox.ini`, `tests/test_*.py`, `*_test.py` | `python -m pytest` | PocketFlow/Codebase have no tests, so detection returns none ✅ |
+| Python | `pytest.ini`, `pyproject.toml [tool.pytest]`, `tox.ini`, `tests/test_*.py`, `*_test.py`, `tests/` with `unittest` | `python -m pytest` when pytest is configured; otherwise `python -m unittest discover -s tests -v` | Sample repo: unittest ✅; pytest itself still unverified here |
 | Monorepo | `workspaces`, `pnpm-workspace.yaml`, `turbo.json`, `nx.json`, per-package scripts | per-package command with `cwd` | Not present in the four repos; ❌ |
 | Build-only | `scripts.build`, Makefile, Dockerfile | not a milestone in MVP | Per decision: milestones only when tests exist. |
+
+Test detection ignores files under `tests/fixtures/` and `examples/`; fixture code is not a test command.
 
 `tooling` shape:
 
@@ -1511,16 +1519,19 @@ milestones. Detection is static (no execution).
 
 ### 8.2 Placement
 
-- **Single package**: one milestone after the last source task, before docs. The
-  command covers the whole package; placing it earlier would fail because source is
-  incomplete.
+- **Single package**: one milestone after the last **non-doc** task, before docs.
+  The command covers the whole package; placing it earlier would fail because source
+  (and, when tests are tasks, the test files) is incomplete. Measured sample: a
+  milestone after the first task fails because `tests/` does not exist yet, while the
+  real placement after the test task passes (8.5).
 - **Monorepo**: per-package milestone after that package's last task; root bootstrap
   first; root test command last. Detect package roots from `package.json`/`pyproject.toml` location.
 - **Test files are tasks**: a test file is authored after its subject (role `test`,
   hard edge test -> subject). The milestone runs after the test tasks are complete.
-- **Milestone task**: the last task in the covered set gets
-  `pass.tier:"milestone"` and `milestone_id`; earlier tasks stay `tier:"ast"`.
-  `milestones[].after_task_id` must equal that task.
+- **Milestone task**: the last non-doc task in the covered set gets
+  `pass.tier:"milestone"`, `milestone_id`, and an `exec` check; earlier tasks stay
+  `tier:"ast"`. `milestones[].after_task_id` must equal that task. The validator
+  rejects a milestone before a non-doc task or an `exec` check on a non-milestone task.
 - **Docs**: after the milestone, so a passing build is not blocked by prose.
 
 A milestone entry is
@@ -1533,7 +1544,8 @@ no milestone (section 8.3). The extension shows all commands before running any.
 
 - **No tests detected**: `tooling.test_commands` empty, `milestones: []`. Every task
   is `tier:"ast"`; the final task completes when the code matches. This is the
-  PocketFlow/Codebase case (no `tests/`, no `pyproject.toml`, no CI test config). ✅
+  PocketFlow/Codebase case (no `tests/`, no `pyproject.toml`, no CI test config) and
+  the prototype `notests` variant. ✅
 - **Tests detected but the original build is broken**: the extension cannot know
   without running the original repo, which it must not do automatically. The plan
   still places the milestone; if it fails, the learner sees the failure and the next
@@ -1564,6 +1576,44 @@ Workspace Trust, and never runs on the server. Rules:
 5. Never run on the server. Never run in the original clone.
 6. Record the command, exit code and duration locally; do not upload test output
    unless the user opts in.
+
+**Prototype executor (verified locally, ✅):** `prototype/aicore/milestones.py` runs
+one `kind:"test"` command with `cwd` confined to the learner workspace, a minimal
+environment (`PATH` contains the selected Python, `HOME` is the workspace, no
+inherited tokens), a timeout, `start_new_session=True`, and a process-group kill on
+timeout. It refuses with `consent_required`, `workspace_trust_required` or
+`server_refused` before it builds the process. It captures exit code, duration and a
+2000-character output tail and leaves no child process after a timeout (measured:
+1.00 s timeout, zero stray `unittest` processes).
+
+**It is not a sandbox.** It does not restrict filesystem access beyond `cwd`, does
+not enforce network isolation, does not drop privileges, and does not use a
+container/VM. A malicious test can still read or write anything the learner user can.
+Workspace Trust plus per-command consent is the MVP gate; a real sandbox remains
+unverified and is required before running untrusted public-repo tests broadly.
+
+### 8.5 Prototype verification (stdlib-only sample)
+
+`prototype/sample_repo/build_sample.py` builds four deterministic git repos with a
+tiny Python package, a multi-commit history, and `unittest` tests: `good`, `notests`,
+`failing` and `hanging`. `prototype/run_milestones.py` runs all scenarios.
+
+| Scenario | Result |
+|---|---|
+| (a) good repo | one milestone after the last non-doc task (test file); 8/8 tasks; tests pass; byte-identical |
+| (b) wrong character | milestone task fails `ast_match`; executor calls = 0 |
+| (c) failing tests | code matches, `exec` fails, next `README.md` task stays locked |
+| (d) hanging tests | 1.00 s timeout, process group killed, zero stray `unittest` processes |
+| (e) no tests | `milestones: []`; 6/6 tasks complete by code match |
+| (f) missing gates | consent/trust/server refuse before process creation; marker file absent |
+| (g) placement | a hypothetical early milestone fails; the real after-last-non-doc milestone passes |
+| (h) workspace | command `cwd` is the learner workspace, not the source clone |
+
+Verified locally: unittest detection/placement, code-before-exec ordering, milestone
+failure locking, timeout cleanup, no-tests fallback, consent/trust/server refusal,
+and workspace provenance. Unverified: npm/bun command execution, real sandboxing,
+network isolation, a streaming output cap (the prototype keeps only a 2,000-char
+tail), and monorepo per-package milestones.
 
 ---
 
@@ -2026,8 +2076,10 @@ The human accepted the recommendations for all seven items:
 3. **HTML pass check:** exact `text_match` is accepted for the MVP, for HTML files
    only. This is a documented exception to the whitespace/comment decision; revisit
    with real user feedback or when an HTML AST profile exists.
-4. **Milestones:** to be verified with a pure-Python sample repo and `unittest`
-   (no package installs). npm/bun execution stays unverified.
+4. **Milestones:** a pure-Python `unittest` sample verified detection, placement,
+   code-before-exec ordering, failure locking, timeout cleanup, no-tests fallback,
+   consent/trust/server refusal and workspace provenance (8.5). npm/bun execution,
+   a real sandbox and network isolation remain unverified.
 
 ---
 
@@ -2233,7 +2285,7 @@ spec 6.3 and 10.3 decision 7 require.
 | No hints/test generation/error explanation; LLM server-side only | Matches. |
 | Non-authorable files | Profile now records the materialise/hash/`not_retyped` decision (line 40); spec matches in 4.6, 5.8 and 10.3. |
 | Lead spot-check: 4 of 11 SHA-256 values match whole-file HEAD blobs; other 7 likely slices | Confirmed: 4 whole-file, 6 `nodes.py` slices and 1 prefix; none was a wrong value. Added provenance table (9.6) and the missing `utils/call_llm.py` whole-file hash `59d1…`. |
-| Profile line 41 says the spec is 1,837 lines and "open decisions are in section 10.3" | Stale after this revision: the spec is now 2,287 lines, 10.3 is the Decisions subsection, 10.4 records the former open-question decisions, and new findings are in 10.5. The profile itself was not edited by this Worker. |
+| Profile line 41 says the spec is 1,837 lines and "open decisions are in section 10.3" | Stale after this revision: the spec is now 2,330 lines, 10.3 is the Decisions subsection, 10.4 records the former open-question decisions, and new findings are in 10.5. The profile itself was not edited by this Worker. |
 | "Users use their own GitHub account" | Spec uses an anonymous public clone and a server-side GitHub token; consistent for public-only MVP. Private-repo auth is out of scope; not a contradiction. |
 | Local clone holds the target code; retyping cannot be enforced; accepted | Matches; no technical enforcement added. |
 | MVP languages Python/JS/TS/React/Next/HTML/CSS | Matches section 7. |
