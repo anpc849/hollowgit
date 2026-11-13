@@ -498,7 +498,9 @@ def _teaching(path: str, file_entry: dict) -> dict:
     }
 
 
-def build_plan(extraction: Extraction, enable_milestones: bool = True) -> dict:
+def build_plan(extraction: Extraction, enable_milestones: bool = True,
+               compare_mode: str | None = None) -> dict:
+    compare_mode = compare_mode or parsers.DEFAULT_COMPARE_MODE
     manifest = extraction.manifest
     by_path = _file_by_path(manifest)
     authorable = list(extraction.authorable)
@@ -556,7 +558,7 @@ def build_plan(extraction: Extraction, enable_milestones: bool = True) -> dict:
                  "start_line": s["start_line"], "end_line": s["end_line"]}
                 for s in fp.symbols
             ]
-            checks = _checks_for(path, file_entry, fp, data, index == len(file_plans[path]) - 1)
+            checks = _checks_for(path, file_entry, fp, data, index == len(file_plans[path]) - 1, compare_mode)
             tasks.append({
                 "id": task_id,
                 "order": 0,  # filled after all files are known
@@ -587,7 +589,7 @@ def build_plan(extraction: Extraction, enable_milestones: bool = True) -> dict:
                 },
                 "teaching": _teaching(path, file_entry),
                 "confidence": _confidence(file_entry),
-                "pass": {"tier": "ast", "checks": checks, "milestone_id": None},
+                "pass": {"tier": "task", "checks": checks, "milestone_id": None},
                 "size": {"lines": max(0, fp.end_line - fp.start_line + 1) if data else 0,
                          "bytes": len(slice_bytes), "symbols": len(symbol_dicts)},
             })
@@ -628,20 +630,19 @@ def build_plan(extraction: Extraction, enable_milestones: bool = True) -> dict:
         for dep in task["depends_on"]:
             by_id[dep]["unlocks"].append(task["id"])
 
-    # At least one content check and one syntax check for parsed languages.
+    # Every parsed source task gets its code-match (or HTML text) check here.
     for task in tasks:
         target = task["target"]["files"][0]
         path = target["path"]
         entry = by_path[path]
         language = entry.get("language")
+        checks = task["pass"]["checks"]
         if entry["class"] == "source" and entry.get("parser", {}).get("mode") == "tree-sitter" and entry["lines"] > 0:
-            checks = task["pass"]["checks"]
-            if not any(c["type"] == "syntax" for c in checks):
-                checks.insert(0, {"type": "syntax", "path": path, "parser": entry["parser"]["name"]})
             if language != parsers.HTML and not any(c["type"] == "ast_match" for c in checks):
                 checks.append({
                     "type": "ast_match", "path": path,
                     "normalizer": _normalizer_for(language),
+                    "mode": compare_mode,
                     "expected": "prefix",
                     "prefix_sha256": target["expected_prefix_sha256"],
                 })
@@ -717,6 +718,7 @@ def build_plan(extraction: Extraction, enable_milestones: bool = True) -> dict:
             "excluded": excluded,
             "phases": len(phase_objects),
             "milestones": len(plan_milestones),
+            "compare_mode": compare_mode,
             "source_files": len(source_files),
             "total_files": len(manifest["files"]),
             "split_files": split_files,
@@ -796,21 +798,21 @@ def _place_milestones(plan_tasks: list[dict], by_path: dict[str, dict], manifest
     return [milestone]
 
 
-def _checks_for(path: str, entry: dict, fp: FilePlan, data: bytes, final: bool) -> list[dict]:
+def _checks_for(path: str, entry: dict, fp: FilePlan, data: bytes, final: bool,
+                compare_mode: str) -> list[dict]:
     checks: list[dict] = []
     language = entry.get("language")
     if entry["class"] == "source" and entry.get("parser", {}).get("mode") == "tree-sitter":
-        checks.append({"type": "syntax", "path": path, "parser": entry["parser"]["name"]})
         if language != parsers.HTML:
             checks.append({
                 "type": "ast_match", "path": path,
                 "normalizer": _normalizer_for(language),
+                "mode": compare_mode,
                 "expected": "prefix", "prefix_sha256": sha256_hex(data[:fp.end_byte]),
             })
         else:
-            # The HTML splitter cuts inside inline script/style.  The exact
-            # prefix is checked as text; embedded JS/CSS syntax is checked by
-            # the region-aware validator once the whole prefix is assembled.
+            # HTML is the accepted exact-text exception; embedded script/style
+            # is still source-ordered and checked as the exact prefix.
             checks.append({
                 "type": "text_match", "path": path,
                 "expected_prefix_sha256": sha256_hex(data[:fp.end_byte]),

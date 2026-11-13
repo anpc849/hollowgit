@@ -236,13 +236,13 @@ def build_manifest(repo: str, include_docs: set[str] | None = None) -> Extractio
         if cls == "source" and lang in {parsers.PYTHON, parsers.JAVASCRIPT, parsers.TYPESCRIPT, parsers.TSX, "jsx", parsers.HTML, parsers.CSS}:
             imports, parse_warnings = parsers.module_imports(lang, data, entry.path, paths, aliases)
             symbols = parsers.module_symbols(lang, data)
-            syntax_meta = parsers.check_syntax(lang, data)
+            parse_meta = parsers.parse_status(lang, data)
             parser_info = {
                 "name": f"tree-sitter-{lang}",
                 "version": "installed",
                 "mode": "tree-sitter",
-                "coverage": "syntax",
-                "errors": 0 if syntax_meta.get("ok") else 1,
+                "coverage": "parsed",
+                "errors": 0 if parse_meta.get("ok") else 1,
             }
             for code in parse_warnings:
                 warnings.append({"code": code, "path": entry.path, "message": "parser reported an error"})

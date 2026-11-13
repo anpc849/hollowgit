@@ -31,7 +31,7 @@ It runs, from scratch, on
 2. deterministic plan (no LLM);
 3. plan validators;
 4. learner simulation from an empty workspace;
-5. six negative tests and a synthetic JS/TS/TSX `append_in` syntax probe.
+5. six negative tests.
 
 The learner workspace is a temporary directory under the OS temp dir and is removed
 at the end. `--out DIR` also writes `manifest.json` and `plan.json`; those artefacts
@@ -95,13 +95,13 @@ worked-example counts use the default-log definition (2.5).
 | 2.8 canonical hash | `hg-c14n-v1`: sorted keys, NFC, no floats, set arrays sorted, `manifest_hash` excludes `manifest_hash`/`client`/`limits`/`generated_at` | ✅ |
 | 3 graph/order | resolved import edges, package-init/Next layout edges, Tarjan SCC + deterministic cut fallback, dependency-first topological order | ✅ (gitdiagram 2 SCCs, codeflow 0) |
 | 3.5 phases | six deterministic role phases: Bootstrap, Utilities, Core, Wiring, Entry, Docs | ✅ |
-| 4 splitting | whole file ≤ 400 lines; larger file cut before top-level symbols once the slice reaches 80 lines; source-order cuts | ✅ for `nodes.py`; `append_in` not exercised by this repo |
+| 4 splitting | whole file ≤ 400 lines; larger file cut at top-level/nested symbol boundaries; source-order cuts | ✅ all repos; `append_in` exercised on TypeScript/HTML |
 | 4.7 concatenation | byte partition, slice hashes, prefix hashes, `create` then `append` | ✅ |
 | 5 plan schema | envelope, phases, tasks, `depends_on`/`unlocks`, `source_ref`, checks, provisioning, stats | ✅ (optional `evidence` omitted) |
 | 6.1–6.2 validators | schema-ish, hashes, order, DAG, phases, coverage, cuts, provisioning, teaching ranges, Python hard forward refs | ✅ |
-| 6.3 AST match | Python CPython `ast`; JS/TS/TSX/CSS canonical tree-sitter traversal; comments/whitespace ignored, strings/import order kept | ✅ for Python/JS/TS/CSS; HTML text only |
-| 6.4 syntax | tree-sitter parse for Python and the five MVP grammars; closure-assisted prefixes for JS/TS/HTML `append_in` | ✅ on both JS/TS repos |
-| 8 milestones | PocketFlow has no tests, so `milestones: []` and every task is `tier:"ast"` | ✅ |
+| 6.3 code match | AST+closure (default) and token-stream modes; Python CPython `ast`/tokenize; JS/TS/TSX/CSS canonical tree-sitter/tokens; comments/whitespace ignored, strings/import order kept | ✅ both modes; HTML exact text exception |
+| 6.4 parser provenance | tree-sitter parser metadata is retained for ordering/confidence, not used as a pass gate | ✅ |
+| 8 milestones | unittest detection, placement and consent-gated execution; no-tests repos have no milestones | ✅ |
 | 9 worked example | 14 tasks and all task IDs exactly match 9.4; `nodes.py` cuts 1–83…753–880 match 9.6 | ✅ |
 
 The reproduction matches the worked example's task IDs:
@@ -153,9 +153,9 @@ closing-tag suffix).
    call_llm.py 29, crawl_github.py 17; the worked-example numbers (20/13/10) use
    default `git log -- <path>`. The spec now names the default form and reserves
    `--full-history` for add/delete/rename mining.
-4. **Unimplementable as written: `append_in` syntax (6.4).** Implemented with a
-   check-only synthetic closure; verified on real TypeScript class cuts and HTML
-   script/style cuts.
+4. **Incomplete prefixes no longer need a separate pass gate.** AST mode uses a
+   check-only closure for brace languages; token mode needs none. Verified on real
+   TypeScript class cuts and HTML script/style cuts.
 5. **Ambiguous: `text_match` fields (5.6).** The spec showed `normalizer:"text-v1"`
    but no expected data. The prototype uses `expected_prefix_sha256`; 5.6 now names
    it. A byte-exact `file_sha256` is evidence for text/config only, because it would
@@ -418,6 +418,70 @@ Existing runners were re-run after these changes and still print `RESULT: PASS`:
 PocketFlow, gitdiagram and codeflow (the JS/TS runners explicitly disable milestone
 placement because this prototype does not execute npm/bun).
 
+## Code-match comparison: AST+closure vs token stream
+
+Command:
+
+```bash
+prototype/.venv-hollowgit-proto/bin/python -I prototype/compare_modes.py
+```
+
+The benchmark compares every code task prefix (1,166 prefixes) from PocketFlow,
+gitdiagram, codeflow and the four sample repos. For each prefix it runs both modes
+on the unchanged prefix and on deterministic mutations: wrong character, delete
+token, insert token, swap adjacent statements, rename identifier, change string
+value, change number (non-equivalent); whitespace in an inter-token gap, comment,
+quote style, semicolon, trailing comma and CRLF (equivalent). Ground truth is the
+canonical AST oracle (the same structural comparison AST mode uses, including its
+closure rule for incomplete brace-language prefixes), never the token mode's verdict.
+A generated mutation is kept only when the oracle's verdict matches its intended
+class; otherwise it is dropped. That keeps labels independent of the mode under test.
+A fixed directive suite also passes: ordinary comments (including prose that mentions
+`eslint` or `prettier`) are ignored, while `# type:`, `# noqa`, `// @ts-`,
+`eslint-disable`, `prettier-ignore` and `istanbul ignore` changes are rejected.
+
+```text
+ast   self=1166 self_fail=0 accepted=5667 rejected=7870
+      false_accept=0 false_reject=0 runtime=144.16s
+token self=1166 self_fail=0 accepted=5667 rejected=7870
+      false_accept=0 false_reject=0 runtime=219.02s
+
+language   tasks  mutations  ast_fa ast_fr token_fa token_fr
+css           46       377       0      0        0        0
+javascript   139      1647       0      0        0        0
+python        31       338       0      0        0        0
+tsx          176      2057       0      0        0        0
+typescript   774      9118       0      0        0        0
+```
+
+Both modes had **zero false accepts and zero false rejects** on 13,537 generated
+mutations. Token mode is ~1.52x slower and needs ~143 lines of comparison code;
+AST+closure needs ~92 lines and reuses the existing canonical tree. The benchmark
+also found and fixed two generator issues before this result: trailing-comma
+insertion inside a JSDoc directive comment, and CRLF/trailing whitespace inside
+multi-line template literals. Those are now excluded/treated as string content.
+
+Token rules implemented:
+
+- Python uses `tokenize` (INDENT/DEDENT kept, NEWLINE/NL/ENDMARKER dropped) so block
+  structure stays meaningful; incomplete prefixes yield the tokens emitted before
+  `TokenError`.
+- JS/TS/TSX/CSS use tree-sitter leaves; comments are dropped unless they are
+  directives (`# type:`, `# noqa`, `// @ts-`, `/* eslint-`, shebang etc., which are
+  kept as a separate token class). String values are compared without quote style;
+  semicolons and trailing commas are dropped; CRLF is normalised; JSX text runs are
+  whitespace-collapsed. Statement and import order are preserved.
+
+**Recommendation:** keep **AST+closure as the default** (`DEFAULT_COMPARE_MODE =
+"ast"`) because it is faster, smaller and already had zero errors; keep token mode
+selectable with `build_plan(..., compare_mode="token")` or a check-level
+`mode:"token"` because it removes the closure dependency and passed the same
+correctness bar. Both modes are available; neither is weakened to force a pass.
+
+The plan now emits no separate parse pass. A task is gated only by its code-match
+check; a malformed file is just a code mismatch. `run_checks` handles `mode` on
+`ast_match`; `simulate` runs code first, then an optional milestone exec.
+
 ## Cross-repo spec findings from the JS/TS run
 
 Wrong or ambiguous statements found by the data:
@@ -435,7 +499,7 @@ Wrong or ambiguous statements found by the data:
    path phases were bumped to the maximum dependency phase.
 5. **Next layout edges included tests.** `route.test.ts` was getting a layout edge.
    Test/spec files are excluded from convention edges; real page+route count is 78.
-6. **CSS `@config` is unsupported by tree-sitter-css 0.25.** It produced a syntax
+6. **CSS `@config` is unsupported by tree-sitter-css 0.25.** It produced a parse
    error on `globals.css`; mapping `@config` to the same-length `@import` for parsing
    preserves offsets/value and makes the prefix parse.
 7. **Dot in a basename is not an extension.** `./time-stretch.worker` was unresolved
@@ -489,6 +553,9 @@ Layer 3) is unchanged: that is verification of manifest claims, not of excerpts.
   milestones are not executed, and the executor is not a sandbox.
 - The learner simulator compares the workspace prefix before every write, so a
   tampered/deleted chunk fails closed. It does not test a real editor save event.
+- Directive comments are a distinct token class in token mode and are covered by the
+  fixed directive suite. AST mode still ignores comments, so the spec's separate
+  directive check for AST-mode plans is not emitted (pre-existing gap).
 
 ## Files and commits
 

@@ -1,16 +1,18 @@
 """Tree-sitter parsing, symbol/import extraction and pass checks.
 
 The prototype runs on a Python repository, so Python gets the full extractor.
-The other MVP grammars are loaded and can answer the syntax question; symbol
-extraction for them is deliberately minimal and is marked as such.
+The other MVP grammars are loaded for code matching and symbol extraction;
+their coverage is marked in parser provenance.
 """
 
 from __future__ import annotations
 
 import ast
+import io
 import json
 import posixpath
 import re
+import tokenize
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -67,7 +69,7 @@ def tree(language: str, data: bytes):
     return _parser(language).parse(data)
 
 
-def syntax_ok(data: bytes, language: str, allow_container_closure: bool = False) -> tuple[bool, dict]:
+def parse_ok(data: bytes, language: str, allow_container_closure: bool = False) -> tuple[bool, dict]:
     """Parse check with no ERROR/MISSING nodes.
 
     ``allow_container_closure`` exists for ``append_in`` prefixes in brace
@@ -737,7 +739,7 @@ def html_symbols(data: bytes) -> list[Symbol]:
 
 
 # --------------------------------------------------------------------------
-# Syntax and AST-normalised comparison
+# Parsing and code-match comparison
 
 
 def _css_parse_data(data: bytes) -> bytes:
@@ -757,6 +759,176 @@ def _close_braces(data: bytes) -> bytes:
 
 def _node_text(data: bytes, node) -> str:
     return data[node.start_byte:node.end_byte].decode("utf-8", "replace")
+
+
+DEFAULT_COMPARE_MODE = "ast"
+
+
+def _normalise_python_string(value: str) -> str:
+    raw = value
+    lowered = raw.lower()
+    for candidate in ("rf", "fr", "rb", "br", "r", "u", "b", "f"):
+        if lowered.startswith(candidate):
+            raw = raw[len(candidate):]
+            break
+    quote = ""
+    for candidate in ('"""', "'''", '"', "'"):
+        if raw.startswith(candidate) and raw.endswith(candidate) and len(raw) >= 2 * len(candidate):
+            quote = candidate
+            break
+    inner = raw[len(quote):-len(quote)] if quote else raw
+    try:
+        return str(ast.literal_eval(value))
+    except (ValueError, SyntaxError):
+        return inner
+
+
+def _directive_comment(text: str, language: str) -> bool:
+    """True for a tooling directive, not for prose that mentions a tool."""
+    body = text.strip()
+    if body.startswith("#!"):
+        return True
+    if language == PYTHON:
+        body = body.lstrip("#").strip()
+        return re.match(
+            r"^(type:|noqa\b|pyright:|pylint:|mypy:|fmt:|isort:|pragma:|"
+            r"coding[:=]|-\*- coding)",
+            body,
+        ) is not None
+    body = re.sub(r"^/\*+", "", body)
+    body = re.sub(r"\*+/$", "", body).strip()
+    body = re.sub(r"^//+", "", body).strip().lstrip("*").strip()
+    return re.match(
+        r"^(@ts-(check|ignore|expect-error|nocheck)\b|eslint-(disable|enable)\b|"
+        r"prettier-ignore\b|istanbul\s+ignore\b|@flow\b|global\s|exported\s)",
+        body,
+    ) is not None
+
+
+def python_token_stream(data: bytes) -> list[tuple[str, str]]:
+    """Token stream for Python, including INDENT/DEDENT.
+
+    ``tokenize`` keeps emitting tokens for an incomplete prefix and raises at the
+    end; the tokens emitted before the error are exactly what we need.
+    """
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    stream: list[tuple[str, str]] = []
+    try:
+        generator = tokenize.generate_tokens(io.StringIO(text).readline)
+        for tok in generator:
+            if tok.type in {tokenize.NEWLINE, tokenize.NL, tokenize.ENDMARKER, tokenize.ENCODING}:
+                continue
+            if tok.type == tokenize.COMMENT:
+                if _directive_comment(tok.string, PYTHON):
+                    stream.append(("DIRECTIVE", tok.string.strip()))
+                continue
+            if tok.type == tokenize.INDENT:
+                stream.append(("INDENT", ""))
+                continue
+            if tok.type == tokenize.DEDENT:
+                stream.append(("DEDENT", ""))
+                continue
+            if tok.type == tokenize.STRING:
+                stream.append(("STRING", _normalise_python_string(tok.string)))
+                continue
+            if tok.type == tokenize.NAME:
+                stream.append(("NAME", tok.string))
+                continue
+            if tok.type == tokenize.NUMBER:
+                stream.append(("NUMBER", tok.string))
+                continue
+            if tok.type == tokenize.OP:
+                stream.append(("OP", tok.string))
+                continue
+            if tok.type == tokenize.ERRORTOKEN and tok.string.strip():
+                stream.append(("ERRORTOKEN", tok.string))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return _drop_separators(stream)
+
+
+def _drop_separators(tokens: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Drop semicolons and trailing commas, keep other separators/order."""
+    out: list[tuple[str, str]] = []
+    for index, token in enumerate(tokens):
+        kind, value = token
+        if kind == "OP" and value == ";":
+            continue
+        if kind == "OP" and value == ",":
+            nxt = next((t for t in tokens[index + 1:] if t[0] != "COMMENT"), None)
+            if nxt is None or (nxt[0] == "OP" and nxt[1] in {")", "]", "}"}):
+                continue
+        out.append(token)
+    return out
+
+
+def cst_token_stream(language: str, data: bytes) -> list[tuple[str, str]]:
+    """Leaf token stream from a tree-sitter parse, tolerant of incomplete input."""
+    data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if language == PYTHON:
+        return python_token_stream(data)
+    result = tree(language, data)
+    stream: list[tuple[str, str]] = []
+
+    def walk(node, in_for: bool = False):
+        if node.type in {"comment", "html_comment", "line_comment", "block_comment"}:
+            text = data[node.start_byte:node.end_byte].decode("utf-8", "replace")
+            if _directive_comment(text, language):
+                stream.append(("DIRECTIVE", text.strip()))
+            return
+        if node.type == "string":
+            stream.append(("STRING", _string_value(node, data) or ""))
+            return
+        if node.type == "template_string":
+            raw = data[node.start_byte:node.end_byte].decode("utf-8", "replace")
+            stream.append(("TEMPLATE", raw))
+            return
+        if node.type == "jsx_text":
+            text = re.sub(r"\s+", " ", data[node.start_byte:node.end_byte].decode("utf-8", "replace")).strip()
+            if text:
+                stream.append(("JSX_TEXT", text))
+            return
+        child_for = in_for or node.type == "for_statement"
+        if not node.children:
+            if node.start_byte == node.end_byte:
+                return
+            text = data[node.start_byte:node.end_byte].decode("utf-8", "replace")
+            if not text.strip():
+                return
+            if node.type in LEAF_TEXT_TYPES or node.type in {
+                "identifier", "property_identifier", "type_identifier",
+                "number", "number_literal", "integer", "float", "regex",
+            }:
+                stream.append((node.type, text))
+            elif text == ";":
+                if child_for:
+                    stream.append(("OP_FOR_SEMI", ";"))
+            elif text in {",", "(", ")", "[", "]", "{", "}", ".", ":", "=", "=>"}:
+                stream.append(("OP", text))
+            else:
+                stream.append((node.type, text))
+            return
+        for child in node.children:
+            walk(child, child_for)
+
+    walk(result.root_node)
+    return _drop_separators(stream)
+
+
+def token_equal(language: str, actual: bytes, expected: bytes) -> bool:
+    if language == HTML:
+        return text_equal(actual, expected)
+    return cst_token_stream(language, actual) == cst_token_stream(language, expected)
+
+
+def compare_code(language: str, actual: bytes, expected: bytes,
+                 mode: str = DEFAULT_COMPARE_MODE,
+                 allow_container_closure: bool = False) -> bool:
+    if language == HTML:
+        return text_equal(actual, expected)
+    if mode == "token":
+        return token_equal(language, actual, expected)
+    return ast_equal(language, actual, expected, allow_container_closure)
 
 
 LEAF_TEXT_TYPES = {
@@ -820,6 +992,7 @@ def _canonical_node(language: str, data: bytes, node):
 
 
 def canonical_ast(language: str, data: bytes, allow_container_closure: bool = False):
+    data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     if language == CSS:
         data = _css_parse_data(data)
     if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"} and allow_container_closure:
@@ -934,8 +1107,8 @@ def module_aliases(language: str, data: bytes) -> list[tuple[str, str]]:
     return aliases
 
 
-def check_syntax(language: str, data: bytes, allow_container_closure: bool = False) -> dict:
+def parse_status(language: str, data: bytes, allow_container_closure: bool = False) -> dict:
     if language in {PYTHON, JAVASCRIPT, TYPESCRIPT, TSX, "jsx", HTML, CSS}:
-        ok, meta = syntax_ok(data, language, allow_container_closure)
+        ok, meta = parse_ok(data, language, allow_container_closure)
         return {"ok": ok, **meta}
     return {"ok": True, "skipped": True}

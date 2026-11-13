@@ -35,7 +35,7 @@ server builds a dependency graph, produces a deterministic base roadmap, asks an
 only for phase labels and per-task teaching prose, validates the result, and returns
 an ordered **plan**. The user retypes the original code into their own learner repo,
 task by task. A task passes when the learner's file matches the original at the task's
-source range (AST-normalised where a parser exists) and parses. A milestone may also
+source range (code-matched by AST or token stream where a parser exists). A milestone may also
 run the original repo's own tests locally. When all tasks pass, the learner repo
 behaves like the original.
 
@@ -58,7 +58,7 @@ source, referenced by commit, byte range and SHA-256, not embedded in the task.
 | Validate plan (topology, concatenation, cuts, schema) | server and extension | defence in depth |
 | Cache plan | server | keyed by content |
 | Store plan and original clone | extension | local |
-| Fetch original blob, compare learner file, syntax check | extension | local |
+| Fetch original blob, compare learner file by code match | extension | local |
 | Run milestones (original tests/build) | extension, learner machine | **untrusted code execution**; consent required |
 
 The server **never clones a repository and never runs a git binary on user input**.
@@ -89,7 +89,7 @@ User            Extension                              Server
  |                 | store plan, show task 1               |
  |  type task 1    |                                      |
  |---------------->| on save: fetch original blob          |
- |                 | syntax + AST match                    |
+ |                 | code match (AST or token)             |
  |                 | unlock next task                      |
  |  ...            |                                      |
  |  milestone      | run original tests locally (consent)  |
@@ -196,7 +196,7 @@ are the user's responsibility (10.3).
 | `mode` | string | R | Git mode: `100644`, `100755`, `120000` (symlink, excluded), `160000` (submodule, excluded). |
 | `is_binary` | boolean | R | Detected from NUL bytes / size / extension; binaries have no imports or symbols. |
 | `encoding` | string | O | `utf-8`, `utf-8-bom`, `latin-1` (only if decoded), or `binary`. MVP plans only UTF-8/ASCII source; others are excluded or degraded. |
-| `parser` | object | O | `{name, version, mode:"tree-sitter"|"regex"|"text", coverage:"syntax"|"declarations"|"calls", errors}`. Provenance, not a quality claim. |
+| `parser` | object | O | `{name, version, mode:"tree-sitter"|"regex"|"text", coverage:"parsed"|"declarations"|"calls", errors}`. Provenance, not a quality claim. |
 | `imports` | array | R | See 2.4. Empty array for files without imports. |
 | `symbols` | array | R | See 2.4. Empty array for files without symbols. |
 | `symbol_refs` | array | O | Intra-file references used by the definitions-before-uses validator: `{from, to, kind:"call"|"type"|"value"|"jsx", line, hard:boolean}`. Only for authorable files up to 2,000 symbols. |
@@ -811,7 +811,7 @@ Consequences:
 - The first chunk of a file includes the imports/preamble that precede the first
   symbol.
 - If a later chunk uses a function defined earlier, that is fine. If a function body
-  references a later-defined function, syntax still passes; runtime is only required
+  references a later-defined function, the code match still passes; runtime is only required
   at file completion.
 - A module-level hard forward reference (e.g. a Python decorator using a name defined
   later, a JS `const` used in a TDZ) would mean the original file is not runnable; the
@@ -856,9 +856,8 @@ one 17,662-line inline Babel script and a 744-line `<style>`. The prototype spli
 at HTML element starts, CSS rule starts, and JS top-level/nested statement boundaries
 into **92 tasks**: min 139 lines, median 200, p90 204, max 209; 91 are `append_in`
 inside the style/script container. Concatenation reproduces the file byte-for-byte,
-and every prefix parses with a check-only HTML closing-tag suffix (`</style>`,
-`</script>`, `</body>`, `</html>`). This is the intended embedded-region treatment,
-not one opaque HTML task.
+and every slice is source-ordered and checked, with no prefix parse gate. This is
+the intended embedded-region treatment, not one opaque HTML task.
 
 ### 4.4 Born-whole vs incrementally grown
 
@@ -960,7 +959,7 @@ re-validates rules 5–7 against its own clone before showing the task, so a cor
 plan cannot make the learner write the wrong bytes.
 
 Verified on PocketFlow `nodes.py`: cuts at 1–83, 84–239, 240–409, 410–536, 537–752,
-753–880; concatenation equals the file, and every prefix parses (`ast.parse`). ✅
+753–880; concatenation equals the file, and the cuts are top-level symbol boundaries. ✅
 The same check passes for `main.py`, `flow.py`, `utils/call_llm.py`,
 `utils/crawl_github_files.py`, `utils/crawl_local_files.py`. ✅
 
@@ -1036,7 +1035,7 @@ per-run doc overrides (the PocketFlow worked example uses `["README.md"]`).
 | `teaching` | object | R | `{goal, why_here, walkthrough[], senior_tradeoffs[], history_note}`; may be degraded but the object is always present. |
 | `confidence` | object | R | `{overall, ordering, splitting, teaching}`, each 0–1. |
 | `evidence` | object | O | `{ordering[], history[], splitting[]}`; bounded to 10 items each. |
-| `pass` | object | R | `{tier:"ast"|"milestone", checks:[], milestone_id:null|string}`. |
+| `pass` | object | R | `{tier:"task"|"milestone", checks:[], milestone_id:null|string}`. |
 | `size` | object | O | `{lines, bytes, symbols}` for UI. |
 
 Removed from the draft:
@@ -1150,34 +1149,36 @@ assert sha256(prefix) == expected_prefix_sha256
 
 ```json
 "pass": {
-  "tier": "ast",
+  "tier": "task",
   "checks": [
-    {"type":"syntax","path":"nodes.py","parser":"tree-sitter-python@0.23.x"},
     {"type":"ast_match","path":"nodes.py","normalizer":"py-tree-sitter-v1",
-     "expected":"prefix","prefix_sha256":"5f4d69be..."}
+     "mode":"ast","expected":"prefix","prefix_sha256":"5f4d69be..."}
   ],
   "milestone_id": null
 }
 ```
 
-- `tier:"ast"` is the default. `tier:"milestone"` adds the referenced milestone
-  command after the AST checks pass.
+- `tier:"task"` is the default and means code match only. `tier:"milestone"`
+  adds the referenced milestone command after the code-match checks pass.
+- `ast_match.mode` is `"ast"` (AST + closure, default) or `"token"` (token stream).
+  Both compare the same normalised content; the mode is recorded so a plan is
+  reproducible. A malformed file is a code mismatch, not a separate syntax error.
 - A milestone task also carries an `exec` check `{type:"exec", milestone_id}`. The
   check is deferred to the milestone executor; a task runner without an executor
   fails it rather than silently skipping it. The executor requires explicit consent
   and workspace trust, runs only in the learner workspace, and refuses server mode
   (8.4).
-- Check types: `syntax`, `ast_match`, `text_match` (config/docs without an AST),
+- Check types: `ast_match` (with `mode:"ast"|"token"`), `text_match` (config/docs/HTML),
   `json_value` (JSON config), `file_exists`, `file_sha256`, `exec` (milestone only).
 - `text_match` carries `expected_prefix_sha256` (or `expected_sha256` for a whole
   file) and `normalizer:"text-v1"`; the validator normalises CRLF and trailing
-  whitespace per 6.6. `file_sha256` is a final-only **evidence** check for
+  whitespace per 6.5. `file_sha256` is a final-only **evidence** check for
   text/config tasks: source code is gated by `ast_match`, because comments and
   whitespace are not retyped (10.3 decision 7) and a byte-exact hash gate on every
   final code task would contradict that. The plan may still include `file_sha256`
   for an explicit byte-identical target when the product wants one.
-- Every task must have at least one content check and one syntax check if the
-  language has a parser. A config/doc task can use `text_match` + `file_exists`.
+- Every task must have one content check. A config/doc/HTML task can use
+  `text_match` + `file_exists`; source code uses `ast_match`.
   An empty file uses `file_exists` + `file_sha256` and no parser check (4.8).
 - For a file group, every target file has its own checks; all must pass.
 
@@ -1252,7 +1253,7 @@ before the plan is returned.
    modes; cuts.
 5. **Provisioning**: non-authorable paths exist, hashes match, no overlap with tasks,
    ordering valid.
-6. **Cut validity**: each prefix parses; cuts at allowed boundaries.
+6. **Cut validity**: cuts are at allowed AST/source boundaries.
 7. **Definitions before uses**: hard module-level edges respected.
 8. **Framework/role rules**: bootstrap first, tests after subject, docs last.
 9. **LLM proposals**: only allowed adjustments; no new files/symbols/tasks.
@@ -1272,7 +1273,6 @@ before the plan is returned.
 | `E_GAP` / `E_OVERLAP` | File slices do not partition | Reject plan |
 | `E_PROVISION` | Provisioning path missing, hash mismatch, overlaps a task | Reject plan |
 | `E_CUT` | Cut inside a node/string/JSX text | Reject chunk; widen to enclosing node |
-| `E_PREFIX` | Expected prefix does not parse | Reject cut; widen |
 | `E_DEF_USE` | Hard module-level use before definition | Reject task order; choose a later cut |
 | `E_PHASE` | Hard edge crosses phase backwards | Reject boundary |
 | `E_TEST` | Test before subject | Move test after subject |
@@ -1288,46 +1288,63 @@ Repair rules: only cosmetic/ambiguous failures are repaired (widening a cut, mov
 test/doc, dropping teaching). Structural failures reject the manifest or fall back to
 the deterministic base plan. Never silently drop a file or a hard dependency.
 
-### 6.3 AST-normalised comparison
+### 6.3 Code match (AST or token)
 
 The pass check compares the learner's file against the **expected partial file**
 (lines `1..end_line` of the original), not the whole file, for every step. This is
 why source-order slices matter (4.2). At the final step the expected partial is the
 whole file.
 
-Ignored vs required, per language:
+**There is no separate parse pass check.** A malformed file is simply a code
+mismatch; the learner's IDE shows diagnostics, and VS Code diagnostics are not a pass
+condition. The plan emits only a code-match check (`ast_match`, with a `mode`) and
+optional text/file checks.
 
-| Construct | Python (`py-*`) | JS/TS (`js-*`) | HTML/CSS |
-|---|---|---|---|
-| Whitespace, indentation, blank lines | Ignored | Ignored | Ignored between elements/rules |
-| Ordinary comments | Ignored | Ignored | Ignored |
-| Docstrings / string literals | **Kept** (semantic) | **Kept** | Text kept (JSX/HTML rules) |
-| Quote style | Ignored | Ignored (string value compared) | Ignored |
-| Trailing commas / semicolons | Ignored | Ignored | Ignored |
-| Parentheses | Ignored where AST-equivalent | Kept where precedence could change | n/a |
-| Import order | **Order-sensitive** | **Order-sensitive** | n/a |
-| Statement/symbol order | **Order-sensitive** | **Order-sensitive** | **Order-sensitive** |
-| Directive comments (`# type:`, `# noqa`, `// @ts-`, `/* eslint-`, shebang, coding cookie) | Separate check | Separate check | n/a |
-| JSX text whitespace | n/a | Normalised per React whitespace rules | n/a |
-| CSS declaration order | n/a | n/a | **Order-sensitive** (cascade) |
-| HTML attribute order | n/a | n/a | Ignored (sorted) |
+Two comparison modes are implemented and selectable per plan
+(`build_plan(..., compare_mode="ast"|"token")`) or per check (`mode`):
 
-Justification:
+| Construct | AST + closure (`mode:"ast"`) | Token stream (`mode:"token"`) |
+|---|---|---|
+| Whitespace, indentation, blank lines | Ignored | Ignored (Python INDENT/DEDENT kept) |
+| Ordinary comments | Ignored | Ignored |
+| Directive comments (`# type:`, `# noqa`, `// @ts-`, `/* eslint-`, shebang) | Separate check | Kept as a directive token |
+| Docstrings / string literals | **Kept** (semantic) | **Kept** (string value, quote style ignored) |
+| Quote style | Ignored | Ignored (value compared) |
+| Trailing commas / semicolons | Ignored | Ignored (trailing commas and semicolons dropped; `for(;;)` semicolons preserved) |
+| Parentheses | Ignored where AST-equivalent | Punctuation tokens kept except separators |
+| Import order | **Order-sensitive** | **Order-sensitive** |
+| Statement/symbol order | **Order-sensitive** | **Order-sensitive** |
+| JSX text whitespace | Normalised | Whitespace-collapsed JSX text token |
+| CSS declaration order | **Order-sensitive** | **Order-sensitive** |
+| HTML attribute order | Ignored | n/a (HTML uses exact text) |
+
+Rules that apply to both modes:
 
 - **Comments ignored**: the product is retyping code, not reproducing commentary.
-  Comments are teaching material; requiring them would fail users for prose, not
-  behaviour. Directive comments are the exception because they change tooling
-  behaviour, so they are compared separately.
-- **Whitespace/formatting ignored**: AST comparison should measure structure, not
-  style. The original formatting is still shown in the task; the check is semantic.
+  Directive comments are the exception because they change tooling behaviour and are
+  kept separately.
+- **Whitespace/formatting ignored**: the check measures structure, not style. The
+  original formatting is still shown in the task.
 - **Docstrings/strings kept**: they are runtime values (`__doc__`, messages), not
-  formatting.
-- **Import/statement order kept**: the plan's source-order invariant and the
-  concatenation check rely on order; allowing reordering would make the expected
-  prefix ambiguous. A learner who follows the task writes the original order.
-- **Directive comments separate**: CPython `ast` ignores `# type: ignore` (verified:
-  adding it leaves `ast.dump` equal), so a separate lexical check is required if the
-  milestone runs mypy/pyright.
+  formatting. Quote style is normalised; string values are compared.
+- **Import/statement order kept**: the source-order invariant and concatenation rely
+  on order. A learner who follows the task writes the original order.
+- **Incomplete prefixes**: AST mode appends missing closing delimiters for the check
+  only when a prefix ends inside an open brace container; token mode parses/tokenises
+  the incomplete prefix directly and needs no synthetic closure. Neither mode turns
+  an incomplete prefix into a separate pass gate.
+- **HTML** is the accepted exception: it uses exact `text_match` for slices, not the
+  code-match modes.
+
+Benchmark (all 1,166 code task prefixes from PocketFlow, gitdiagram, codeflow and the
+four sample repos; 13,537 deterministic mutations): both modes had **0 false accepts
+and 0 false rejects**. Ground truth for equivalence is canonical AST equality, not
+either mode's verdict; mutations whose oracle verdict contradicts the intended class
+are dropped. A fixed directive suite verifies that ordinary comments are ignored while
+`# type:`, `# noqa`, `// @ts-`, `eslint-disable` and `prettier-ignore` changes are not.
+AST+closure took 144.2 s and ~92 lines of comparison code;
+token mode took 219.0 s and ~143 lines. AST+closure is the default; token mode is
+available with `compare_mode="token"`. Full data is in `prototype/REPORT.md`.
 
 Verified Python oracle (CPython 3.12, ✅):
 
@@ -1341,48 +1358,11 @@ Verified Python oracle (CPython 3.12, ✅):
 | `# type: ignore` appended | yes (AST ignores it; separate check needed) |
 | Trailing comma / quote style variant | yes |
 
-JS/TS/TSX/CSS profiles are **partly verified** in the prototype. The canonical
-traversal drops comments, whitespace and optional punctuation; compares identifier,
-string, number and type text; unwraps parentheses; and sorts HTML attributes. It ran
-on all gitdiagram tasks (789 source files) and codeflow's JavaScript/TypeScript tasks;
-the wrong-character negative test was rejected, while CRLF-only and comment-only
-rewrites were accepted. A conformance corpus for JSX text, template literals, regex
-literals, ASI, optional chaining and HTML entities is still **❌ unverified**. HTML
-tasks use exact `text_match` in the prototype because the HTML AST normaliser is not
-trusted for embedded script/style regions; that is stronger than the planned
-whitespace-insensitive HTML rule, not weaker.
+JS/TS/TSX/CSS profiles are verified on the two real repos and the sample repos by
+the benchmark above. A conformance corpus for JSX text, template literals, regex
+literals, ASI, optional chaining and HTML entities remains **❌ unverified**.
 
-### 6.4 Syntax checks
-
-- **Python**: tree-sitter-python parse with no `ERROR`/`MISSING` nodes. This is a
-  parse check, not a full compile: `return` outside a function, duplicate arguments
-  and similar semantic errors may pass. The CPython `ast` oracle was used for the
-  normalisation rules, but the extension cannot assume Python is installed.
-- **JavaScript/TypeScript**: tree-sitter parse with no errors. Optional cross-check:
-  `node --check` on `.js`, `.mjs`, `.cjs` and `.ts` (Node v26.13.1 here exits 0 on
-  gitdiagram `src/lib/site.ts`; it fails on `.tsx` with
-  `ERR_UNKNOWN_FILE_EXTENSION`). Do not rely on Node for TSX. ⚠️
-- **`append_in` prefixes in brace languages (implemented and measured).** A raw
-  source prefix that ends inside an open class/function/object literal has no closing
-  `}` and cannot parse as a complete program. The prototype chooses option (a):
-  synthesize the missing closing delimiters for the syntax check only and record
-  `synthetic_closure:true` in the task result. Real data: gitdiagram's
-  `workers/presence/src/index.ts` needs 5 mid-class tasks for the 544-line `Presence`
-  class; 4 of the 5 prefixes fail a plain parse and all 5 pass with one closing brace.
-  codeflow's `index.html` needs 91 `append_in` tasks inside `<style>`/`<script>`; a
-  plain prefix parse fails and a closing-tag suffix (`</style>`/`</script></body>
-  </html>`) passes. Python prefixes need no closure because EOF dedents an open class.
-  The structural alternative (b) remains valid but is not implemented. Production
-  trust for TSX decorators and nested JSX remains **⚠️ unverified**.
-- **HTML/CSS**: tree-sitter parse; HTML should tolerate unknown tags; CSS should
-  tolerate custom properties. Embedded `<script>`/`<style>` are parsed by their own
-  language and the region is checked separately.
-- **Config**: JSON via `JSON.parse`; YAML/TOML via a pinned library; Markdown/text
-  via exact text. No execution.
-- A syntax failure reports the parser's line/column only. No hints or fixes (product
-  decision).
-
-### 6.5 Definitions before uses
+### 6.4 Definitions before uses
 
 - Build `symbol_refs` from the parser for authorable files. Classify `hard` only for
   module-level evaluation: Python class bases/decorators/default arguments/module
@@ -1396,19 +1376,19 @@ whitespace-insensitive HTML rule, not weaker.
 - Cross-file: the file-level import edge already enforces definition-before-use at
   file granularity.
 
-### 6.6 Language differences summary
+### 6.5 Language differences summary
 
-| Language | Normaliser | Syntax | Special cases |
+| Language | AST mode | Token mode | Special cases |
 |---|---|---|---|
-| Python | `py-tree-sitter-v1` | tree-sitter-python | Docstrings kept; import order kept; directives separate; decorators part of node. |
-| JS | `js-tree-sitter-v1` | tree-sitter-javascript / `node --check` | ASI, optional semicolons, template literals, JSX if `.jsx`. |
-| TS | `ts-tree-sitter-v1` | tree-sitter-typescript / `node --check` for `.ts` | Type-only imports; interfaces/types erased at runtime but kept in AST; path aliases. |
-| TSX/JSX | `tsx-tree-sitter-v1` | tree-sitter-typescript + JSX | JSX text whitespace; component naming; no `node --check`. |
-| HTML | `html-tree-sitter-v1` | tree-sitter-html | Attribute order ignored; whitespace-only text ignored; embedded script/style sub-parsed. |
-| CSS | `css-tree-sitter-v1` | tree-sitter-css | Declaration order kept; hex/quotes normalised; `@import`/`url()` edges. |
-| JSON | `json-value-v1` | `JSON.parse` | Object key order ignored; number/string values exact. |
-| YAML/TOML | `data-value-v1` | pinned parser | Anchors/aliases resolved; key order ignored. ❌ parser choice unverified. |
-| Markdown/text | `text-v1` | none | CRLF normalised; trailing whitespace ignored; exact otherwise. |
+| Python | `py-tree-sitter-v1` | `tokenize` INDENT/DEDENT | Docstrings kept; import order kept; directives separate; decorators part of node. |
+| JS | `js-tree-sitter-v1` | tree-sitter leaves | ASI, optional semicolons, template literals, JSX if `.jsx`. |
+| TS | `ts-tree-sitter-v1` | tree-sitter leaves | Type-only imports; interfaces/types kept in AST; path aliases. |
+| TSX/JSX | `tsx-tree-sitter-v1` | tree-sitter leaves | JSX text whitespace; component naming. |
+| HTML | `html-tree-sitter-v1` | exact `text-v1` | Exact text for slices; embedded script/style sub-parsed. |
+| CSS | `css-tree-sitter-v1` | tree-sitter leaves | Declaration order kept; hex/quotes normalised; `@import`/`url()` edges. |
+| JSON | `json-value-v1` | n/a | Object key order ignored; number/string values exact. |
+| YAML/TOML | `data-value-v1` | n/a | Anchors/aliases resolved; key order ignored. ❌ parser choice unverified. |
+| Markdown/text | `text-v1` | n/a | CRLF normalised; trailing whitespace ignored; exact otherwise. |
 
 ---
 
@@ -1462,7 +1442,7 @@ Every parsed file records `parser.mode` and `parser.coverage`. If the tree-sitte
 grammar is missing or the parse has errors:
 
 - fall back to a regex/text mode only for classification and coarse symbols;
-- set `parser.coverage:"syntax"` or `"text"`, `parse_errors > 0`;
+- set `parser.coverage:"parsed"` or `"text"`, `parse_errors > 0`;
 - lower `confidence.ordering`/`splitting`;
 - never claim call-level edges.
 
@@ -1475,7 +1455,7 @@ Known grammar gap (✅): tree-sitter-css 0.25 errors on Tailwind `@config`. The
 prototype replaces `@config` with the same-length `@import` for parsing only, which
 preserves offsets, line numbers and the directive value in the AST. Other unknown
 at-rules need the same treatment or a real fallback; do not mark the file
-`coverage:"syntax"` as trustworthy until its directives parse.
+`coverage:"parsed"` as trustworthy until its directives parse.
 
 ---
 
@@ -1530,7 +1510,7 @@ Test detection ignores files under `tests/fixtures/` and `examples/`; fixture co
   hard edge test -> subject). The milestone runs after the test tasks are complete.
 - **Milestone task**: the last non-doc task in the covered set gets
   `pass.tier:"milestone"`, `milestone_id`, and an `exec` check; earlier tasks stay
-  `tier:"ast"`. `milestones[].after_task_id` must equal that task. The validator
+  `tier:"task"`. `milestones[].after_task_id` must equal that task. The validator
   rejects a milestone before a non-doc task or an `exec` check on a non-milestone task.
 - **Docs**: after the milestone, so a passing build is not blocked by prose.
 
@@ -1543,7 +1523,7 @@ no milestone (section 8.3). The extension shows all commands before running any.
 ### 8.3 Repos without tests, or whose build fails
 
 - **No tests detected**: `tooling.test_commands` empty, `milestones: []`. Every task
-  is `tier:"ast"`; the final task completes when the code matches. This is the
+  is `tier:"task"`; the final task completes when the code matches. This is the
   PocketFlow/Codebase case (no `tests/`, no `pyproject.toml`, no CI test config) and
   the prototype `notests` variant. ✅
 - **Tests detected but the original build is broken**: the extension cannot know
@@ -1773,7 +1753,7 @@ Task 1 (config, whole file, text check):
   "confidence": {"overall": 0.95, "ordering": 0.99, "splitting": 0.99, "teaching": 0.7},
   "evidence": {"ordering": [], "history": [{"commit": "41ecb66"}]},
   "pass": {
-    "tier": "ast",
+    "tier": "task",
     "checks": [
       {"type": "file_exists", "path": "requirements.txt"},
       {"type": "text_match", "path": "requirements.txt", "normalizer": "text-v1"}
@@ -1831,11 +1811,10 @@ Task 7 (chunk, append, AST prefix check):
     "splitting": [{"type": "ast_boundary", "after": "FetchRepo"}]
   },
   "pass": {
-    "tier": "ast",
+    "tier": "task",
     "checks": [
-      {"type": "syntax", "path": "nodes.py", "parser": "tree-sitter-python@0.23.x"},
       {"type": "ast_match", "path": "nodes.py", "normalizer": "py-tree-sitter-v1",
-       "expected": "prefix", "prefix_sha256": "5f4d69be0555ab8159049011b321f81ee5b08cd47e2b2ee1769f43831ec4e9ff"}
+       "mode": "ast", "expected": "prefix", "prefix_sha256": "5f4d69be0555ab8159049011b321f81ee5b08cd47e2b2ee1769f43831ec4e9ff"}
     ],
     "milestone_id": null
   }
@@ -1885,11 +1864,10 @@ Task 12 (whole file, after all nodes chunks):
     "history": [{"commit": "dc4d445"}]
   },
   "pass": {
-    "tier": "ast",
+    "tier": "task",
     "checks": [
-      {"type": "syntax", "path": "flow.py", "parser": "tree-sitter-python@0.23.x"},
       {"type": "ast_match", "path": "flow.py", "normalizer": "py-tree-sitter-v1",
-       "expected": "prefix", "prefix_sha256": "67af50f8b00126fb2e9e81237335897fcdf390318a4c96908af1110e236f89cf"}
+       "mode": "ast", "expected": "prefix", "prefix_sha256": "67af50f8b00126fb2e9e81237335897fcdf390318a4c96908af1110e236f89cf"}
     ],
     "milestone_id": null
   }
@@ -1900,15 +1878,15 @@ Task 12 (whole file, after all nodes chunks):
 
 Verified by slicing the real blobs (✅):
 
-| File | Slices | Concatenation == file | Every prefix parses (CPython) |
+| File | Slices | Concatenation == file | Cut boundaries |
 |---|---|---|---|
-| `nodes.py` | 1–83, 84–239, 240–409, 410–536, 537–752, 753–880 | yes | yes |
-| `utils/call_llm.py` | 1–185 | yes | yes |
-| `utils/crawl_github_files.py` | 1–383 | yes | yes |
-| `utils/crawl_local_files.py` | 1–147 | yes | yes |
-| `flow.py` | 1–33 | yes | yes |
-| `main.py` | 1–111 | yes | yes |
-| `requirements.txt` | 1–8 | yes | n/a (text) |
+| `nodes.py` | 1–83, 84–239, 240–409, 410–536, 537–752, 753–880 | yes | top-level symbols |
+| `utils/call_llm.py` | 1–185 | yes | file |
+| `utils/crawl_github_files.py` | 1–383 | yes | file |
+| `utils/crawl_local_files.py` | 1–147 | yes | file |
+| `flow.py` | 1–33 | yes | file |
+| `main.py` | 1–111 | yes | file |
+| `requirements.txt` | 1–8 | yes | file |
 
 Every full source-blob SHA-256 value in this spec appears below. All are SHA-256 of
 raw bytes from the **HEAD blob** `05b24cb...`; `source_ref.commit` is always HEAD. The
@@ -2069,7 +2047,7 @@ The human accepted the recommendations for all seven items:
 
 1. **Oversized JS/TS functions.** Split above ~600 lines only when the body has
    independent nested declarations, cutting at statement boundaries with the
-   `append_in` closure-assisted syntax check; otherwise keep one `symbol` task with
+   `append_in` AST closure for incomplete prefixes; otherwise keep one `symbol` task with
    `W_OVERSIZED`. The 600 threshold is unmeasured.
 2. **Source imports of build outputs** (e.g. gitdiagram `../.open-next/*`): warn and
    record them as generated/external dependencies, not as missing source.
@@ -2231,7 +2209,7 @@ RESULT: PASS
 ```
 
 The 14 task IDs and dependencies match 9.4; the `nodes.py` cuts match 9.6. The
-prototype also found and corrected the spec problems listed in 2.5, 2.6, 5.6, 6.4,
+prototype also found and corrected the spec problems listed in 2.5, 2.6, 5.6, 6.3,
 7.1 and 9.2. Full commands, negative-test detail and limitations are in
 `prototype/REPORT.md`.
 
@@ -2280,7 +2258,7 @@ spec 6.3 and 10.3 decision 7 require.
 | VS Code extension, forks, no standalone app | Matches. The profile also has an earlier "commercial desktop app / company only provides an API" bullet; the later confirmed extension and client/server split decisions win. No spec change. |
 | Client clones/parses/checks; server graphs/plans/validates/caches; server never clones | Matches. Teaching source is uploaded by the client as bounded excerpts (10.3 decision 6); the server does not fetch or verify it. |
 | Cache key `(repo, commit SHA, manifest_hash, planner_version)` | Matches. |
-| Output is an ordered task list; retype original code; AST-normalised + syntax; no new code | Matches. |
+| Output is an ordered task list; retype original code; code match (AST or token); no new code | Matches. |
 | Milestones may add the repo's own build/test; no tests -> code match only | Matches; build commands only accompany a test command, and build-only repos get no milestone. This is an interpretation, not a contradiction. |
 | No hints/test generation/error explanation; LLM server-side only | Matches. |
 | Non-authorable files | Profile now records the materialise/hash/`not_retyped` decision (line 40); spec matches in 4.6, 5.8 and 10.3. |

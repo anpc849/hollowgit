@@ -20,7 +20,6 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from aicore import parsers  # noqa: E402
 from aicore.manifest import build_manifest, canonical_bytes, manifest_hash  # noqa: E402
 from aicore.plan import build_plan  # noqa: E402
 from aicore.simulate import (  # noqa: E402
@@ -42,58 +41,6 @@ DEFAULT_REPO = os.path.join(
 def publish(label: str, ok: bool, detail: str = "") -> bool:
     print(f"[{'PASS' if ok else 'FAIL'}] {label}" + (f": {detail}" if detail else ""))
     return ok
-
-
-def synthetic_brace_prefix_test() -> list[dict]:
-    """Spec 6.4 syntax check on append_in prefixes in brace languages.
-
-    Synthetic snippets only: the PocketFlow repo is Python.  Marked synthetic in
-    REPORT.md.
-    """
-    results = []
-    js = (
-        b"class A {\n"
-        b"  m1() {\n"
-        b"    return 1;\n"
-        b"  }\n"
-        b"\n"
-        b"  m2() {\n"
-        b"    return 2;\n"
-        b"  }\n"
-        b"}\n"
-    )
-    ts = js.replace(b"return 1;", b"return 1 as number;")
-    tsx = (
-        b"class A {\n"
-        b"  render() {\n"
-        b"    return <div>hi</div>;\n"
-        b"  }\n"
-        b"\n"
-        b"  other() {\n"
-        b"    return null;\n"
-        b"  }\n"
-        b"}\n"
-    )
-    py = b"class A:\n    def m1(self):\n        return 1\n\n    def m2(self):\n        return 2\n"
-    cases = [
-        ("javascript", js, js[: js.index(b"  m2")]),
-        ("typescript", ts, ts[: ts.index(b"  m2")]),
-        ("tsx", tsx, tsx[: tsx.index(b"  other")]),
-        ("python", py, py[: py.index(b"    def m2")]),
-    ]
-    for language, full, prefix in cases:
-        plain_ok, _ = parsers.syntax_ok(prefix, language, allow_container_closure=False)
-        closed_ok, meta = parsers.syntax_ok(prefix, language, allow_container_closure=True)
-        full_ok, _ = parsers.syntax_ok(full, language)
-        results.append({
-            "language": language,
-            "synthetic": True,
-            "full_parses": full_ok,
-            "prefix_parses_plain": plain_ok,
-            "prefix_parses_with_closure": closed_ok,
-            "closure": meta,
-        })
-    return results
 
 
 def main() -> int:
@@ -177,15 +124,6 @@ def main() -> int:
         if not ok:
             failures.append(item["name"])
 
-    print("== Synthetic JS/TS append_in prefix check ==")
-    for item in synthetic_brace_prefix_test():
-        publish(
-            f"synthetic {item['language']}: plain prefix parse vs closure",
-            item["full_parses"] and (item["prefix_parses_with_closure"] or item["prefix_parses_plain"]),
-            f"plain={item['prefix_parses_plain']} closure={item['prefix_parses_with_closure']} "
-            f"synthetic={item['synthetic']}",
-        )
-
     if args.out:
         os.makedirs(args.out, exist_ok=True)
         with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as handle:
@@ -198,7 +136,7 @@ def main() -> int:
     if failures:
         print(f"RESULT: FAIL ({len(failures)}): {', '.join(failures)}")
         return 1
-    print("RESULT: PASS (steps 1-5, negative tests, synthetic JS/TS check)")
+    print("RESULT: PASS (steps 1-5, negative tests)")
     return 0
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import json
 from dataclasses import dataclass
 
 from . import parsers
@@ -82,6 +81,12 @@ def validate_plan(plan: dict, extraction: Extraction) -> list[Issue]:
     if len(set(task_ids)) != len(task_ids):
         issues.append(Issue("E_SCHEMA", "duplicate task id"))
     for task in tasks:
+        pass_spec = task.get("pass") or {}
+        if pass_spec.get("tier") not in {"task", "milestone"}:
+            issues.append(Issue("E_SCHEMA", "pass.tier must be task or milestone", task_id=task["id"]))
+        for check in pass_spec.get("checks", []):
+            if check.get("type") == "ast_match" and check.get("mode", "ast") not in {"ast", "token"}:
+                issues.append(Issue("E_SCHEMA", "ast_match.mode must be ast or token", task_id=task["id"]))
         for dep in task.get("depends_on", []):
             if dep not in by_id:
                 issues.append(Issue("E_GRAPH", f"unknown dependency {dep}", task_id=task["id"]))
@@ -143,8 +148,8 @@ def validate_plan(plan: dict, extraction: Extraction) -> list[Issue]:
                 at_line_start = data[start - 1:start] == b"\n"
                 symbol_lines = {s["start_line"] for s in files[path]["symbols"]}
                 if files[path]["language"] == parsers.HTML:
-                    # Inline script/style has no single symbol table; the prefix
-                    # syntax check below is the boundary check for HTML cuts.
+                    # Inline script/style has no single symbol table; the
+                    # source-order cut line is the boundary check for HTML.
                     valid_cut = at_line_start
                 else:
                     valid_cut = at_line_start and cut_line in symbol_lines
@@ -155,16 +160,6 @@ def validate_plan(plan: dict, extraction: Extraction) -> list[Issue]:
                 issues.append(Issue("E_SCHEMA", "first slice must be mode create", path, task["id"]))
             if start > 0 and mode not in {"append", "append_in"}:
                 issues.append(Issue("E_SCHEMA", "later slice must append", path, task["id"]))
-            # Prefix parse check.
-            if files[path]["class"] == "source" and data:
-                ok, _ = parsers.syntax_ok(
-                    data[:end], files[path]["language"],
-                    allow_container_closure=(mode == "append_in" or files[path]["language"] in {
-                        parsers.JAVASCRIPT, parsers.TYPESCRIPT, parsers.TSX, "jsx", parsers.HTML,
-                    }),
-                )
-                if not ok:
-                    issues.append(Issue("E_PREFIX", f"prefix 1-{end} does not parse", path, task["id"]))
 
     for path in sorted(authorable):
         entries = slices_by_path.get(path, [])
@@ -348,26 +343,17 @@ def run_checks(task: dict, workspace: str, extraction: Extraction, skip_exec: bo
                 ok = data is not None
             elif data is None:
                 detail = "file missing"
-            elif kind == "syntax":
-                language = _file_language(path, extraction)
-                result = parsers.check_syntax(
-                    language, data,
-                    allow_container_closure=(target_file.get("mode") == "append_in" or language in {
-                        parsers.JAVASCRIPT, parsers.TYPESCRIPT, parsers.TSX, "jsx", parsers.HTML,
-                    }),
-                )
-                ok = result.get("ok", False)
-                detail = json.dumps(result)
             elif kind == "ast_match":
                 expected = extraction.blobs[path][: target_file["source_ref"]["end_byte"]]
                 language = _file_language(path, extraction)
-                ok = parsers.ast_equal(
+                ok = parsers.compare_code(
                     language, data, expected,
+                    mode=check.get("mode", parsers.DEFAULT_COMPARE_MODE),
                     allow_container_closure=(language in {
                         parsers.JAVASCRIPT, parsers.TYPESCRIPT, parsers.TSX, "jsx",
                     }),
                 )
-                detail = "AST equal" if ok else "AST differs"
+                detail = "code match" if ok else "code differs"
             elif kind == "text_match":
                 expected = extraction.blobs[path][: target_file["source_ref"]["end_byte"]]
                 ok = parsers.text_equal(data, expected)

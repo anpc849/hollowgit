@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 
-from . import negatives, parsers
+from . import negatives
 from .manifest import build_manifest
 from .plan import PlanRejected, build_plan
 from .simulate import simulate
@@ -78,25 +78,6 @@ def _repo_metrics(plan: dict, extraction) -> dict:
         i for f in files.values() for i in f["imports"]
         if (i.get("resolved_path") or "").rsplit("/", 1)[-1].startswith("index.")
     ]
-    append_in_examples = []
-    for task in tasks:
-        target = task["target"]["files"][0]
-        if target.get("mode") != "append_in":
-            continue
-        path = target["path"]
-        prefix = extraction.blobs[path][: target["source_ref"]["end_byte"]]
-        language = files[path]["language"]
-        plain, _ = parsers.syntax_ok(prefix, language, allow_container_closure=False)
-        closed, meta = parsers.syntax_ok(prefix, language, allow_container_closure=True)
-        append_in_examples.append({
-            "path": path,
-            "start_line": target["source_ref"]["start_line"],
-            "end_line": target["source_ref"]["end_line"],
-            "container": target.get("container"),
-            "prefix_parses_plain": plain,
-            "prefix_parses_with_closure": closed,
-            "closure": meta,
-        })
     reason_counts: dict[str, int] = {}
     for entry in plan["provisioning"]:
         reason_counts[entry["reason"]] = reason_counts.get(entry["reason"], 0) + 1
@@ -112,7 +93,6 @@ def _repo_metrics(plan: dict, extraction) -> dict:
         "provisioning_reasons": reason_counts,
         "split_files": plan["stats"]["split_files"],
         "append_in_tasks": plan["stats"]["append_in_tasks"],
-        "append_in_examples": append_in_examples[:8],
         "oversized_symbol_tasks": plan["stats"]["oversized_symbol_tasks"],
         "imports_total": plan["stats"]["imports_total"],
         "imports_unresolved": plan["stats"]["imports_unresolved"],
