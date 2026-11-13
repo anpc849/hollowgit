@@ -435,7 +435,10 @@ quote style, semicolon, trailing comma and CRLF (equivalent). Ground truth is th
 canonical AST oracle (the same structural comparison AST mode uses, including its
 closure rule for incomplete brace-language prefixes), never the token mode's verdict.
 A generated mutation is kept only when the oracle's verdict matches its intended
-class; otherwise it is dropped. That keeps labels independent of the mode under test.
+class; otherwise it is dropped. That keeps labels independent of the mode under test,
+but it is circular for AST mode: the label comes from the same comparison the AST
+checker performs. The `Independent oracle (AST mode)` section below replaces that
+label source with mutation-construction labels.
 A fixed directive suite also passes: ordinary comments (including prose that mentions
 `eslint` or `prettier`) are ignored, while `# type:`, `# noqa`, `// @ts-`,
 `eslint-disable`, `prettier-ignore` and `istanbul ignore` changes are rejected.
@@ -576,6 +579,311 @@ identity, so two identical adjacent code lines could make a move indistinguishab
 HTML/CSS directives are not checked; `# pyright:`/`# mypy:` are an intentional
 deviation from the requested list, kept for compatibility with token mode.
 
+## Independent oracle (AST mode)
+
+The comparison in the previous section labels each mutation with canonical AST
+equality, which is the same comparison AST mode uses. That makes its
+"0 false accepts / 0 false rejects" circular for AST mode. `prototype/oracle_ast.py`
+breaks the circle: the expected verdict comes only from the constructor that
+produced the mutation. The AST checker is run afterwards and never influences the
+label. A case counts as accepted only when its `ast_match` check passes and, when
+the task carries one, its `directive_match` check also passes. `file_sha256` and
+`text_match` are not part of this verdict; including a byte hash would reject every
+mutation by construction.
+
+Command (all in-scope AST prefixes; the script also writes
+`prototype/out/oracle_ast_summary.json` and `prototype/out/ambiguous_ast.jsonl`,
+both git-ignored):
+
+```bash
+prototype/.venv-hollowgit-proto/bin/python -I prototype/oracle_ast.py \
+    --max-prefixes-per-repo 0 --old-sample 100
+```
+
+The oracle reuses the real manifests and plans for PocketFlow, gitdiagram, codeflow
+and the deterministic `good` sample repo. It covers Python, JavaScript, TypeScript,
+TSX and JSX AST prefixes. HTML tasks use `text_match` and CSS has no required
+statement/ASI constructors, so both are out of scope for this oracle (see Limits).
+
+### Counts
+
+| repo | plan tasks | AST prefixes available | run | mutations |
+|---|---:|---:|---:|---:|
+| pocketflow | 14 | 11 | 11 | 185 |
+| gitdiagram | 1045 | 993 | 993 | 16460 |
+| codeflow | 190 | 97 | 97 | 1571 |
+| sample-good | 7 | 5 | 5 | 66 |
+| **total** | **1256** | **1106** | **1106** | **18282** |
+
+`MUST_ACCEPT` constructors: whitespace-only edits, ordinary-comment add/remove/edit,
+quote-style swap with an unchanged value, an added/removed terminating semicolon
+where the language ignores it or ASI restores it, a trailing comma before an array,
+call or parameter list, and CRLF conversion. `MUST_REJECT` constructors: a
+one-character edit inside an identifier, number or operator; a string/docstring
+content edit; adjacent statement swap, delete and duplicate; chunk truncation;
+one-place rename; import reorder; and directive removal/alteration. Every mutation
+records its constructor, reason, file and task id in the machine summary.
+
+| class | total | checker accepts | checker rejects | false accepts | false rejects |
+|---|---:|---:|---:|---:|---:|
+| MUST_ACCEPT | 8302 | 8294 | 8 | 0 | 8 |
+| MUST_REJECT | 8534 | 1 | 8533 | 1 | 0 |
+| AMBIGUOUS | 1446 | 1104 | 342 | - | - |
+
+| constructor | label | total | accepts | rejects | false accepts | false rejects |
+|---|---|---:|---:|---:|---:|---:|
+| whitespace_only | MUST_ACCEPT | 1106 | 1106 | 0 | 0 | 0 |
+| comment_add | MUST_ACCEPT | 1106 | 1106 | 0 | 0 | 0 |
+| comment_remove | MUST_ACCEPT | 872 | 869 | 3 | 0 | 3 |
+| comment_edit | MUST_ACCEPT | 874 | 874 | 0 | 0 | 0 |
+| quote_style_swap | MUST_ACCEPT | 1100 | 1100 | 0 | 0 | 0 |
+| crlf | MUST_ACCEPT | 1106 | 1106 | 0 | 0 | 0 |
+| semicolon_add | MUST_ACCEPT | 17 | 17 | 0 | 0 | 0 |
+| semicolon_remove_asi_equivalent | MUST_ACCEPT | 1050 | 1050 | 0 | 0 | 0 |
+| trailing_comma | MUST_ACCEPT | 1071 | 1066 | 5 | 0 | 5 |
+| single_char_edit_identifier | MUST_REJECT | 1083 | 0 | 1083 | 0 | 0 |
+| single_char_edit_operator | MUST_REJECT | 21 | 0 | 21 | 0 | 0 |
+| string_edit | MUST_REJECT | 1101 | 1 | 1100 | 1 | 0 |
+| statement_swap | MUST_REJECT | 1021 | 0 | 1021 | 0 | 0 |
+| statement_delete | MUST_REJECT | 1094 | 0 | 1094 | 0 | 0 |
+| statement_duplicate | MUST_REJECT | 1103 | 0 | 1103 | 0 | 0 |
+| truncate_chunk | MUST_REJECT | 1106 | 0 | 1106 | 0 | 0 |
+| rename_one_place | MUST_REJECT | 1096 | 0 | 1096 | 0 | 0 |
+| import_reorder | MUST_REJECT | 893 | 0 | 893 | 0 | 0 |
+| directive_remove | MUST_REJECT | 8 | 0 | 8 | 0 | 0 |
+| directive_alter | MUST_REJECT | 8 | 0 | 8 | 0 | 0 |
+| newline_removal | AMBIGUOUS | 1100 | 1082 | 18 | - | - |
+| ambiguous_quote_swap | AMBIGUOUS | 316 | 0 | 316 | - | - |
+| ambiguous_trailing_comma | AMBIGUOUS | 30 | 22 | 8 | - | - |
+
+### Disagreements
+
+Nine cases disagreed with the construction label. The full list, with the same
+minimal diff format, is in the summary JSON. Grouped by cause:
+
+| # | label | constructor | path | checker | cause |
+|---|---|---|---|---|---|
+| 1 | MUST_REJECT | string_edit | gitdiagram:src/features/diagram/architecture-text.ts | accepted | string escape not compared |
+| 2 | MUST_ACCEPT | trailing_comma | gitdiagram:public/video-engine/camera.js | rejected | directive anchor moved |
+| 3 | MUST_ACCEPT | trailing_comma | gitdiagram:public/video-engine/kit.js | rejected | directive anchor moved |
+| 4 | MUST_ACCEPT | trailing_comma | gitdiagram:public/video-engine/sound.js | rejected | directive anchor moved |
+| 5 | MUST_ACCEPT | trailing_comma | gitdiagram:public/video-engine/reflow.js | rejected | directive anchor moved |
+| 6 | MUST_ACCEPT | comment_remove | gitdiagram:src/components/browse-catalog-shared.ts | rejected | comment-only block shape |
+| 7 | MUST_ACCEPT | comment_remove | gitdiagram:src/app/providers.tsx | rejected | comment-only block shape |
+| 8 | MUST_ACCEPT | comment_remove | gitdiagram:src/features/diagram/sse.ts | rejected | comment-only block shape |
+| 9 | MUST_ACCEPT | trailing_comma | sample-good:sampletool/util.py | rejected | directive anchor moved |
+
+**False accept: a changed string escape.** `string_edit` changed the `n` in a
+JavaScript string escape. `parsers._string_value` returns only the first
+`string_fragment` child, so it drops both the escape sequence and any following
+fragments; the checker therefore treats the two strings as equal.
+
+```js
+const s = "\n- ";   // accepted by the checker as equal to:
+const s = "\Q- ";   // this, which evaluates to "Q- " (Node agrees)
+```
+
+The canonical trees are both `('string', '- ')`; the leading escape is missing from
+the comparison.
+
+**False rejects: removing a comment that is the only content of a block.**
+`comment_remove` is MUST_ACCEPT. `_canonical_node` distinguishes a node whose only
+named child is a comment (`('statement_block', ())`) from an otherwise empty node
+(`('statement_block',)`), so comment removal inside an empty `catch {}` or arrow
+block is rejected even though the AST is semantically identical. This happened in
+the three paths above.
+
+```js
+try { work(); } catch { /* note */ }   // accepted by construction
+try { work(); } catch { }              // checker says not equal
+```
+
+**False rejects: the directive anchor moves when the anchored code is edited.**
+`trailing_comma` added a comma to a parameter list. The AST check passed, but the
+`directive_match` anchor is the exact text of the code line after the directive, so
+the anchor changed (for example `before:(function (kit) {` became
+`before:(function (kit,) {`) and the directive check reported `DIRECTIVE_MISMATCH`.
+This affects the four `public/video-engine/*.js` files, all of which start with
+`// @ts-check`, and the sample `# noqa` before `def add(left, right):`. The sample's
+own `unittest` suite still passes on the mutated file, so this is a checker false
+reject, not a semantic change.
+
+```python
+# noqa
+def add(left, right):    # accepted by construction; tests pass
+# noqa
+def add(left, right,):   # directive anchor differs
+```
+
+These are checker/parser findings. They were not fixed in this task; the oracle
+reports them rather than adapting its labels. The string and empty-comment bugs are
+small and local (`_string_value` and `_canonical_node`); the directive anchor is a
+design trade-off in the directive check. A manual ASI probe also found a tree-sitter
+limitation: removing the semicolon after `import x from "y"` when the next line
+starts with `+` is valid JavaScript (Node parses it) but the TypeScript tree-sitter
+parse errors, so the checker rejects it; that probe is not part of the corpus counts.
+
+### Ambiguous bucket
+
+Mutations whose verdict cannot be derived from construction are not dropped. They
+are counted per constructor and written to `prototype/out/ambiguous_ast.jsonl` with
+the checker verdict. Counts: `newline_removal` 1100, `ambiguous_quote_swap` 316,
+`ambiguous_trailing_comma` 30. Ten representative cases:
+
+**A1. `newline_removal` — PocketFlow `utils/call_llm.py` (checker rejected)**
+
+```diff
+-from google import genai
+-import os
++from google import genai import os
+```
+
+**A2. `newline_removal` — gitdiagram `src/lib/site.ts` (checker accepted)**
+
+```diff
+-export const SITE_URL = "https://gitdiagram.com";
+-export const GITHUB_REPO_URL = "https://github.com/ahmedkhaleel2004/gitdiagram";
++export const SITE_URL = "https://gitdiagram.com"; export const GITHUB_REPO_URL = "https://github.com/ahmedkhaleel2004/gitdiagram";
+```
+
+**A3. `newline_removal` — gitdiagram `src/hooks/use-hydrated.ts` (checker accepted)**
+
+```diff
+-export function useHydrated() {
+-  return useSyncExternalStore(
++export function useHydrated() {   return useSyncExternalStore(
+```
+
+**A4. `ambiguous_quote_swap` — PocketFlow `utils/crawl_github_files.py` (rejected)**
+
+```diff
+-        print("Warning: No GitHub token found in environment variable 'GITHUB_TOKEN'.\n"
++        print('Warning: No GitHub token found in environment variable 'GITHUB_TOKEN'.\n'
+```
+
+**A5. `ambiguous_quote_swap` — gitdiagram `scripts/cf-container-image.mjs` (rejected)**
+
+```diff
+-    console.error("The image's Next.js cache was not kept.");
++    console.error('The image's Next.js cache was not kept.');
+```
+
+**A6. `ambiguous_quote_swap` — gitdiagram `scripts/bench.mjs` (rejected)**
+
+```diff
+-  '{"status":%{http_code},"connect":%{time_appconnect},...}\\n';
++  "{"status":%{http_code},"connect":%{time_appconnect},...}\\n";
+```
+
+**A7. `ambiguous_quote_swap` — PocketFlow `main.py` (rejected)**
+
+```diff
+-    parser.add_argument("-i", "--include", ..., help="Include file patterns (e.g. '*.py' '*.js'). ...")
++    parser.add_argument("-i", "--include", ..., help='Include file patterns (e.g. '*.py' '*.js'). ...')
+```
+
+**A8. `ambiguous_trailing_comma` — gitdiagram `src/hooks/use-hydrated.ts` (accepted)**
+
+```diff
+-import { useSyncExternalStore } from "react";
++import { useSyncExternalStore ,} from "react";
+```
+
+**A9. `ambiguous_trailing_comma` — gitdiagram `src/components/footer.tsx` (rejected)**
+
+```diff
+-          Made by{" "}
++          Made by{" ",}
+```
+
+**A10. `ambiguous_trailing_comma` — gitdiagram `src/features/admin/types.ts` (rejected)**
+
+```diff
+-}
++,}
+```
+
+The `}` bucket is deliberately conservative: some cases are import/export
+specifier lists (where a trailing comma would actually be valid), some are JSX
+expression containers, and some are interface/type braces. The oracle does not use
+the checker verdict to reclassify them.
+
+### JS/TS ASI targeted cases
+
+A fixed synthetic suite checks the ASI rule directly, independently of the corpus:
+
+| case | expected | checker |
+|---|---|---|
+| semicolon removed before a declaration | MUST_ACCEPT | accepted |
+| semicolon removed at EOF | MUST_ACCEPT | accepted |
+| semicolon removed before `}` | MUST_ACCEPT | accepted |
+| semicolon removed before `++` | MUST_ACCEPT | accepted |
+| semicolon removed before `(function ...)()` | MUST_REJECT | rejected |
+| semicolon removed before `[...]` | MUST_REJECT | rejected |
+| semicolon removed before a template literal | MUST_REJECT | rejected |
+| semicolon removed before `+2` | MUST_REJECT | rejected |
+| `return;` joined with the next line | MUST_REJECT | rejected |
+| `x` joined with `++y` | MUST_REJECT | rejected |
+| `x` joined with `--y` | MUST_REJECT | rejected |
+| TypeScript line starting with `<number>` | AMBIGUOUS | rejected |
+
+All 12 agreed with the construction labels (11 decided cases, one deliberately
+ambiguous); the ambiguous case is recorded but not used as a pass/fail signal.
+
+### Behavioural oracle (Python only)
+
+For PocketFlow and the `good` sample, selected full-file `MUST_ACCEPT` mutations were
+written into a temporary copy and executed. The sample uses its own `unittest` suite
+(`python -B -I -c` with `unittest.defaultTestLoader.discover`). PocketFlow has no
+test suite and its third-party dependencies (`pocketflow`, `yaml`, `dotenv`,
+`requests`, `google`) are not installed; the oracle imports the mutated module with
+small stubs and calls a pure helper (`get_content_for_indices`),
+`create_tutorial_flow`, or checks `DEFAULT_INCLUDE_PATTERNS`. No network or LLM code
+is executed.
+
+Selected cases: 24 (14 `MUST_ACCEPT`, 10 `MUST_REJECT`).
+
+- `MUST_ACCEPT` behaviour unchanged: **14/14**. This covers whitespace, comment
+  add/remove/edit, quote swap, CRLF, semicolon add, trailing comma, in PocketFlow
+  `nodes.py` and the sample `sampletool/__init__.py` / `util.py`.
+- `MUST_REJECT` still passing the behavioural check: **7/10**. Those mutations hit
+  unused code or a module the sample tests do not exercise (`sampletool/__init__.py`
+  docstring, `string_edit`/`statement_swap`/`statement_duplicate` in PocketFlow
+  `nodes.py`). They are reported as "accepted by tests but rejected by the checker";
+  the checker is stricter by design. The three that failed behaviour were
+  `single_char_edit_identifier` in `nodes.py`, `truncate_chunk` in `nodes.py`, and
+  `single_char_edit_identifier` in `sampletool/util.py`.
+- The sample `trailing_comma` false reject above has `checker=rejected` but
+  `behaviour=ok`; the full `unittest` suite passes on the mutated file, confirming
+  that the rejection is the directive-anchor bug, not a semantic change.
+
+### Old generator's dropped mutations
+
+`compare_modes.py` keeps a mutation only when its canonical-AST verdict matches the
+intended class, so it silently drops candidates that disagree. A deterministic
+sample of the first 100 real-repo prefixes recomputed the same generation with a
+counting wrapper: **1,259 candidates, 1,160 retained, 99 dropped (7.9%)**. This is a
+sample, not the full 1,166-prefix run; it shows the old benchmark was not merely
+relabeling every candidate.
+
+### Limits
+
+- The oracle covers the required Python/JS/TS/TSX/JSX AST constructors; CSS AST
+  tasks and HTML `text_match` tasks are outside it.
+- Behavioural execution is limited to full-file Python tasks. Partial prefixes are
+  not runnable, and JS/TS behavioural tests are not executed (no npm/bun run).
+- PocketFlow has no own tests and no installed dependencies; the import smoke test
+  uses stubs, so it exercises importability and a few pure helpers, not the full
+  LLM pipeline.
+- The directive anchor is code-text based; the trailing-comma findings show it is
+  sensitive to edits on the anchored line. This is reported, not changed here.
+- The two AST canonicalisation bugs and the tree-sitter import/ASI limitation are
+  reported above. They were not fixed in this task, so the checker remains stricter
+  (or looser, for string escapes) than the construction labels in those cases.
+- No spec edit was needed: the disagreements are implementation/parser issues, not
+  evidence that the pass rule in `docs/aicore_spec.md` is wrong.
+- Token mode was not exercised; `compare_modes.py` was left untouched.
+
 ## Visualiser
 
 ```bash
@@ -624,14 +932,17 @@ hardcoded manifest repo identity (`The-Pocket/PocketFlow-...`).
 - The learner simulator compares the workspace prefix before every write, so a
   tampered/deleted chunk fails closed. It does not test a real editor save event.
 - Directive comments are a distinct token class in token mode and are covered by the
-  fixed directive suite. AST mode still ignores comments, so the spec's separate
-  directive check for AST-mode plans is not emitted (pre-existing gap).
+  fixed directive suite. In AST mode, ordinary comments are ignored and directive
+  comments are covered by the separate `directive_match` check (see
+  `Directive-comment check`).
 
 ## Files and commits
 
 New on `proto/milestones`: `prototype/aicore/milestones.py`,
 `prototype/sample_repo/build_sample.py`, `prototype/run_milestones.py`.
 The visualiser adds `prototype/visualize.py`; its output is ignored under `prototype/out/`.
+The independent AST oracle adds `prototype/oracle_ast.py`; its summary and ambiguous
+JSONL are ignored under `prototype/out/`.
 Earlier JS/TS work added `prototype/aicore/{negatives,runner}.py`,
 `prototype/run_gitdiagram.py`, `prototype/run_codeflow.py`, plus the JS/TS/CSS/HTML
 extractor/splitter changes.
