@@ -575,9 +575,10 @@ mistake a client-supplied string for code.
 
 ### 3.1 Inputs
 
-- `F`: authorable files (`class` in `source`, `config`, `doc`; `role` not
+- `F`: authorable files (`class` in `source` and run-critical `config`; `role` not
   `fixture`/`example`/`agent-instruction`; no `vendored`/`generated`/`lockfile`/
-  `asset`/`binary`/`symlink`/`submodule`).
+  `asset`/`binary`/`symlink`/`submodule`). `doc` files are provisioned, not retyped,
+  by default (10.3 decision 8); a plan-level scope flag can add them to `F`.
 - `E`: resolved import edges `dependent -> dependency`. External imports are dropped.
   Convention edges are added (3.2).
 - `H`: history per file: `add_index`, `growth`, `renames`, `line_origins`,
@@ -1953,6 +1954,14 @@ These are now constraints; the rest of this spec has been updated to match.
    data is the user's responsibility. Manifest claims are still checked against
    GitHub (2.9 Layer 3). The cache key is unchanged:
    `(repo, commit SHA, manifest_hash, planner_version)`.
+7. **Comments are not retyped.** The pass check ignores ordinary comments and
+   whitespace (6.3); the learner does not have to reproduce them. Docstrings and
+   string literals are kept because they are runtime values. Directive comments are
+   checked separately. Comments stay available as teaching material in the plan.
+8. **Authorable scope (default).** Source files plus run-critical config are
+   retyped. Documentation is provisioned (copied with hash check), not retyped. The
+   plan carries an explicit scope flag so this can change later. Section 3.1 is
+   aligned with the worked example (9.2).
 
 ### 10.4 Remaining open questions for the human
 
@@ -1981,11 +1990,6 @@ These are now constraints; the rest of this spec has been updated to match.
 7. **Submodules/LFS.** Are they in scope for MVP? Recommendation: detect, exclude
    from authoring, materialise only if explicitly requested, warn; add full support
    later.
-8. **Authorable scope for doc/config-heavy repos.** Section 3.1 would author every
-   non-generated doc and many configs; the worked example deliberately authors only
-   source + root dependency manifest + root README (9.2). Which default should ship?
-   Recommendation: source plus run-critical config, treat docs as optional
-   provisioned material, and add an explicit plan-level scope flag.
 
 ---
 
