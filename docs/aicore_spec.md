@@ -2015,28 +2015,19 @@ The human accepted the recommendations for all seven items:
 6. **Platforms:** local Windows/macOS/Linux first; remote workspaces later.
 7. **Submodules/LFS:** detect, exclude from authoring, warn; full support later.
 
-### 10.5 New open questions from the JS/TS run (2026-11-13)
+### 10.5 Decisions from the JS/TS run (accepted by the human, 2026-11-13)
 
-1. **Oversized JS/TS functions.** The spec keeps a single function/component above
-   400 lines as one `symbol` task with `W_OVERSIZED`. gitdiagram has 4 such tasks,
-   the largest 1,080 lines (`public/video-engine/shots.js`). Should the planner cut
-   inside a huge function at statement boundaries (with `append_in` closure), or keep
-   the whole function as one teaching unit? Recommendation: split above ~600 lines
-   only when the body has independent nested declarations, and keep a warning.
-2. **Source imports of build outputs.** gitdiagram's `cloudflare/*.ts` import
-   `../.open-next/*`, which is not in HEAD, so 11 local imports stay unresolved.
-   Should a plan treat these as external materialised dependencies, or reject/warn?
-   Recommendation: warn and record them as generated/external, not as missing source.
-3. **HTML pass check.** The prototype uses exact `text_match` for HTML slices because
-   the whitespace-insensitive HTML AST normaliser is not trusted for embedded
-   script/style. Confirm that exact text is acceptable for MVP, or require the HTML
-   AST profile before shipping.
-4. **Milestones.** The prototype detects `tooling` but does not place or execute
-   milestones. gitdiagram's `vitest run` and codeflow's `node --test` remain
-   unverified; this needs a separate execution prototype with Workspace Trust and
-   consent.
-
-No open questions remain in this section; new ones go here as they appear.
+1. **Oversized JS/TS functions.** Split above ~600 lines only when the body has
+   independent nested declarations, cutting at statement boundaries with the
+   `append_in` closure-assisted syntax check; otherwise keep one `symbol` task with
+   `W_OVERSIZED`. The 600 threshold is unmeasured.
+2. **Source imports of build outputs** (e.g. gitdiagram `../.open-next/*`): warn and
+   record them as generated/external dependencies, not as missing source.
+3. **HTML pass check:** exact `text_match` is accepted for the MVP, for HTML files
+   only. This is a documented exception to the whitespace/comment decision; revisit
+   with real user feedback or when an HTML AST profile exists.
+4. **Milestones:** to be verified with a pure-Python sample repo and `unittest`
+   (no package installs). npm/bun execution stays unverified.
 
 ---
 
