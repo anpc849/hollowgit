@@ -81,7 +81,7 @@ def main() -> int:
         good_exec = MilestoneExecutor(consent=True, workspace_trust=True, timeout_s=10)
         good_result = simulate(good_plan, good_ex, good_ws, milestone_executor=good_exec)
         ok = publish("(a) good learner simulation passes",
-                     good_result["ok"] and good_result["completed"] and good_result.get("files_compared") == 8,
+                     good_result["ok"] and good_result["completed"] and good_result.get("files_compared") == len(good_ex.manifest["files"]),
                      f"{len(good_result.get('completed', []))}/{len(good_plan['tasks'])} tasks, "
                      f"{good_result.get('files_compared')} files")
         if not ok:

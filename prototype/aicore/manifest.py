@@ -160,7 +160,10 @@ def _tooling(manifest_files: dict[str, bytes]) -> dict:
     pyproject = manifest_files.get("pyproject.toml")
     has_pytest_config = bool(pyproject and b"[tool.pytest" in pyproject)
     has_pytest_file = "pytest.ini" in manifest_files or "tox.ini" in manifest_files
-    test_files = [p for p in manifest_files if p.startswith("tests/") and p.endswith(".py")]
+    test_files = [
+        p for p in manifest_files
+        if p.startswith("tests/") and p.endswith(".py") and "/fixtures/" not in p
+    ]
     if has_pytest_config or has_pytest_file:
         test_commands.append({"cwd": ".", "command": "python -m pytest",
                               "source": "pytest-config", "confidence_bp": 8500})
