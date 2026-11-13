@@ -199,10 +199,11 @@ Layer 3) is unchanged: that is verification of manifest claims, not of excerpts.
 
 Commits on `proto/pocketflow-core`:
 
-- `prototype: extract git-only manifest with tree-sitter symbols`
-- `prototype: add deterministic dependency-first planner`
-- `prototype: validate plans and replay tasks byte-for-byte`
-- (final commit) `prototype: report and spec corrections from the run`
+- `6a76855` `prototype: extract git-only manifest with tree-sitter symbols`
+- `a9f70a7` `prototype: add deterministic dependency-first planner`
+- `c3883bb` `prototype: validate plans and replay tasks byte-for-byte`
+- `c4feee3` `prototype: count path commits with default history`
+- `7025d6b` `prototype: report the PocketFlow run and correct the spec`
 
 New files: `prototype/aicore/{__init__,gitio,classify,parsers,manifest,plan,validate,simulate}.py`,
 `prototype/run_pocketflow.py`, `prototype/REPORT.md`.
