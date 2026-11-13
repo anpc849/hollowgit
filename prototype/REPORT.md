@@ -1,10 +1,25 @@
-# aicore prototype report: PocketFlow end-to-end
+# aicore prototype report: PocketFlow, gitdiagram and codeflow
 
-Branch: `proto/pocketflow-core`. Scope: `prototype/` only, plus spec fixes in
-`docs/aicore_spec.md`. No LLM calls, no package installs, no writes to
-`repo_reference/`.
+Branch: `proto/js-ts-repos` (PocketFlow work was committed earlier on
+`proto/pocketflow-core`). Scope: `prototype/` and `docs/aicore_spec.md`. No LLM
+calls, no package installs, no writes to `repo_reference/`.
 
-## One command
+One command per repository:
+
+```bash
+prototype/.venv-hollowgit-proto/bin/python -I prototype/run_pocketflow.py
+prototype/.venv-hollowgit-proto/bin/python -I prototype/run_gitdiagram.py
+prototype/.venv-hollowgit-proto/bin/python -I prototype/run_codeflow.py
+```
+
+Each runs: manifest → deterministic plan → validators → learner simulation from an
+empty temp workspace → negative tests. The workspace is removed at the end.
+
+## PocketFlow (Python baseline)
+
+The original run is below. It still passes with the default scope decision by
+passing an explicit `include_docs={"README.md"}` override for the historical worked
+example.
 
 ```bash
 prototype/.venv-hollowgit-proto/bin/python -I prototype/run_pocketflow.py
@@ -79,14 +94,14 @@ worked-example counts use the default-log definition (2.5).
 |---|---|---|
 | 2.2–2.5 manifest | git blobs, classification, language, imports, symbols, history (add, renames, birth, growth, blame line origins, commit groups), `tooling`, limits, warnings | ✅ |
 | 2.8 canonical hash | `hg-c14n-v1`: sorted keys, NFC, no floats, set arrays sorted, `manifest_hash` excludes `manifest_hash`/`client`/`limits`/`generated_at` | ✅ |
-| 3 graph/order | resolved import edges, Python package-init edges, Tarjan SCC + deterministic cut fallback, dependency-first topological order | ✅ (PocketFlow is acyclic) |
+| 3 graph/order | resolved import edges, package-init/Next layout edges, Tarjan SCC + deterministic cut fallback, dependency-first topological order | ✅ (gitdiagram 2 SCCs, codeflow 0) |
 | 3.5 phases | six deterministic role phases: Bootstrap, Utilities, Core, Wiring, Entry, Docs | ✅ |
 | 4 splitting | whole file ≤ 400 lines; larger file cut before top-level symbols once the slice reaches 80 lines; source-order cuts | ✅ for `nodes.py`; `append_in` not exercised by this repo |
 | 4.7 concatenation | byte partition, slice hashes, prefix hashes, `create` then `append` | ✅ |
 | 5 plan schema | envelope, phases, tasks, `depends_on`/`unlocks`, `source_ref`, checks, provisioning, stats | ✅ (optional `evidence` omitted) |
 | 6.1–6.2 validators | schema-ish, hashes, order, DAG, phases, coverage, cuts, provisioning, teaching ranges, Python hard forward refs | ✅ |
-| 6.3 AST match | CPython `ast.dump(include_attributes=False)` oracle; comments/whitespace/formatting ignored, docstrings/import order kept | ✅ |
-| 6.4 syntax | tree-sitter parse for Python and the five MVP grammars; synthetic closure probe for brace `append_in` | ⚠️ production normalisers unverified |
+| 6.3 AST match | Python CPython `ast`; JS/TS/TSX/CSS canonical tree-sitter traversal; comments/whitespace ignored, strings/import order kept | ✅ for Python/JS/TS/CSS; HTML text only |
+| 6.4 syntax | tree-sitter parse for Python and the five MVP grammars; closure-assisted prefixes for JS/TS/HTML `append_in` | ✅ on both JS/TS repos |
 | 8 milestones | PocketFlow has no tests, so `milestones: []` and every task is `tier:"ast"` | ✅ |
 | 9 worked example | 14 tasks and all task IDs exactly match 9.4; `nodes.py` cuts 1–83…753–880 match 9.6 | ✅ |
 
@@ -115,22 +130,14 @@ the product wants byte-exact rejection, both the AST rule and the product statem
 "code matches the original (AST-normalised)" must change. No code was changed to
 force the two tests to fail.
 
-## Synthetic JS/TS `append_in` finding
+## Synthetic JS/TS `append_in` probe (historical, now superseded)
 
-This is **synthetic**: the only repository run is Python. For a prefix cut before
-`m2`/`other` inside a class:
-
-| Language | Full snippet parses | Prefix parses plain | Prefix + synthesized `}` parses |
-|---|---|---|---|
-| JavaScript | yes | **no** | yes |
-| TypeScript | yes | **no** | yes |
-| TSX | yes | **no** | yes |
-| Python | yes | yes (EOF dedents the class) | yes |
-
-So section 6.4's plain rule ("tree-sitter parse with no errors") cannot validate an
-`append_in` prefix in a brace language. The spec now records two acceptable fixes:
-synthesize the missing closing delimiters for the check only, or use a structural
-prefix check. The production choice remains unverified.
+Before the JS/TS repos ran, a synthetic prefix cut before `m2`/`other` inside a class
+showed: full snippet parses; plain prefix fails for JavaScript, TypeScript and TSX;
+prefix + synthesized `}` passes; Python prefix already parses. The real JS/TS run
+confirmed the same policy on gitdiagram's `Presence` class (4 of 5 prefixes need one
+closing brace) and on codeflow's HTML script/style regions (91 prefixes need a
+closing-tag suffix).
 
 ## Spec statements that were wrong, ambiguous or unimplementable
 
@@ -138,8 +145,8 @@ prefix check. The production choice remains unverified.
    docs carry `Generated by [AI Codebase Knowledge Builder]` in the footer. A literal
    header-only check finds none. Scanning the whole blob finds them, but then
    `nodes.py` is falsely classified generated because it embeds that string at lines
-   836/846. The prototype scans the first 4 KiB for source files and the whole blob
-   for docs/config; the spec is updated.
+   836/846. The prototype now scans the first five lines for source files and the
+   whole blob for docs/config; the spec is updated.
 2. **Wrong: 35 Python symbols (7.1).** Extracting module assignments as `variable`
    symbols (allowed by 2.4) yields 42: 17 top-level callables, 18 methods, 7 module
    variables. The spec is updated to 42.
@@ -147,26 +154,237 @@ prefix check. The production choice remains unverified.
    call_llm.py 29, crawl_github.py 17; the worked-example numbers (20/13/10) use
    default `git log -- <path>`. The spec now names the default form and reserves
    `--full-history` for add/delete/rename mining.
-4. **Unimplementable as written: `append_in` syntax (6.4).** See the synthetic table.
-   The spec now allows a check-only synthetic closure and marks it unverified.
+4. **Unimplementable as written: `append_in` syntax (6.4).** Implemented with a
+   check-only synthetic closure; verified on real TypeScript class cuts and HTML
+   script/style cuts.
 5. **Ambiguous: `text_match` fields (5.6).** The spec showed `normalizer:"text-v1"`
-   but no expected data. The prototype uses `expected_prefix_sha256` and
-   `file_sha256`; 5.6 now names both.
-6. **Ambiguous: authorable scope (3.1 vs 9.2).** The generic rule admits 21
-   non-generated docs, `LICENSE`, `Dockerfile` and dotfiles, while 9.2 deliberately
-   authors 9 files. The plan schema has no scope flag. The prototype documents a
-   conservative "source + root dependency manifest + root README" policy and the
-   spec now lists scope as open question 10.4 item 8.
-7. **Under-specified: provisioning `reason` (5.8).** The enum is only illustrated
-   (`vendored`, `generated`, `lockfile`, `asset`). The prototype also emits `doc`,
-   `config`, `legal` for excluded-by-scope files. The spec does not forbid this, but
-   the allowed values should be closed before the contract is frozen.
+   but no expected data. The prototype uses `expected_prefix_sha256`; 5.6 now names
+   it. A byte-exact `file_sha256` is evidence for text/config only, because it would
+   reject comment/whitespace changes the AST rule accepts.
+6. **Ambiguous: authorable scope (3.1 vs 9.2).** The human decided source +
+   run-critical config with docs provisioned (10.3 decision 8). The plan now carries
+   an explicit `scope` field; PocketFlow keeps a per-run README override for its
+   historical worked example.
+7. **Under-specified: provisioning `reason` (5.8).** Measured values also include
+   `doc`, `config`, `legal`, `fixture` and `unsupported`; 5.8 now closes the enum.
 8. **Ambiguous: `commit_groups.added/deleted` (2.5).** The prototype records the
    commit's total numstat, not a per-file or per-range count, because blame gives
    only line ownership. The spec should say which one is intended.
 9. **Optional, not implemented:** `symbol_refs`, `license`, `evidence`, `json_value`,
-   YAML/TOML parsing, rename-heavy fixtures, milestones/`exec`, and `append_in` on a
-   real brace-language file. None was required to run PocketFlow, but none is proven.
+   YAML/TOML parsing, rename-heavy fixtures, and milestones/`exec`. `append_in` is now
+   exercised on real TypeScript and HTML.
+
+## gitdiagram (TypeScript/Next.js/React/CSS)
+
+Command: `prototype/.venv-hollowgit-proto/bin/python -I prototype/run_gitdiagram.py`
+
+```text
+manifest: 925 files, 789 source, 794 authorable, sha256:eb13ac11...
+plan:     1,045 tasks, 6 phases, 131 provisioning, 5 append_in, sha256:876bcda2...
+validate: 0 issues
+simulate: 1,045/1,045 tasks, 925/925 files byte-identical
+negative: wrong char / swapped order / missing chunk / before-dependency rejected;
+          CRLF-only and comment-only accepted
+RESULT: PASS
+```
+
+| Stage | Time | Notes |
+|---|---:|---|
+| manifest (git blobs, symbols, imports, history/blame) | 24.7 s | 789 `git blame` calls; the main bottleneck |
+| plan (graph, SCC cuts, phases, chunks) | 0.45 s | 1,975 graph edges, 2 SCCs cut with 5 edges |
+| validation | 0.89 s | 0 issues |
+| learner simulation | 7.65 s | 925 files, 135,033 authorable lines |
+| negative tests | 2.30 s | 6 tests |
+| peak RSS | 68.4 MB | |
+
+Findings for (a)–(h):
+
+- **(a) append_in / mid-class cuts.** 5 tasks, all in
+  `workers/presence/src/index.ts` for the 544-line `Presence` class. 4 of the 5
+  prefixes fail a plain tree-sitter parse; all 5 pass with one synthesized closing
+  `}` (`synthetic_closure:true`). No mid-function cuts are made in this repo; 4 huge
+  functions/components stay one `symbol` task with `W_OVERSIZED` (largest 1,080 lines,
+  `public/video-engine/shots.js`).
+- **(b) cycles.** 2 real SCCs: five `src/server/explainer/*` files and three
+  `src/features/*/content.ts` files. The fallback cuts 5 edges (named in plan
+  warnings); after cuts there are 0 SCCs and the order validates.
+- **(c) huge file.** None in gitdiagram compared with codeflow; the largest source is
+  `src/features/explainer/stage-engine.test.ts` at 1,183 lines. It is split into
+  chunks; all task slices concatenate exactly.
+- **(d) Next.js conventions.** 20 `page`, 58 `route`, 2 `layout`, 2 `loading`,
+  1 `error`, 1 `not-found`; 78 page/route → nearest-layout edges. 42 CSS-module
+  imports all resolve. Config files are phase-0 but their spec-3.2 soft edges are not
+  encoded in the hard graph.
+- **(e) aliases/barrels/dynamic.** 1,298 `~/` alias imports, **0 unresolved**; 1,953
+  local imports with 11 unresolved (all `../.open-next/*` build artifacts not in
+  HEAD); 52 dynamic imports, 15 unresolved (external packages such as
+  `ffmpeg-static`, `stripe`, `mermaid`); 2 imports resolve to barrel `index.*`.
+- **(f) classification sample.** 30 stratified files below. No source/generated/
+  vendored file was misclassified after the fixes. Borderline: `experiments/**` is
+  classified `source` (not `example`) because the path has no `examples/` segment;
+  `.githooks/pre-push` is `unknown` (shell is outside the MVP language set); lockfiles
+  keep `role:"unknown"`.
+- **(g) caps.** 925/20,000 files, 789/5,000 source files, 135,033/300,000 lines:
+  fits.
+- **(h) timing.** See the table; manifest extraction (blame) dominates.
+
+```text
+config     bootstrap        .claude-plugin/marketplace.json
+unknown    unknown          .githooks/pre-push
+doc        agent-instruction CLAUDE.md
+lockfile   unknown          bun.lock
+source     core             cloudflare/edge-answers.ts
+asset      unknown          docs/readme_img.png
+source     core             experiments/video-bespoke/design.ts
+source     core             experiments/video-models/sheets.py
+config     bootstrap        gemini-extension.json
+vendored   unknown          public/video-engine/assets/vendor/gsap.min.js
+source     utility          scripts/cf-container-image.mjs
+source     core             src/app/[username]/[repo]/placeholder-repo.tsx
+source     test             src/app/advertise/sponsor-content.test.tsx
+source     entry            src/app/api/generate/cancel/route.ts
+source     entry            src/app/api/video/catalog/route.ts
+source     test             src/app/llms.txt/route.test.ts
+source     core             src/components/api-key-dialog.tsx
+source     core             src/components/explainer/video-feedback.module.css
+source     core             src/components/generation/readout.module.css
+source     core             src/components/theme-toggle.tsx
+source     test             src/features/browse/catalog.test.ts
+source     test             src/features/diagram/markdown.test.ts
+source     core             src/features/explainer/time-stretch.worker.ts
+source     test             src/hooks/use-hydrated.test.tsx
+source     utility          src/lib/placeholder-repo.ts
+source     test             src/server/admin/state.test.ts
+source     core             src/server/explainer/gate-notice.ts
+source     test             src/server/explainer/store.test.ts
+source     core             src/server/generate/github-errors.ts
+source     core             src/server/generate/source-context.ts
+```
+
+## codeflow (JavaScript and one 18k-line HTML file)
+
+Command: `prototype/.venv-hollowgit-proto/bin/python -I prototype/run_codeflow.py`
+
+```text
+manifest: 178 files, 90 source, 47 authorable, sha256:aaec32f5...
+plan:     190 tasks, 6 phases, 131 provisioning, 91 append_in, sha256:171ceb66...
+validate: 0 issues
+simulate: 190/190 tasks, 178/178 files byte-identical
+negative: wrong char / swapped order / missing chunk / before-dependency rejected;
+          CRLF-only and comment-only accepted
+RESULT: PASS
+```
+
+| Stage | Time | Notes |
+|---|---:|---|
+| manifest | 2.72 s | includes the 979 KB HTML file and symbol parsing |
+| plan | 3.52 s | HTML split into 92 chunks, 91 append_in |
+| validation | 1.40 s | 0 issues |
+| learner simulation | 5.45 s | 178 files, 29,069 authorable lines |
+| negative tests | 2.74 s | 6 tests |
+| peak RSS | 136.2 MB | |
+
+Findings for (a)–(h):
+
+- **(a) append_in.** 91 tasks: every HTML chunk after the first starts inside the
+  open `<style>` (lines 32–775) or `<script type="text/babel">` (lines 779–18441).
+  Plain HTML prefix parses fail; a check-only closing-tag suffix
+  (`</style>`/`</script></body></html>`) makes all 91 pass. The first `<style>` chunks
+  use a style suffix; script chunks use a script suffix. No JS/TS class or function
+  mid-cuts occur outside the HTML file.
+- **(b) cycles.** 0 SCCs in the authorable set. Test fixtures contain deliberate
+  a1/a2/a3 and b1/b2/b3 cycles, but `/fixtures/` is provisioned and not in the graph.
+- **(c) huge file.** `index.html` is 979,447 bytes / 18,443 lines. It is split into
+  **92 tasks** at HTML element starts, CSS rule starts, and JS statement/property
+  starts: min 139, median 200, p90 204, max 209 lines; 91 `append_in`. The slices
+  concatenate byte-for-byte. Peak RSS 136 MB and plan+validation ≈5 s.
+- **(d) Next.js.** No real Next.js app; the 5 file-system routes under
+  `tests/fixtures/web-app-world` are fixtures and provisioned. 0 Next edges.
+- **(e) aliases/barrels/dynamic.** No aliases or dynamic imports in the authorable
+  set. 51 local imports, 2 unresolved, both inside fixtures (`./useAuth`, `./Button`);
+  235 total imports, 186 external/unresolved (Node builtins and vendor packages).
+- **(f) classification sample.** 30 stratified files below. `tests/fixtures/**` is now
+  `fixture` and provisioned (44 files), which removed the false test-cycle SCCs.
+  `vendor/**` is correctly vendored, `*.wasm` and fonts are assets, `*.pas/*.pp/*.lpr`
+  are unsupported/unknown, and `index.html` is source/entry. `tests/fixtures/vault/*.md`
+  is doc + fixture after moving the fixture rule before the doc rule.
+- **(g) caps.** 178/20,000 files, 90/5,000 source files, 29,069/300,000 lines: fits.
+- **(h) timing.** See the table; the HTML split is the largest plan cost.
+
+```text
+config     bootstrap        .gitattributes
+doc        legal            LICENSE
+source     core             card/analyze.js
+asset      fixture          card/examples/compact-pink.svg
+asset      fixture          card/examples/hero-private.svg
+source     utility          card/lib/git.js
+source     core             card/render/receipt.js
+source     utility          scripts/vendor-browser-deps.mjs
+source     test             tests/codeflow-golden.test.mjs
+source     fixture          tests/fixtures/golden-world/src/math.js
+unknown    fixture          tests/fixtures/pascal-world/MathUtils.pas
+source     fixture          tests/fixtures/security-precision-world/app/api/users/route.ts
+source     fixture          tests/fixtures/security-precision-world/lib/csp.ts
+source     fixture          tests/fixtures/security-precision-world/test/client-ip.test.ts
+source     fixture          tests/fixtures/three-cycles/b3.js
+doc        fixture          tests/fixtures/vault/note-with-both.md
+source     fixture          tests/fixtures/web-app-world/a-backend/youtube/analyzer.ts
+source     fixture          tests/fixtures/web-app-world/src/app/page.tsx
+source     test             tests/graph3d-config.test.mjs
+source     test             tests/md-extractors.mjs
+source     test             tests/remove-debug-statement.test.mjs
+vendored   unknown          vendor/3d-force-graph/3d-force-graph.min.js
+vendored   unknown          vendor/d3/d3.min.js
+vendored   unknown          vendor/jspdf/jspdf.umd.min.js
+vendored   unknown          vendor/licenses/babel-standalone-LICENSE.txt
+vendored   unknown          vendor/licenses/jsrsasign-LICENSE.txt
+vendored   unknown          vendor/licenses/tree-sitter-wasms-LICENSE.txt
+vendored   unknown          vendor/react/react.production.min.js
+vendored   unknown          vendor/tree-sitter-wasms/tree-sitter-elixir.wasm
+vendored   unknown          vendor/tree-sitter-wasms/tree-sitter-lua.wasm
+```
+
+## Cross-repo spec findings from the JS/TS run
+
+Wrong or ambiguous statements found by the data:
+
+1. **Generated `out` was too broad.** `src/app/out/.../route.ts` in gitdiagram is a
+   real Next route, not a build output. Fixed to repo-root `out` only.
+2. **Source marker scanning was too broad.** `auto-generated` in prose/string
+   literals falsely classified `experiments/video-bespoke/judge.ts` and
+   `diagram-export.test.tsx` as generated. Fixed to first five lines for source.
+3. **Fixture role order.** `/tests/fixtures/` was matched as `test`; codeflow's
+   fixture cycles then entered the graph and produced false SCCs (3 before, 0 after
+   the fix). Fixture now wins over test/doc and is provisioned.
+4. **Path-relative phases broke monotonicity.** 44 `E_PHASE` errors because
+   `src/lib`/`src/hooks` files imported `src/features`/`src/components`; static
+   path phases were bumped to the maximum dependency phase.
+5. **Next layout edges included tests.** `route.test.ts` was getting a layout edge.
+   Test/spec files are excluded from convention edges; real page+route count is 78.
+6. **CSS `@config` is unsupported by tree-sitter-css 0.25.** It produced a syntax
+   error on `globals.css`; mapping `@config` to the same-length `@import` for parsing
+   preserves offsets/value and makes the prefix parse.
+7. **Dot in a basename is not an extension.** `./time-stretch.worker` was unresolved
+   because `.worker` looked like an extension; the resolver retries known suffixes.
+8. **Top-level-only HTML splitting was insufficient.** It left 2,678-, 2,900- and
+   5,983-line chunks inside `Parser`/IIFE nodes. Nested statement/property boundaries
+   reduce the max step to 209 lines.
+9. **`file_sha256` conflicts with ignoring comments/whitespace.** A final byte hash
+   rejects changes the AST rule accepts. It is now evidence for text/config only;
+   source tasks are gated by `ast_match`.
+10. **Plan scope needed a field.** The plan now carries `scope` (source +
+    run-critical config, docs provisioned, tests included, explicit doc overrides).
+11. **Provisioning `reason` needed an enum.** Measured reasons include
+    `fixture`, `unsupported`, `doc`, `config`, `legal` in addition to the original
+    four; the spec now lists them.
+12. **Oversized JS/TS functions remain.** gitdiagram has 4 symbol tasks up to 1,080
+    lines. The spec allows `W_OVERSIZED`; mid-function cutting is an open question.
+13. **Milestones are still unverified.** `tooling` is detected but no milestone is
+    placed or executed in this prototype.
+
+The HTML pass check uses exact `text_match` in the prototype (stronger than the
+planned whitespace-insensitive HTML AST); that is recorded as an unverified profile,
+not silently claimed as an AST pass.
 
 ## Spec/user-decision fix: teaching source
 
@@ -187,27 +405,25 @@ Layer 3) is unchanged: that is verification of manifest claims, not of excerpts.
   confidence is capped at 0.5. History extraction itself is local and complete.
 - Teaching text is a deterministic placeholder (`goal`, `history_note`, empty
   walkthrough/tradeoffs); no model was called.
-- JS/TS/HTML/CSS symbol/import extraction is a stub. Only the syntax probe ran, on
-  synthetic snippets.
+- JS/TS/TSX/CSS symbol/import extraction is implemented and exercised on both repos.
+  HTML uses an exact text check rather than the whitespace-insensitive HTML AST; the
+  HTML normaliser remains unverified.
 - The prototype uses CPython `ast` for the Python oracle, as the spec's 6.3 oracle
-  does. Production needs the tree-sitter normaliser, which is not implemented here.
-- No milestone was executed; PocketFlow has no test command.
+  does. JS/TS/CSS use the tree-sitter canonical traversal described in 6.3.
+- No milestone was executed. `tooling` is detected (`vitest run` / `node --test`),
+  but milestone placement and consent-gated execution are not implemented.
 - The learner simulator compares the workspace prefix before every write, so a
   tampered/deleted chunk fails closed. It does not test a real editor save event.
 
 ## Files and commits
 
-Commits on `proto/pocketflow-core`:
+New on `proto/js-ts-repos`: `prototype/aicore/{negatives,runner}.py`,
+`prototype/run_gitdiagram.py`, `prototype/run_codeflow.py`, plus the JS/TS/CSS/HTML
+extractors splitter changes in `prototype/aicore/{parsers,plan,classify,validate}.py`.
+Edited: `prototype/REPORT.md` and `docs/aicore_spec.md`.
 
-- `6a76855` `prototype: extract git-only manifest with tree-sitter symbols`
-- `a9f70a7` `prototype: add deterministic dependency-first planner`
-- `c3883bb` `prototype: validate plans and replay tasks byte-for-byte`
-- `c4feee3` `prototype: count path commits with default history`
-- `7025d6b` `prototype: report the PocketFlow run and correct the spec`
-
-New files: `prototype/aicore/{__init__,gitio,classify,parsers,manifest,plan,validate,simulate}.py`,
-`prototype/run_pocketflow.py`, `prototype/REPORT.md`.
-Edited: `docs/aicore_spec.md` only.
+Use `git log --oneline proto/js-ts-repos` for the exact commit list. The earlier
+PocketFlow commits remain `6a76855`, `a9f70a7`, `c3883bb`, `c4feee3`, `7025d6b`.
 
 `repo_reference/*` was read only through `git --no-optional-locks` (`ls-tree`,
 `cat-file`, `log`, `rev-list`, `blame`, `show`, `rev-parse`). No checkout, reset,
