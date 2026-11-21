@@ -445,6 +445,7 @@ def run_checks(
     blobs: dict[str, bytes],
     manifest: dict,
     skip_exec: bool = True,
+    allow_prefix_suffix: bool = False,
 ) -> list[dict]:
     """Run all non-exec (or deferred exec) checks for a task against the learner workspace."""
     lang_by_path = {f["path"]: f.get("language", "unknown") for f in manifest.get("files", [])}
@@ -471,19 +472,28 @@ def run_checks(
                 else:
                     expected = blobs[path][: target_file["source_ref"]["end_byte"]]
                     language = lang_by_path.get(path, "unknown")
+                    allow_closure = language in {
+                        parsers.JAVASCRIPT, parsers.TYPESCRIPT, parsers.TSX, "jsx",
+                    }
                     ok = parsers.compare_code(
                         language, data, expected,
                         mode="ast",
-                        allow_container_closure=(language in {
-                            parsers.JAVASCRIPT, parsers.TYPESCRIPT, parsers.TSX, "jsx",
-                        }),
+                        allow_container_closure=allow_closure,
                     )
+                    if not ok and allow_prefix_suffix:
+                        ok = parsers.ast_prefix_equal(
+                            language, data, expected,
+                            allow_container_closure=allow_closure,
+                        )
                     detail = "AST match" if ok else f"AST differs ({_first_diff_line(data, expected)})"
             elif kind == "directive_match":
                 language = lang_by_path.get(path, "unknown")
-                actual = parsers.directives(language, data)
-                ok = parsers.directive_signature(actual) == parsers.directive_signature(
-                    check.get("expected") or [],
+                actual_sig = parsers.directive_signature(parsers.directives(language, data))
+                expected_sig = parsers.directive_signature(check.get("expected") or [])
+                ok = actual_sig == expected_sig or (
+                    allow_prefix_suffix
+                    and len(actual_sig) >= len(expected_sig)
+                    and actual_sig[: len(expected_sig)] == expected_sig
                 )
                 detail = "directives match" if ok else "directive mismatch (required pragma/linter directive missing, altered, or moved)"
             elif kind == "text_match":
@@ -491,7 +501,9 @@ def run_checks(
                     detail = "original content unavailable"
                 else:
                     expected = blobs[path][: target_file["source_ref"]["end_byte"]]
-                    ok = parsers.text_equal(data, expected)
+                    ok = parsers.text_equal(data, expected) or (
+                        allow_prefix_suffix and parsers.text_prefix_equal(data, expected)
+                    )
                     detail = "text equal" if ok else f"text differs ({_first_diff_line(data, expected)})"
             elif kind == "file_sha256":
                 ok = sha256_hex(data) == check.get("sha256")

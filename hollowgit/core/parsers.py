@@ -143,6 +143,58 @@ def python_ast_equal(a: bytes, b: bytes) -> bool:
     return left is not None and left == right
 
 
+def python_ast_prefix_equal(actual: bytes, expected: bytes) -> bool:
+    """Return True if the leading Python statements of ``actual`` match ``expected``'s AST.
+
+    Used for non-final slices of a multi-slice file so typing a later slice below
+    (even mid-statement with a temporary SyntaxError in the later slice) does not
+    falsely regress an already-completed earlier slice.
+    """
+    try:
+        exp_mod = ast.parse(expected.decode("utf-8-sig"))
+    except (SyntaxError, UnicodeDecodeError):
+        return False
+    _strip_python_docstrings(exp_mod)
+    exp_body = exp_mod.body
+    n = len(exp_body)
+    if n == 0:
+        return True
+    exp_dump = ast.dump(ast.Module(body=exp_body, type_ignores=[]), include_attributes=False)
+
+    def _matches_module(mod: ast.Module) -> bool:
+        _strip_python_docstrings(mod)
+        if len(mod.body) < n:
+            return False
+        prefix_dump = ast.dump(ast.Module(body=mod.body[:n], type_ignores=[]), include_attributes=False)
+        return prefix_dump == exp_dump
+
+    text = actual.decode("utf-8-sig", "replace")
+    try:
+        return _matches_module(ast.parse(text))
+    except SyntaxError as exc:
+        # Later slice below may be half-typed (SyntaxError on a later line).
+        # Try clean line cuts before the syntax error (and at expected line count)
+        # to verify whether the completed slice prefix itself is still intact.
+        lines = text.splitlines(keepends=True)
+        exp_line_count = len(expected.decode("utf-8-sig", "replace").splitlines())
+        candidates: list[int] = []
+        if exc.lineno and 1 < exc.lineno <= len(lines) + 1:
+            for back in range(0, 6):
+                cut = exc.lineno - 1 - back
+                if cut > 0 and cut not in candidates:
+                    candidates.append(cut)
+        if 0 < exp_line_count <= len(lines) and exp_line_count not in candidates:
+            candidates.append(exp_line_count)
+        for cut in candidates:
+            try:
+                mod = ast.parse("".join(lines[:cut]))
+            except SyntaxError:
+                continue
+            if _matches_module(mod):
+                return True
+        return False
+
+
 def text_normalise(data: bytes) -> bytes:
     """Section 6.6 text-v1: CRLF -> LF, trailing whitespace and final EOF newline ignored."""
     text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
@@ -154,6 +206,15 @@ def text_normalise(data: bytes) -> bytes:
 
 def text_equal(a: bytes, b: bytes) -> bool:
     return text_normalise(a) == text_normalise(b)
+
+
+def text_prefix_equal(actual: bytes, expected: bytes) -> bool:
+    exp_norm = text_normalise(expected)
+    if not exp_norm:
+        return True
+    act_lines = text_normalise(actual).split(b"\n")
+    exp_lines = exp_norm.split(b"\n")
+    return len(act_lines) >= len(exp_lines) and act_lines[: len(exp_lines)] == exp_lines
 
 
 def json_equal(a: bytes, b: bytes) -> bool:
@@ -1206,6 +1267,43 @@ def ast_equal(language: str, actual: bytes, expected: bytes,
     left = canonical_ast(language, actual, allow_container_closure)
     right = canonical_ast(language, expected, allow_container_closure)
     return left is not None and left == right
+
+
+def ast_prefix_equal(language: str, actual: bytes, expected: bytes,
+                     allow_container_closure: bool = False) -> bool:
+    """Return True if ``actual`` starts with the canonical AST statements of ``expected``."""
+    if language == PYTHON:
+        return python_ast_prefix_equal(actual, expected)
+    right = canonical_ast(language, expected, allow_container_closure)
+    if right is None:
+        return False
+
+    def _matches(left) -> bool:
+        if left is None:
+            return False
+        if left == right:
+            return True
+        if (
+            isinstance(left, tuple) and len(left) == 2
+            and isinstance(right, tuple) and len(right) == 2
+            and left[0] == right[0]
+            and isinstance(left[1], tuple) and isinstance(right[1], tuple)
+        ):
+            n = len(right[1])
+            return len(left[1]) >= n and left[1][:n] == right[1]
+        return False
+
+    left = canonical_ast(language, actual, allow_container_closure)
+    if _matches(left):
+        return True
+    # Fallback when a later slice has an incomplete syntax error: try cutting at expected line count.
+    act_lines = actual.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+    exp_line_count = len(expected.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"))
+    if 0 < exp_line_count <= len(act_lines):
+        cut_bytes = b"\n".join(act_lines[:exp_line_count])
+        if _matches(canonical_ast(language, cut_bytes, allow_container_closure)):
+            return True
+    return False
 
 
 def module_imports(language: str, data: bytes, path: str, files: set[str],

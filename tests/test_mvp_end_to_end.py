@@ -610,6 +610,45 @@ class FullClientServerAndWorkbenchTests(unittest.TestCase):
         self.assertGreaterEqual(len(nodes_tasks), 4)
         self.assertEqual(roadmap["repo"]["owner"], "The-Pocket")
 
+        # Complete all tasks before nodes.py slice 1 so slice 1 is unlocked.
+        first_slice = nodes_tasks[0]
+        second_slice = nodes_tasks[1]
+        for task in roadmap["tasks"]:
+            if task["order"] < first_slice["order"]:
+                det = get_task_detail(ws, task["id"])
+                res = save_and_check_file(ws, task["path"], content=det["expected_prefix"], task_id=task["id"])
+                self.assertTrue(res["task_passed"], f"prereq {task['path']} failed: {res}")
+
+        # 1. Pass nodes.py slice 1
+        det1 = get_task_detail(ws, first_slice["id"])
+        r1 = save_and_check_file(ws, "nodes.py", content=det1["expected_prefix"])
+        self.assertTrue(r1["task_passed"])
+        self.assertEqual(r1["regressed"], [])
+
+        # 2. Start typing slice 2 below slice 1 (valid partial code) -> slice 1 MUST NOT regress!
+        partial_valid = det1["expected_prefix"] + "\n# working on slice 2\nTEMP_VAR = 123\n"
+        r2 = save_and_check_file(ws, "nodes.py", content=partial_valid)
+        self.assertEqual(r2["regressed"], [])
+        self.assertEqual(r2["task_id"], second_slice["id"])
+        self.assertTrue(r2["deps_satisfied"])
+
+        # 3. Save mid-statement SyntaxError inside slice 2 -> slice 1 STILL MUST NOT regress!
+        partial_syntax_err = det1["expected_prefix"] + "\ndef unfinished_slice2(x,\n"
+        r3 = save_and_check_file(ws, "nodes.py", content=partial_syntax_err)
+        self.assertEqual(r3["regressed"], [])
+        self.assertEqual(r3["task_id"], second_slice["id"])
+        self.assertTrue(r3["deps_satisfied"])
+
+        # 4. Break slice 1 itself -> slice 1 genuinely regresses!
+        r4 = save_and_check_file(ws, "nodes.py", content="BROKEN = True\n")
+        self.assertIn(first_slice["id"], r4["regressed"])
+
+        # 5. Restore slice 1 while keeping partial slice 2 lines -> slice 1 recovers immediately!
+        r5 = save_and_check_file(ws, "nodes.py", content=partial_valid)
+        self.assertTrue(r5["task_passed"])
+        self.assertEqual(r5["task_id"], first_slice["id"])
+        self.assertEqual(r5["regressed"], [])
+
     def test_language_llm_end_to_end_and_cache_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             seen_languages: list[str] = []

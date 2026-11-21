@@ -450,27 +450,18 @@ def save_and_check_file(
     regressed = set(session.get("regressed_task_ids", []))
 
     # 1. Revalidate completed tasks for this file (spec 1.3 #10).
-    # For multi-slice files, a completed slice passes if the file matches either
-    # its own prefix OR any later completed slice's prefix (since later slices append).
+    # For multi-slice files, a non-final completed slice stays valid as long as the
+    # leading AST/text prefix of the learner's file still matches that slice — so
+    # appending lines for a later slice below never falsely regresses earlier slices.
+    max_order_for_file = max(t["order"] for t in tasks_for_path)
     newly_regressed: set[str] = set()
     completed_for_file = [t for t in tasks_for_path if t["id"] in completed]
-    if completed_for_file:
-        latest_completed = max(completed_for_file, key=lambda t: t["order"])
-        # Check whether learner file matches the latest completed slice or a later slice in progress.
-        any_valid_prefix = False
-        for candidate in tasks_for_path:
-            if candidate["order"] >= latest_completed["order"]:
-                res = run_checks(candidate, ws, blobs, manifest, skip_exec=True)
-                if all(r["ok"] for r in res):
-                    any_valid_prefix = True
-                    break
-        if not any_valid_prefix:
-            # Check each completed slice individually to pinpoint regressions.
-            for ct in completed_for_file:
-                res = run_checks(ct, ws, blobs, manifest, skip_exec=True)
-                session["last_checks"][ct["id"]] = res
-                if not all(r["ok"] for r in res):
-                    newly_regressed.add(ct["id"])
+    for ct in completed_for_file:
+        has_later = ct["order"] < max_order_for_file
+        res = run_checks(ct, ws, blobs, manifest, skip_exec=True, allow_prefix_suffix=has_later)
+        session["last_checks"][ct["id"]] = res
+        if not all(r["ok"] for r in res):
+            newly_regressed.add(ct["id"])
 
     relocked: set[str] = set()
     if newly_regressed:
@@ -498,7 +489,10 @@ def save_and_check_file(
         )
 
     deps_satisfied = all(d in completed for d in target_task["depends_on"])
-    checks = run_checks(target_task, ws, blobs, manifest, skip_exec=True)
+    target_has_later = target_task["order"] < max_order_for_file
+    checks = run_checks(
+        target_task, ws, blobs, manifest, skip_exec=True, allow_prefix_suffix=target_has_later,
+    )
     session["last_checks"][target_task["id"]] = checks
     all_code_ok = all(r["ok"] for r in checks)
 
