@@ -372,25 +372,13 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                                 for p in user_msg["phases"]
                             ]
                         })
-                    elif "repair" in user_msg:
-                        if "readme_context" in user_msg["repair"]:
-                            content = json.dumps({
-                                "readme_context": {
-                                    "summary": "Repaired README summary.",
-                                    "architecture_notes": ["Core + CLI"],
-                                    "prerequisites": ["Python 3.10+"],
-                                    "python_version": {"spec": ">=3.10", "raw_mention": "Python >=3.10"},
-                                    "setup_commands": [],
-                                    "run_commands": [],
-                                    "test_commands": [],
-                                }
-                            })
-                        else:
-                            content = json.dumps({
-                                "phases": [{"id": "p0", "name": "Project Setup", "summary": "Init packaging"}]
-                            })
                     else:
                         assert "readme_context" in user_msg
+                        req_tasks = user_msg.get("tasks", [])
+                        # Simulate partial batch response on first task batch to verify missing-task retry!
+                        if not mode.get("dropped_once") and len(req_tasks) > 2:
+                            mode["dropped_once"] = True
+                            req_tasks = req_tasks[:2]
                         content = json.dumps({
                             "tasks": [
                                 {
@@ -406,7 +394,7 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                                     }],
                                     "senior_tradeoffs": ["Keep modules decoupled."],
                                 }
-                                for t in user_msg.get("tasks", [])
+                                for t in req_tasks
                             ]
                         })
 
@@ -444,9 +432,11 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                 self.assertIn("README.md", excerpts)
                 self.assertEqual(res["plan"]["readme_context"]["extracted_by"], "llm")
                 self.assertEqual(res["plan"]["readme_context"]["python_version"]["spec"], ">=3.10")
-                # XSS script tag was stripped from LLM output
+                # XSS script tag was stripped AND every task in the batch was enriched (including retried ones!)
                 for task in res["plan"]["tasks"]:
                     self.assertNotIn("<script>", task["title"])
+                    self.assertTrue(task["title"].startswith("Build "), f"Task missed enrichment: {task['title']}")
+                    self.assertGreater(task["confidence"]["teaching"], 0.0)
                 self.assertEqual(validate.validate_plan(res["plan"], ext.manifest), [])
 
                 # Now simulate OpenRouter outage -> degrades cleanly, never fails plan!

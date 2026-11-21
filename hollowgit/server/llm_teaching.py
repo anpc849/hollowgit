@@ -23,9 +23,9 @@ from hollowgit.core.venv_mgr import sanitize_python_spec
 
 MAX_INPUT_TOKENS = 300_000
 MAX_OUTPUT_TOKENS = 50_000
-MAX_CALLS = 12
+MAX_CALLS = 16
 MAX_WALL_S = 120.0
-BATCH_SIZE = 8
+BATCH_SIZE = 5
 MAX_EXCERPT_TOTAL_BYTES = 200_000
 MAX_EXCERPT_PER_FILE_BYTES = 8_000
 MAX_README_EXCERPT_BYTES = 12_000
@@ -381,9 +381,9 @@ class OpenRouterEnricher:
                         content, ci, co = self._call_chat(
                             system_prompt,
                             json.dumps({
-                                "repair": "Return valid JSON with a 'readme_context' object matching schema",
-                                "previous": content[:1000],
-                            }),
+                                **readme_request,
+                                "repair": "Previous response was invalid JSON. Return ONLY valid JSON with a 'readme_context' object matching schema.",
+                            }, ensure_ascii=False),
                         )
                         calls += 1
                         in_tokens += ci
@@ -443,7 +443,10 @@ class OpenRouterEnricher:
                     repairs += 1
                     content, ci, co = self._call_chat(
                         system_prompt,
-                        json.dumps({"repair": "Return valid JSON matching schema", "previous": content[:1000]}),
+                        json.dumps({
+                            **phase_request,
+                            "repair": "Previous response was invalid JSON. Return ONLY valid JSON matching schema for all phases.",
+                        }, ensure_ascii=False),
                     )
                     calls += 1
                     in_tokens += ci
@@ -532,7 +535,13 @@ class OpenRouterEnricher:
                     repairs += 1
                     content, ci, co = self._call_chat(
                         system_prompt,
-                        json.dumps({"repair": "Return JSON with a 'tasks' array matching schema", "previous": content[:1000]}),
+                        json.dumps({
+                            **task_req_obj,
+                            "repair": (
+                                "Previous response was invalid or truncated JSON. Return ONLY a concise valid JSON "
+                                "object with a 'tasks' array covering EVERY requested task id."
+                            ),
+                        }, ensure_ascii=False),
                     )
                     calls += 1
                     in_tokens += ci
@@ -547,50 +556,75 @@ class OpenRouterEnricher:
                 continue
 
             by_tid = {t["id"]: t for t in batch}
-            for item in parsed["tasks"]:
-                if not isinstance(item, dict):
-                    continue
-                tid = item.get("id")
-                if tid not in by_tid:
-                    continue
-                task = by_tid[tid]
-                tf = task["target"]["files"][0]
-                path = tf["path"]
-                lo = tf["source_ref"]["start_line"]
-                hi = tf["source_ref"]["end_line"]
+            applied_tids: set[str] = set()
 
-                title = _sanitise_prose(item.get("title", ""), 120)
-                goal = _sanitise_prose(item.get("goal", ""), 400)
-                why_here = _sanitise_prose(item.get("why_here", ""), 400)
-                if title:
-                    task["title"] = title
-                if goal:
-                    task["teaching"]["goal"] = goal
-                if why_here:
-                    task["teaching"]["why_here"] = why_here
-
-                walkthrough = []
-                for w in item.get("walkthrough") or []:
-                    if not isinstance(w, dict):
+            def _apply_task_items(items_list: list) -> None:
+                nonlocal enriched_any
+                for item in items_list:
+                    if not isinstance(item, dict):
                         continue
-                    wp = w.get("path") or path
-                    ws = w.get("start_line")
-                    we = w.get("end_line")
-                    wt = _sanitise_prose(w.get("text", ""), 300)
-                    if wp == path and isinstance(ws, int) and isinstance(we, int) and lo <= ws <= we <= hi and wt:
-                        walkthrough.append({"path": wp, "start_line": ws, "end_line": we, "text": wt})
-                if walkthrough:
-                    task["teaching"]["walkthrough"] = walkthrough[:8]
+                    tid = item.get("id")
+                    if tid not in by_tid:
+                        continue
+                    task = by_tid[tid]
+                    tf = task["target"]["files"][0]
+                    path = tf["path"]
+                    lo = tf["source_ref"]["start_line"]
+                    hi = tf["source_ref"]["end_line"]
 
-                tradeoffs = [
-                    _sanitise_prose(t, 240)
-                    for t in (item.get("senior_tradeoffs") or [])
-                    if isinstance(t, str) and t.strip()
-                ][:4]
-                if tradeoffs:
-                    task["teaching"]["senior_tradeoffs"] = tradeoffs
-                task["confidence"]["teaching"] = 0.75 if path in bounded_excerpts else 0.55
-                enriched_any = True
+                    title = _sanitise_prose(item.get("title", ""), 120)
+                    goal = _sanitise_prose(item.get("goal", ""), 400)
+                    why_here = _sanitise_prose(item.get("why_here", ""), 400)
+                    if title:
+                        task["title"] = title
+                    if goal:
+                        task["teaching"]["goal"] = goal
+                    if why_here:
+                        task["teaching"]["why_here"] = why_here
+
+                    walkthrough = []
+                    for w in item.get("walkthrough") or []:
+                        if not isinstance(w, dict):
+                            continue
+                        wp = w.get("path") or path
+                        ws = w.get("start_line")
+                        we = w.get("end_line")
+                        wt = _sanitise_prose(w.get("text", ""), 300)
+                        if wp == path and isinstance(ws, int) and isinstance(we, int) and lo <= ws <= we <= hi and wt:
+                            walkthrough.append({"path": wp, "start_line": ws, "end_line": we, "text": wt})
+                    if walkthrough:
+                        task["teaching"]["walkthrough"] = walkthrough[:8]
+
+                    tradeoffs = [
+                        _sanitise_prose(t, 240)
+                        for t in (item.get("senior_tradeoffs") or [])
+                        if isinstance(t, str) and t.strip()
+                    ][:4]
+                    if tradeoffs:
+                        task["teaching"]["senior_tradeoffs"] = tradeoffs
+                    task["confidence"]["teaching"] = 0.75 if path in bounded_excerpts else 0.55
+                    applied_tids.add(tid)
+                    enriched_any = True
+
+            _apply_task_items(parsed["tasks"])
+
+            # If the LLM omitted some task IDs in this batch, retry just the missing ones once.
+            missing_items = [bi for bi in batch_items if bi["id"] not in applied_tids]
+            if missing_items and calls < MAX_CALLS and (time.monotonic() - started) < MAX_WALL_S:
+                retry_obj = {**task_req_obj, "tasks": missing_items}
+                retry_payload = json.dumps(retry_obj, ensure_ascii=False)
+                if in_tokens + _estimate_tokens(system_prompt + retry_payload) <= MAX_INPUT_TOKENS:
+                    try:
+                        repairs += 1
+                        r_content, ci, co = self._call_chat(system_prompt, retry_payload)
+                        calls += 1
+                        in_tokens += ci
+                        out_tokens += co
+                        r_parsed = _extract_json_object(r_content)
+                        if r_parsed and isinstance(r_parsed.get("tasks"), list):
+                            _apply_task_items(r_parsed["tasks"])
+                    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
+                        warnings.append(f"teaching batch {offset // BATCH_SIZE + 1} missing-task retry failed: {exc}")
 
         wall_s = time.monotonic() - started
         status = "enriched" if (enriched_any and not warnings) else ("degraded" if warnings else "deterministic")
