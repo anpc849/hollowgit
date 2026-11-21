@@ -20,11 +20,30 @@ from hollowgit.server.app import ServerConfig, create_http_server, serve_forever
 from hollowgit.workbench.app import create_workbench_server
 
 
+def _load_env_file(path: str | None) -> None:
+    """Load KEY=VALUE pairs into os.environ without printing values."""
+    if not path or not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if "=" in line:
+                key, val = line.split("=", 1)
+                key = key.strip()
+                if key and key not in os.environ:
+                    os.environ[key] = val.strip().strip('"').strip("'")
+
+
 def _openrouter_key() -> str | None:
     return os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENROUTER_KEY")
 
 
 def _server_config_from_args(args) -> ServerConfig:
+    _load_env_file(getattr(args, "env_file", None))
     return ServerConfig(
         host=args.host,
         port=args.port,
@@ -42,6 +61,7 @@ def _cmd_server(args) -> int:
 
 
 def _cmd_workbench(args) -> int:
+    _load_env_file(getattr(args, "env_file", None))
     api_server = None
     api_service = None
     server_url = args.server_url
@@ -181,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--port", type=int, default=8787)
     p_srv.add_argument("--cache-path", default=os.path.join(default_storage_dir(), "server-cache.sqlite3"))
     p_srv.add_argument("--verify-github", action="store_true")
+    p_srv.add_argument("--env-file", help="Optional KEY=VALUE env file to load (e.g. openrouter_key.env)")
     p_srv.set_defaults(func=_cmd_server)
 
     p_wb = sub.add_parser("workbench", help="Launch the interactive local browser workbench")
@@ -193,6 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     p_wb.add_argument("--storage-dir")
     p_wb.add_argument("--workspace")
     p_wb.add_argument("--verify-github", action="store_true")
+    p_wb.add_argument("--env-file", help="Optional KEY=VALUE env file to load (e.g. openrouter_key.env)")
     p_wb.set_defaults(func=_cmd_workbench)
 
     p_start = sub.add_parser("start", help="Initialise a learner workspace from a GitHub URL or local repo")
