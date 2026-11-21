@@ -362,7 +362,7 @@ function createController(vscode, context, overrides = {}) {
       preview: false,
     });
     ghostController.refreshDecorations(editor);
-    ghostController.scheduleInlineTrigger(editor, 120);
+    ghostController.scheduleInlineTrigger(editor, 120, { force: true });
     return editor;
   }
 
@@ -641,7 +641,7 @@ function createController(vscode, context, overrides = {}) {
       }
     }
     ghostController.refreshDecorations(editor);
-    ghostController.scheduleInlineTrigger(editor, 120);
+    ghostController.scheduleInlineTrigger(editor, 120, { force: true });
   }
 
   async function toggleGhostText() {
@@ -940,11 +940,15 @@ function activate(context) {
     vscode.commands.registerCommand("hollowgit.materializeProvisioning", () => ctrl.materializeProvisioning()),
     vscode.workspace.onDidSaveTextDocument((doc) => ctrl.handleDocumentSaved(doc)),
     vscode.window.onDidChangeActiveTextEditor((ed) => ctrl.handleActiveEditorChanged(ed)),
-    vscode.window.onDidChangeTextEditorSelection((ev) => ctrl.ghostController.refreshDecorations(ev.textEditor)),
+    vscode.window.onDidChangeTextEditorSelection((ev) => {
+      ctrl.ghostController.refreshDecorations(ev.textEditor);
+      ctrl.ghostController.scheduleInlineTrigger(ev.textEditor, 60, { onlyIfEmptyLine: true });
+    }),
     vscode.workspace.onDidChangeTextDocument((ev) => {
       const active = vscode.window.activeTextEditor;
       if (active && active.document === ev.document) {
         ctrl.ghostController.refreshDecorations(active);
+        ctrl.ghostController.scheduleInlineTrigger(active, 60, { onlyIfEmptyLine: true });
       }
     }),
   );

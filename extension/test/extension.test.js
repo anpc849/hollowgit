@@ -614,8 +614,22 @@ test("Workspace settings isolate Python interpreter + Copilot, and empty file sh
     assert.equal(initialOverlay.length, 1);
     assert.equal(initialOverlay[0].renderOptions.after.contentText, "import time");
 
-    // Once VS Code invokes provideInlineCompletionItems for (0, 0), overlayDecoration is cleared (no overlap!)
-    const inlineItems = ctrl.ghostController.provideInlineCompletionItems(emptyDoc, new vscode.Position(0, 0));
+    // Automatic trigger (triggerKind: 1) on an empty line does NOT clear overlayDecoration
+    // (protects against VS Code dismissing automatic inline suggestions after Enter!)
+    const autoItems = ctrl.ghostController.provideInlineCompletionItems(
+      emptyDoc,
+      new vscode.Position(0, 0),
+      { triggerKind: 1 },
+    );
+    assert.equal(autoItems.length, 1);
+    assert.equal(decorationsByType.get(ctrl.ghostController.overlayDecoration).length, 1);
+
+    // Explicit Invoke trigger (triggerKind: 0, via scheduleInlineTrigger) clears overlayDecoration (no overlap!)
+    const inlineItems = ctrl.ghostController.provideInlineCompletionItems(
+      emptyDoc,
+      new vscode.Position(0, 0),
+      { triggerKind: 0 },
+    );
     assert.equal(inlineItems.length, 1);
     assert.equal(inlineItems[0].insertText, "import time\nfrom tkinter import Label, Tk");
     assert.equal(decorationsByType.get(ctrl.ghostController.overlayDecoration).length, 0);

@@ -197,6 +197,7 @@ class GhostTextController {
     this.activeTarget = null; // { relPath, taskId, expectedPrefix, status }
     this.targetsByPath = new Map();
     this.lastInlineKey = null;
+    this._lastTriggerKey = null;
     this._triggerTimer = null;
 
     this.overlayDecoration = vscode.window.createTextEditorDecorationType({
@@ -283,15 +284,24 @@ class GhostTextController {
     return `${fsPath}:${ver}:${pos.line}:${pos.character}`;
   }
 
-  scheduleInlineTrigger(editor, delayMs = 120) {
-    if (this._triggerTimer) {
-      clearTimeout(this._triggerTimer);
-      this._triggerTimer = null;
-    }
+  scheduleInlineTrigger(editor, delayMs = 80, { onlyIfEmptyLine = false, force = false } = {}) {
     if (this.getMode() !== "inline" || !editor || !editor.document) return;
     if (!this.vscode.commands || typeof this.vscode.commands.executeCommand !== "function") return;
     const target = this._targetForDocument(editor.document);
     if (!target || target.status === "passed") return;
+
+    const pos = editor.selection ? editor.selection.active : { line: 0, character: 0 };
+    const lineText = editor.document.lineAt(pos.line).text;
+    if (onlyIfEmptyLine && lineText.trim() !== "") return;
+
+    const triggerKey = this._posKey(editor.document, pos);
+    if (!force && this._lastTriggerKey === triggerKey) return;
+    this._lastTriggerKey = triggerKey;
+
+    if (this._triggerTimer) {
+      clearTimeout(this._triggerTimer);
+      this._triggerTimer = null;
+    }
 
     this._triggerTimer = setTimeout(() => {
       this._triggerTimer = null;
@@ -307,7 +317,7 @@ class GhostTextController {
     }
   }
 
-  provideInlineCompletionItems(document, position) {
+  provideInlineCompletionItems(document, position, context) {
     if (this.getMode() !== "inline") return [];
     const target = this._targetForDocument(document);
     if (!target || target.status === "passed") return [];
@@ -321,10 +331,20 @@ class GhostTextController {
     if (!suggestion || suggestion.kind !== "inline" || !suggestion.text) {
       return [];
     }
-    this.lastInlineKey = this._posKey(document, position);
-    const active = this.vscode.window.activeTextEditor;
-    if (active && active.document === document && typeof active.setDecorations === "function") {
-      active.setDecorations(this.overlayDecoration, []);
+    const lineIsEmpty = document.lineAt(position.line).text.trim() === "";
+    const invokeKind = this.vscode.InlineCompletionTriggerKind
+      ? this.vscode.InlineCompletionTriggerKind.Invoke
+      : 0;
+    const isExplicitInvoke = !context || context.triggerKind === invokeKind;
+    // On empty lines (e.g. right after Enter or opening a blank file), VS Code may dismiss
+    // Automatic inline suggestions; keep our empty-line decoration fallback until an explicit
+    // Invoke trigger (from scheduleInlineTrigger or user shortcut) takes over cleanly.
+    if (!lineIsEmpty || isExplicitInvoke) {
+      this.lastInlineKey = this._posKey(document, position);
+      const active = this.vscode.window.activeTextEditor;
+      if (active && active.document === document && typeof active.setDecorations === "function") {
+        active.setDecorations(this.overlayDecoration, []);
+      }
     }
     const endCol = typeof suggestion.replaceEndCol === "number"
       ? suggestion.replaceEndCol
