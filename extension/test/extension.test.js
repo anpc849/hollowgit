@@ -1,11 +1,20 @@
 "use strict";
 
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { validateGitHubUrl, validateSourceInput } = require("../src/urlValidator");
 const { createController } = require("../src/extension");
 const { computeGhostSuggestion } = require("../src/ghostText");
 const { parseErrorLine } = require("../src/editorUX");
+const {
+  deriveProjectFolderName,
+  discoverProjects,
+  resolvePracticeRoot,
+  resolveProjectTarget,
+} = require("../src/projects");
 const { renderSidebarHtml } = require("../src/sidebarView");
 
 function makeMockVscode({ isTrusted = true, modalChoice = "Approve & Run Tests", ghostTextMode = "inline" } = {}) {
@@ -329,4 +338,73 @@ test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and mi
   const depCtrl = createController(depVscode, null, { bridge: mockBridge, preflightRunner: readyPreflight });
   assert.equal((await depCtrl.installRepoDeps()).ok, true);
   assert.equal(installCalls, 1);
+});
+
+test("openRepo creates project subfolder (never nested) and reloads VS Code into it", async () => {
+  const practiceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-practice-"));
+  try {
+    assert.equal(deriveProjectFolderName(validateSourceInput("sample:good")), "sample-good");
+    assert.equal(deriveProjectFolderName(validateSourceInput("https://github.com/The-Pocket/PocketFlow")), "PocketFlow");
+
+    // 1. Existing project1 inside practiceRoot
+    const p1 = path.join(practiceRoot, "sample-good");
+    fs.mkdirSync(path.join(p1, ".hollowgit"), { recursive: true });
+    fs.writeFileSync(path.join(p1, ".hollowgit", "session.json"), JSON.stringify({ completed_task_ids: ["t_1"] }));
+    fs.writeFileSync(path.join(p1, ".hollowgit", "plan.json"), JSON.stringify({ repo: { owner: "local", name: "sample-good" }, tasks: [{ id: "t_1" }, { id: "t_2" }] }));
+
+    // Inside practiceRoot -> practice root is practiceRoot; inside p1 -> practice root is STILL practiceRoot (sibling!)
+    assert.equal(resolvePracticeRoot(practiceRoot), practiceRoot);
+    assert.equal(resolvePracticeRoot(p1), practiceRoot);
+
+    const existingTarget = resolveProjectTarget(practiceRoot, "sample-good");
+    assert.equal(existingTarget.hasSession, true);
+    assert.equal(path.basename(existingTarget.nextAvailableDir), "sample-good-2");
+
+    // Discover projects from inside p1
+    const found = discoverProjects(p1);
+    assert.equal(found.length, 1);
+    assert.equal(found[0].folderName, "sample-good");
+    assert.equal(found[0].isCurrent, true);
+    assert.equal(found[0].passed, 1);
+    assert.equal(found[0].total, 2);
+
+    // 2. Running openRepo while currently inside p1 creates sibling PocketFlow/ and calls vscode.openFolder!
+    const openedFolders = [];
+    let initWorkspaceArg = null;
+    const vscode = makeMockVscode();
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: p1 } }];
+    vscode.window.showInputBox = async () => "https://github.com/The-Pocket/PocketFlow";
+    vscode.commands.executeCommand = async (cmd, uri, opts) => {
+      if (cmd === "vscode.openFolder") openedFolders.push({ fsPath: uri.fsPath, opts });
+    };
+    const ctrl = createController(vscode, null, {
+      preflightRunner: readyPreflight,
+      bridge: {
+        async initSession(opts) {
+          initWorkspaceArg = opts.workspace;
+          return {
+            ok: true,
+            roadmap: {
+              repo: { owner: "The-Pocket", name: "PocketFlow", head_sha: "abc1234" },
+              session: { repo_env: { kind: "python", ready: true, creator: "venv" } },
+              phases: [],
+              tasks: [],
+              provisioning: [],
+              progress: { passed: 0, total: 5, percent: 0, active_task_id: null },
+            },
+          };
+        },
+      },
+    });
+
+    const out = await ctrl.openRepo();
+    const expectedSubfolder = path.join(practiceRoot, "PocketFlow");
+    assert.equal(initWorkspaceArg, expectedSubfolder);
+    assert.equal(out.targetDir, expectedSubfolder);
+    assert.equal(openedFolders.length, 1);
+    assert.equal(openedFolders[0].fsPath, expectedSubfolder);
+    assert.equal(openedFolders[0].opts.forceNewWindow, false);
+  } finally {
+    fs.rmSync(practiceRoot, { recursive: true, force: true });
+  }
 });

@@ -192,7 +192,39 @@ function renderRoadmapSection(roadmap, selectedTaskId) {
     </section>`;
 }
 
-function renderSidebarHtml({ roadmap, detail, preflight, ghostMode = "inline", envOpen = false } = {}) {
+function renderProjectsSection(projects, hasActiveRoadmap) {
+  if (!projects || !projects.length) return "";
+  const rows = projects.map((p) => {
+    const activeCls = p.isCurrent ? "selected" : "";
+    const tag = p.isCurrent ? "<span class='pill passed'>current</span>" : "<span class='muted'>open ↗</span>";
+    return `
+      <div class="task-row ${activeCls}" data-switch-dir="${escapeHtml(p.dir)}">
+        <div class="task-row-main">
+          <div class="task-row-title">${escapeHtml(p.folderName)}</div>
+          <div class="task-row-sub">${escapeHtml(p.repoLabel)} · ${p.passed}/${p.total} tasks</div>
+        </div>
+        ${tag}
+      </div>`;
+  }).join("");
+
+  if (!hasActiveRoadmap) {
+    return `
+      <section class="card">
+        <div class="section-label">Practice Projects (${projects.length})</div>
+        <div class="phase-list">${rows}</div>
+      </section>`;
+  }
+  return `
+    <details class="card env-card">
+      <summary class="row-between">
+        <span><b>Practice Projects</b></span>
+        <span class="muted">${projects.length} folder(s)</span>
+      </summary>
+      <div class="phase-list" style="margin-top:6px;">${rows}</div>
+    </details>`;
+}
+
+function renderSidebarHtml({ roadmap, detail, preflight, projects = [], ghostMode = "inline", envOpen = false } = {}) {
   const headerHtml = roadmap
     ? `
       <header class="hdr">
@@ -332,10 +364,17 @@ function renderSidebarHtml({ roadmap, detail, preflight, ghostMode = "inline", e
   ${renderEnvSection(preflight, repoEnv, envOpen)}
   ${renderActiveTaskCard(detail, ghostMode)}
   ${renderRoadmapSection(roadmap, selectedId)}
+  ${renderProjectsSection(projects, Boolean(roadmap))}
 
   <script>
     const vscode = acquireVsCodeApi();
     document.addEventListener("click", (ev) => {
+      const switchRow = ev.target.closest("[data-switch-dir]");
+      if (switchRow) {
+        ev.stopPropagation();
+        vscode.postMessage({ type: "switchProjectDir", dir: switchRow.dataset.switchDir });
+        return;
+      }
       const openFileBtn = ev.target.closest("[data-open-file]");
       if (openFileBtn) {
         ev.stopPropagation();
@@ -362,7 +401,7 @@ class HollowGitSidebarProvider {
   constructor(onMessage) {
     this.onMessage = onMessage;
     this.view = null;
-    this.state = { roadmap: null, detail: null, preflight: null, ghostMode: "inline", envOpen: false };
+    this.state = { roadmap: null, detail: null, preflight: null, projects: [], ghostMode: "inline", envOpen: false };
   }
 
   resolveWebviewView(webviewView) {

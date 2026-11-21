@@ -51,6 +51,11 @@
         "icon": "$(repo-clone)"
       },
       {
+        "command": "hollowgit.switchProject",
+        "title": "HollowGit: Switch Practice Project",
+        "icon": "$(folder-opened)"
+      },
+      {
         "command": "hollowgit.refreshRoadmap",
         "title": "HollowGit: Refresh",
         "icon": "$(refresh)"
@@ -106,19 +111,24 @@
           "group": "navigation@1"
         },
         {
-          "command": "hollowgit.checkEnvironment",
+          "command": "hollowgit.switchProject",
           "when": "view == hollowgit.panel",
           "group": "navigation@2"
         },
         {
-          "command": "hollowgit.openIsolatedTerminal",
+          "command": "hollowgit.checkEnvironment",
           "when": "view == hollowgit.panel",
           "group": "navigation@3"
         },
         {
-          "command": "hollowgit.refreshRoadmap",
+          "command": "hollowgit.openIsolatedTerminal",
           "when": "view == hollowgit.panel",
           "group": "navigation@4"
+        },
+        {
+          "command": "hollowgit.refreshRoadmap",
+          "when": "view == hollowgit.panel",
+          "group": "navigation@5"
         }
       ]
     },

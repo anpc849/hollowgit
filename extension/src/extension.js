@@ -6,6 +6,12 @@ const { ClientBridge } = require("./bridge");
 const { HollowGitCodeLensProvider, HollowGitDiagnostics } = require("./editorUX");
 const { GhostTextController } = require("./ghostText");
 const { runPreflightChecks } = require("./preflight");
+const {
+  deriveProjectFolderName,
+  discoverProjects,
+  resolvePracticeRoot,
+  resolveProjectTarget,
+} = require("./projects");
 const { HollowGitSidebarProvider } = require("./sidebarView");
 const { validateSourceInput } = require("./urlValidator");
 
@@ -62,6 +68,7 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "checkEnvironment") await checkEnvironment(true);
       else if (msg.type === "openIsolatedTerminal") await openIsolatedTerminal();
       else if (msg.type === "installRepoDeps") await installRepoDeps();
+      else if (msg.type === "switchProjectDir") await switchProjectDir(msg.dir);
     } catch (err) {
       vscode.window.showErrorMessage(`HollowGit: ${err && err.message ? err.message : String(err)}`);
     }
@@ -83,6 +90,7 @@ function createController(vscode, context, overrides = {}) {
       roadmap: lastRoadmap,
       detail: activeDetail,
       preflight: lastPreflight,
+      projects: discoverProjects(workspaceRoot()),
       ghostMode: ghostController.getMode(),
       ...extra,
     });
@@ -180,11 +188,57 @@ function createController(vscode, context, overrides = {}) {
     return editor;
   }
 
-  async function openRepo() {
+  async function switchProjectDir(targetDir) {
+    if (!targetDir) return null;
     const ws = workspaceRoot();
-    if (!ws) {
-      vscode.window.showErrorMessage("Open an empty learner folder in VS Code before starting a HollowGit session.");
+    if (ws && path.resolve(ws) === path.resolve(targetDir)) {
+      await refreshRoadmap();
+      return targetDir;
+    }
+    if (vscode.commands && vscode.commands.executeCommand) {
+      await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(targetDir), {
+        forceNewWindow: false,
+      });
+    }
+    return targetDir;
+  }
+
+  async function switchProject() {
+    const ws = workspaceRoot();
+    const projects = discoverProjects(ws);
+    if (!projects.length) {
+      vscode.window.showInformationMessage("No HollowGit project subfolders found in this practice folder yet. Use Open Repository to start one.");
       return null;
+    }
+    const picked = await vscode.window.showQuickPick(
+      projects.map((p) => ({
+        label: p.isCurrent ? `$(check) ${p.folderName}` : p.folderName,
+        description: `${p.repoLabel} · ${p.passed}/${p.total} tasks`,
+        detail: p.dir,
+        dir: p.dir,
+      })),
+      { placeHolder: "Select a HollowGit practice project to open in this VS Code window" },
+    );
+    if (!picked) return null;
+    return switchProjectDir(picked.dir);
+  }
+
+  async function openRepo() {
+    let ws = workspaceRoot();
+    if (!ws) {
+      if (vscode.window.showOpenDialog) {
+        const picked = await vscode.window.showOpenDialog({
+          canSelectFiles: false,
+          canSelectFolders: true,
+          canSelectMany: false,
+          openLabel: "Select HollowGit Practice Folder",
+        });
+        if (!picked || !picked.length) return null;
+        ws = picked[0].fsPath;
+      } else {
+        vscode.window.showErrorMessage("Open a practice folder in VS Code before starting a HollowGit session.");
+        return null;
+      }
     }
     const env = await checkEnvironment(false);
     if (!env.ready) {
@@ -208,37 +262,61 @@ function createController(vscode, context, overrides = {}) {
       return null;
     }
 
+    const practiceRoot = resolvePracticeRoot(ws);
+    const baseName = deriveProjectFolderName(checked);
+    const resolved = resolveProjectTarget(practiceRoot, baseName);
+    let targetDir = resolved.directDir;
+
+    if (resolved.hasSession) {
+      const choice = await vscode.window.showQuickPick(
+        [
+          {
+            label: `Open existing project: ${path.basename(resolved.directDir)}`,
+            description: "Resume saved progress without re-cloning",
+            action: "resume",
+          },
+          {
+            label: `Create fresh subfolder: ${path.basename(resolved.nextAvailableDir)}`,
+            description: "Start a clean practice copy",
+            action: "new",
+          },
+        ],
+        { placeHolder: `Subfolder "${path.basename(resolved.directDir)}" already has a HollowGit session` },
+      );
+      if (!choice) return null;
+      if (choice.action === "resume") {
+        return switchProjectDir(resolved.directDir);
+      }
+      targetDir = resolved.nextAvailableDir;
+    } else if (resolved.exists) {
+      targetDir = resolved.nextAvailableDir;
+    }
+
     const conf = vscode.workspace.getConfiguration("hollowgit");
     const serverUrl = conf.get("serverUrl", "http://127.0.0.1:8787");
     const uploadExcerpts = conf.get("uploadExcerpts", true);
     const initTask = () => bridge.initSession({
       source: checked.canonical,
-      workspace: ws,
+      workspace: targetDir,
       serverUrl,
       uploadExcerpts,
     });
     const res = vscode.window.withProgress
       ? await vscode.window.withProgress(
-          { location: vscode.ProgressLocation ? vscode.ProgressLocation.Notification : 15, title: "HollowGit: Cloning repo, building plan & isolated venv..." },
+          { location: vscode.ProgressLocation ? vscode.ProgressLocation.Notification : 15, title: `HollowGit: Creating ${path.basename(targetDir)}, plan & isolated venv...` },
           initTask,
         )
       : await initTask();
 
     lastRoadmap = res.roadmap;
-    currentTaskId = lastRoadmap.progress.active_task_id;
-    diagnostics.clear();
-    if (currentTaskId) {
-      await selectTask(currentTaskId, false);
-    } else {
-      syncSidebar();
-    }
     const venvMsg = lastRoadmap.session && lastRoadmap.session.repo_env && lastRoadmap.session.repo_env.ready
       ? ` · isolated venv ready (${lastRoadmap.session.repo_env.creator})`
       : "";
     vscode.window.showInformationMessage(
-      `HollowGit ready: ${lastRoadmap.progress.total} tasks (${lastRoadmap.provisioning.length} provisioned${venvMsg}).`,
+      `HollowGit ready in ${path.basename(targetDir)} (${lastRoadmap.progress.total} tasks${venvMsg}). Opening project folder...`,
     );
-    return lastRoadmap;
+    await switchProjectDir(targetDir);
+    return { targetDir, roadmap: lastRoadmap };
   }
 
   async function openIsolatedTerminal() {
@@ -472,6 +550,8 @@ function createController(vscode, context, overrides = {}) {
     checkEnvironment,
     refreshRoadmap,
     openRepo,
+    switchProject,
+    switchProjectDir,
     selectTask,
     openTaskFile,
     openIsolatedTerminal,
@@ -502,6 +582,7 @@ function activate(context) {
     vscode.languages.registerCodeLensProvider({ pattern: "**" }, ctrl.codeLensProvider),
     vscode.commands.registerCommand("hollowgit.focusPanel", () => vscode.commands.executeCommand("hollowgit.panel.focus")),
     vscode.commands.registerCommand("hollowgit.openRepo", () => ctrl.openRepo()),
+    vscode.commands.registerCommand("hollowgit.switchProject", () => ctrl.switchProject()),
     vscode.commands.registerCommand("hollowgit.refreshRoadmap", () => ctrl.refreshRoadmap()),
     vscode.commands.registerCommand("hollowgit.checkEnvironment", () => ctrl.checkEnvironment(true)),
     vscode.commands.registerCommand("hollowgit.openIsolatedTerminal", () => ctrl.openIsolatedTerminal()),
