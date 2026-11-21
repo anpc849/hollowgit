@@ -1,7 +1,9 @@
 "use strict";
 
+const fs = require("fs");
 const path = require("path");
 const { ClientBridge } = require("./bridge");
+const { GhostTextController } = require("./ghostText");
 const { RoadmapTreeProvider } = require("./roadmapView");
 const { renderTaskHtml } = require("./taskPanel");
 const { validateSourceInput } = require("./urlValidator");
@@ -15,7 +17,14 @@ function createController(vscode, context, bridgeOverride) {
     storageDir,
   });
 
+  function workspaceRoot() {
+    const folders = vscode.workspace.workspaceFolders;
+    if (!folders || !folders.length) return null;
+    return folders[0].uri.fsPath;
+  }
+
   const treeProvider = new RoadmapTreeProvider(vscode);
+  const ghostController = new GhostTextController(vscode, workspaceRoot);
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusBar.command = "hollowgit.showTask";
   statusBar.text = "HollowGit: Ready";
@@ -23,12 +32,7 @@ function createController(vscode, context, bridgeOverride) {
 
   let currentTaskId = null;
   let taskPanel = null;
-
-  function workspaceRoot() {
-    const folders = vscode.workspace.workspaceFolders;
-    if (!folders || !folders.length) return null;
-    return folders[0].uri.fsPath;
-  }
+  let lastRoadmap = null;
 
   function updateStatusBar(roadmap) {
     if (!roadmap || !roadmap.progress) {
@@ -36,7 +40,24 @@ function createController(vscode, context, bridgeOverride) {
       return;
     }
     const p = roadmap.progress;
-    statusBar.text = `HollowGit: ${p.passed}/${p.total} (${p.percent}%)`;
+    const mode = ghostController.getMode();
+    const ghostTag = mode === "off" ? "" : ` · Ghost:${mode}`;
+    statusBar.text = `HollowGit: ${p.passed}/${p.total} (${p.percent}%)${ghostTag}`;
+  }
+
+  async function syncGhostTarget(taskId) {
+    const ws = workspaceRoot();
+    if (!ws || !taskId) return null;
+    try {
+      const res = await bridge.getTaskDetail(ws, taskId);
+      if (res && res.detail) {
+        ghostController.setTaskTarget(res.detail);
+        return res.detail;
+      }
+    } catch {
+      // Ignore if session is not initialized yet.
+    }
+    return null;
   }
 
   async function refreshRoadmap() {
@@ -44,15 +65,48 @@ function createController(vscode, context, bridgeOverride) {
     if (!ws) return null;
     try {
       const res = await bridge.getRoadmap(ws);
+      lastRoadmap = res.roadmap;
       treeProvider.setRoadmap(res.roadmap);
       updateStatusBar(res.roadmap);
       if (!currentTaskId && res.roadmap.progress) {
         currentTaskId = res.roadmap.progress.active_task_id;
       }
+      if (currentTaskId) {
+        await syncGhostTarget(currentTaskId);
+      }
       return res.roadmap;
     } catch {
       return null;
     }
+  }
+
+  async function openTaskFile(taskId) {
+    const ws = workspaceRoot();
+    if (!ws) return null;
+    const tid = taskId || currentTaskId;
+    if (!tid) return null;
+    const res = await bridge.getTaskDetail(ws, tid);
+    const detail = res.detail;
+    currentTaskId = detail.task.id;
+    ghostController.setTaskTarget(detail);
+
+    const relPath = detail.task.target.files[0].path;
+    const fullPath = path.join(ws, ...relPath.split("/"));
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    if (!fs.existsSync(fullPath)) {
+      fs.writeFileSync(fullPath, "", "utf8");
+    }
+    const uri = vscode.Uri.file(fullPath);
+    const doc = await vscode.workspace.openTextDocument(uri);
+    const editor = await vscode.window.showTextDocument(doc, {
+      viewColumn: vscode.ViewColumn.One,
+      preview: false,
+    });
+    ghostController.refreshDecorations(editor);
+    if (ghostController.getMode() === "inline" && vscode.commands && vscode.commands.executeCommand) {
+      Promise.resolve(vscode.commands.executeCommand("editor.action.inlineSuggest.trigger")).catch(() => {});
+    }
+    return editor;
   }
 
   async function openRepo() {
@@ -83,6 +137,7 @@ function createController(vscode, context, bridgeOverride) {
       serverUrl,
       uploadExcerpts,
     });
+    lastRoadmap = res.roadmap;
     treeProvider.setRoadmap(res.roadmap);
     updateStatusBar(res.roadmap);
     currentTaskId = res.roadmap.progress.active_task_id;
@@ -100,6 +155,7 @@ function createController(vscode, context, bridgeOverride) {
     const tid = taskId || currentTaskId;
     const res = await bridge.getTaskDetail(ws, tid);
     currentTaskId = res.detail.task.id;
+    ghostController.setTaskTarget(res.detail);
     if (!taskPanel) {
       taskPanel = vscode.window.createWebviewPanel(
         "hollowgitTask",
@@ -109,14 +165,49 @@ function createController(vscode, context, bridgeOverride) {
       );
       taskPanel.onDidDispose(() => { taskPanel = null; });
       taskPanel.webview.onDidReceiveMessage(async (msg) => {
-        if (msg && msg.type === "runMilestone") {
+        if (!msg) return;
+        if (msg.type === "runMilestone") {
           await runMilestone(msg.taskId);
+        } else if (msg.type === "openTaskFile") {
+          await openTaskFile(msg.taskId);
+        } else if (msg.type === "toggleGhostText") {
+          await toggleGhostText();
         }
       });
     } else {
       taskPanel.title = `HollowGit: ${res.detail.task.title}`;
     }
     taskPanel.webview.html = renderTaskHtml(res.detail);
+  }
+
+  async function handleActiveEditorChanged(editor) {
+    if (!editor || !editor.document) return;
+    const ws = workspaceRoot();
+    if (!ws) return;
+    const rel = ghostController._relPathForDocument(editor.document);
+    if (rel && lastRoadmap && lastRoadmap.tasks) {
+      const match = lastRoadmap.tasks.find(
+        (t) => t.path === rel && ["unlocked", "regressed", "milestone_pending"].includes(t.status),
+      );
+      if (match && (!ghostController.activeTarget || ghostController.activeTarget.taskId !== match.id)) {
+        await syncGhostTarget(match.id);
+      }
+    }
+    ghostController.refreshDecorations(editor);
+  }
+
+  async function toggleGhostText() {
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const order = ["inline", "overlay", "off"];
+    const current = conf.get("ghostTextMode", "inline");
+    const next = order[(order.indexOf(current) + 1) % order.length];
+    if (typeof conf.update === "function") {
+      await conf.update("ghostTextMode", next, true);
+    }
+    updateStatusBar(lastRoadmap);
+    ghostController.refreshDecorations(vscode.window.activeTextEditor);
+    vscode.window.showInformationMessage(`HollowGit inline ghost code mode: ${next}`);
+    return next;
   }
 
   async function handleDocumentSaved(doc) {
@@ -129,6 +220,7 @@ function createController(vscode, context, bridgeOverride) {
     try {
       const res = await bridge.onSave(ws, rel, null);
       if (res.roadmap) {
+        lastRoadmap = res.roadmap;
         treeProvider.setRoadmap(res.roadmap);
         updateStatusBar(res.roadmap);
       }
@@ -137,12 +229,15 @@ function createController(vscode, context, bridgeOverride) {
           `HollowGit: edit regressed ${res.regressed.join(", ")}; relocked ${res.relocked.length} dependent task(s).`,
         );
       } else if (res.task_passed) {
-        vscode.window.showInformationMessage(`HollowGit: task passed! Next task unlocked.`);
+        vscode.window.showInformationMessage("HollowGit: task passed! Next task unlocked.");
         currentTaskId = res.roadmap.progress.active_task_id;
       } else if (res.milestone_ready) {
         vscode.window.showInformationMessage(
           `HollowGit: code checks passed for ${res.task_id}. Run milestone tests when ready.`,
         );
+      }
+      if (currentTaskId) {
+        await syncGhostTarget(currentTaskId);
       }
       if (taskPanel && currentTaskId) {
         await showTask(currentTaskId);
@@ -178,6 +273,7 @@ function createController(vscode, context, bridgeOverride) {
     }
     const res = await bridge.runMilestone(ws, tid, { consent: true, workspaceTrust: true });
     if (res.roadmap) {
+      lastRoadmap = res.roadmap;
       treeProvider.setRoadmap(res.roadmap);
       updateStatusBar(res.roadmap);
     }
@@ -199,6 +295,7 @@ function createController(vscode, context, bridgeOverride) {
     const relPath = detail.detail.task.target.files[0].path;
     const res = await bridge.onSave(ws, relPath, currentTaskId);
     if (res.roadmap) {
+      lastRoadmap = res.roadmap;
       treeProvider.setRoadmap(res.roadmap);
       updateStatusBar(res.roadmap);
     }
@@ -215,10 +312,14 @@ function createController(vscode, context, bridgeOverride) {
 
   return {
     treeProvider,
+    ghostController,
     statusBar,
     refreshRoadmap,
     openRepo,
+    openTaskFile,
     showTask,
+    toggleGhostText,
+    handleActiveEditorChanged,
     handleDocumentSaved,
     runMilestone,
     checkCurrentTask,
@@ -232,14 +333,29 @@ function activate(context) {
   const ctrl = createController(vscode, context);
   context.subscriptions.push(
     ctrl.statusBar,
+    ctrl.ghostController,
     vscode.window.registerTreeDataProvider("hollowgit.roadmap", ctrl.treeProvider),
+    vscode.languages.registerInlineCompletionItemProvider(
+      { pattern: "**" },
+      ctrl.ghostController,
+    ),
     vscode.commands.registerCommand("hollowgit.openRepo", () => ctrl.openRepo()),
     vscode.commands.registerCommand("hollowgit.refreshRoadmap", () => ctrl.refreshRoadmap()),
     vscode.commands.registerCommand("hollowgit.showTask", (tid) => ctrl.showTask(tid)),
+    vscode.commands.registerCommand("hollowgit.openTaskFile", (tid) => ctrl.openTaskFile(tid)),
+    vscode.commands.registerCommand("hollowgit.toggleGhostText", () => ctrl.toggleGhostText()),
     vscode.commands.registerCommand("hollowgit.checkCurrentTask", () => ctrl.checkCurrentTask()),
     vscode.commands.registerCommand("hollowgit.runMilestone", (tid) => ctrl.runMilestone(tid)),
     vscode.commands.registerCommand("hollowgit.materializeProvisioning", () => ctrl.materializeProvisioning()),
     vscode.workspace.onDidSaveTextDocument((doc) => ctrl.handleDocumentSaved(doc)),
+    vscode.window.onDidChangeActiveTextEditor((ed) => ctrl.handleActiveEditorChanged(ed)),
+    vscode.window.onDidChangeTextEditorSelection((ev) => ctrl.ghostController.refreshDecorations(ev.textEditor)),
+    vscode.workspace.onDidChangeTextDocument((ev) => {
+      const active = vscode.window.activeTextEditor;
+      if (active && active.document === ev.document) {
+        ctrl.ghostController.refreshDecorations(active);
+      }
+    }),
   );
   ctrl.refreshRoadmap();
 }

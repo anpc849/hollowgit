@@ -52,12 +52,18 @@ function renderTaskHtml(detail) {
   .line { display: flex; gap: 10px; white-space: pre; }
   .ln { min-width: 32px; text-align: right; opacity: 0.5; user-select: none; }
   .dir { min-width: 12px; color: #f59e0b; font-weight: bold; user-select: none; }
-  button { padding: 6px 12px; cursor: pointer; }
+  button { padding: 6px 12px; cursor: pointer; background: var(--vscode-button-background, #2563eb); color: var(--vscode-button-foreground, #fff); border: none; border-radius: 4px; }
+  button.secondary { background: var(--vscode-button-secondaryBackground, #334155); color: var(--vscode-button-secondaryForeground, #fff); }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px; }
 </style>
 </head>
 <body>
   <div class="kicker">Task #${task.order} · ${escapeHtml(task.phase.name)} · ${escapeHtml(tf.mode)} · Status: ${escapeHtml(detail.status)}</div>
   <h1>${escapeHtml(task.title)}</h1>
+  <div class="actions">
+    <button id="openTaskFileBtn">Open ${escapeHtml(tf.path)} in Editor (Ghost Guide)</button>
+    <button id="toggleGhostBtn" class="secondary">Toggle Inline Ghost Mode</button>
+  </div>
   <div class="card">
     <div><b>File:</b> <code>${escapeHtml(tf.path)}</code> (lines ${ref.start_line}-${ref.end_line})</div>
     <div><b>Goal:</b> ${escapeHtml(t.goal)}</div>
@@ -75,6 +81,14 @@ function renderTaskHtml(detail) {
   </div>
   <script>
     const vscode = acquireVsCodeApi();
+    const openBtn = document.getElementById("openTaskFileBtn");
+    if (openBtn) {
+      openBtn.addEventListener("click", () => vscode.postMessage({ type: "openTaskFile", taskId: ${JSON.stringify(task.id)} }));
+    }
+    const toggleBtn = document.getElementById("toggleGhostBtn");
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => vscode.postMessage({ type: "toggleGhostText" }));
+    }
     const btn = document.getElementById("runMilestoneBtn");
     if (btn) {
       btn.addEventListener("click", () => vscode.postMessage({ type: "runMilestone", taskId: ${JSON.stringify(task.id)} }));
