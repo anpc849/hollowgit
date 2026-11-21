@@ -71,6 +71,7 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "checkEnvironment") await checkEnvironment(true);
       else if (msg.type === "openIsolatedTerminal") await openIsolatedTerminal();
       else if (msg.type === "installRepoDeps") await installRepoDeps();
+      else if (msg.type === "changePythonVersion") await changePythonVersion();
       else if (msg.type === "switchProjectDir") await switchProjectDir(msg.dir);
       else if (msg.type === "toggleSettings") await toggleSettings();
       else if (msg.type === "openSettings") await toggleSettings(true);
@@ -515,6 +516,53 @@ function createController(vscode, context, overrides = {}) {
     return term;
   }
 
+  async function changePythonVersion() {
+    const ws = workspaceRoot();
+    if (!ws) return null;
+    const req = lastRoadmap && lastRoadmap.session && lastRoadmap.session.repo_env
+      ? lastRoadmap.session.repo_env.required_python
+      : null;
+    const picks = [
+      { label: "Auto (detect from repo / README)", description: req ? `Detected: ${req}` : "Use repo config or default", value: "auto" },
+      { label: "Python 3.13", value: "3.13" },
+      { label: "Python 3.12", value: "3.12" },
+      { label: "Python 3.11", value: "3.11" },
+      { label: "Python 3.10", value: "3.10" },
+      { label: "Python 3.9", value: "3.9" },
+      { label: "Custom version or specifier...", description: "e.g. 3.10.14 or >=3.9,<3.11", value: "__custom__" },
+    ];
+    const picked = await vscode.window.showQuickPick(picks, {
+      placeHolder: "Select Python version to recreate .hollowgit/venv",
+    });
+    if (!picked) return null;
+    let version = picked.value;
+    if (version === "__custom__") {
+      const entered = await vscode.window.showInputBox({
+        prompt: "Enter Python version or PEP 440 specifier (e.g. 3.10, 3.11.9, >=3.9,<3.11)",
+        placeHolder: "3.10",
+      });
+      if (!entered || !entered.trim()) return null;
+      version = entered.trim();
+    }
+    const execSetup = () => bridge.setupEnv(ws, { pythonVersion: version, recreate: true });
+    const res = vscode.window.withProgress
+      ? await vscode.window.withProgress(
+          { location: vscode.ProgressLocation ? vscode.ProgressLocation.Notification : 15, title: `HollowGit: Recreating .hollowgit/venv (${version})...` },
+          execSetup,
+        )
+      : await execSetup();
+    if (res.roadmap) lastRoadmap = res.roadmap;
+    await syncWorkspaceIsolation(ws, lastRoadmap);
+    syncSidebar();
+    const actual = res.repo_env && res.repo_env.python_version ? `Python ${res.repo_env.python_version}` : version;
+    if (res.ok) {
+      vscode.window.showInformationMessage(`HollowGit: isolated venv recreated with ${actual}.`);
+    } else {
+      vscode.window.showErrorMessage(`HollowGit: failed to recreate venv (${res.repo_env && res.repo_env.error ? res.repo_env.error : "unknown error"}).`);
+    }
+    return res;
+  }
+
   async function installRepoDeps() {
     const ws = workspaceRoot();
     if (!ws) return null;
@@ -723,6 +771,7 @@ function createController(vscode, context, overrides = {}) {
     openTaskFile,
     openIsolatedTerminal,
     installRepoDeps,
+    changePythonVersion,
     toggleGhostText,
     handleActiveEditorChanged,
     handleDocumentSaved,

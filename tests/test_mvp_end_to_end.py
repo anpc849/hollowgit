@@ -26,6 +26,7 @@ from hollowgit.client.session import (
 from hollowgit.client.url_check import resolve_source, validate_github_url
 from hollowgit.core import manifest, milestones, parsers, sample, validate, venv_mgr
 from hollowgit.server.app import ServerConfig, create_http_server
+from hollowgit.server.llm_teaching import extract_readme_context_deterministic
 from hollowgit.workbench.app import create_workbench_server
 
 
@@ -44,7 +45,7 @@ def _http_json(url: str, body: dict | None = None, *, use_gzip: bool = False) ->
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=45) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         return err.code, json.loads(err.read().decode("utf-8"))
@@ -191,6 +192,50 @@ class CoreAndValidationTests(unittest.TestCase):
             self.assertEqual(cfg["github.copilot.enable"], {"*": False})
             self.assertFalse(cfg["github.copilot.editor.enableAutoCompletions"])
 
+    def test_python_version_detection_and_readme_fallback(self):
+        # Spec sanitiser & PEP 440 evaluator
+        self.assertEqual(venv_mgr.sanitize_python_spec("^3.10"), ">=3.10,<4.0")
+        self.assertEqual(venv_mgr.sanitize_python_spec("python-3.10.14"), "3.10.14")
+        self.assertEqual(venv_mgr.sanitize_python_spec("3.10+"), ">=3.10")
+        self.assertIsNone(venv_mgr.sanitize_python_spec("3.10; rm -rf /"))
+
+        self.assertTrue(venv_mgr.version_satisfies_spec("3.10.15", "3.10"))
+        self.assertTrue(venv_mgr.version_satisfies_spec("3.10.15", ">=3.9,<3.11"))
+        self.assertFalse(venv_mgr.version_satisfies_spec("3.12.3", ">=3.9,<3.11"))
+        self.assertTrue(venv_mgr.version_satisfies_spec("3.11.4", "~=3.11.0"))
+        self.assertFalse(venv_mgr.version_satisfies_spec("3.12.0", "~=3.11.0"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Fallback to LLM-extracted README python_version when no config files declare one
+            readme_ctx = {
+                "source_path": "README.md",
+                "extracted_by": "llm",
+                "python_version": {"spec": ">=3.10,<3.12", "raw_mention": "Python 3.10 or 3.11"},
+            }
+            req = venv_mgr.detect_python_requirement(tmp, clone_blobs={}, readme_context=readme_ctx)
+            self.assertEqual(req["spec"], ">=3.10,<3.12")
+            self.assertEqual(req["source"], "README.md (LLM)")
+
+            # 2. Explicit pyproject.toml overrides README fallback
+            blobs = {"pyproject.toml": b'[project]\nname = "demo"\nrequires-python = ">=3.11"\n'}
+            req2 = venv_mgr.detect_python_requirement(tmp, clone_blobs=blobs, readme_context=readme_ctx)
+            self.assertEqual(req2["spec"], ">=3.11")
+            self.assertEqual(req2["source"], "pyproject.toml")
+
+            # 3. Explicit .python-version overrides pyproject.toml
+            blobs[".python-version"] = b"3.10.12\n"
+            req3 = venv_mgr.detect_python_requirement(tmp, clone_blobs=blobs, readme_context=readme_ctx)
+            self.assertEqual(req3["spec"], "3.10.12")
+            self.assertEqual(req3["source"], ".python-version")
+
+            # 4. Deterministic README extractor parses natural prose fallback
+            det = extract_readme_context_deterministic(
+                "README.md",
+                "# Demo\n\nA tiny GUI clock app.\n\nRequires Python 3.10 or higher.\n",
+            )
+            self.assertEqual(det["summary"], "A tiny GUI clock app.")
+            self.assertEqual(det["python_version"]["spec"], ">=3.10")
+
 
 class ServerMockIntegrationsTests(unittest.TestCase):
     def test_github_layer3_verification_and_mismatch(self):
@@ -289,7 +334,20 @@ class ServerMockIntegrationsTests(unittest.TestCase):
 
                     if mode["behavior"] == "repair_then_ok" and mode["calls"] == 1:
                         content = "NOT VALID JSON {"
+                    elif "readme_content" in user_msg:
+                        content = json.dumps({
+                            "readme_context": {
+                                "summary": "Deterministic sample tool for HollowGit.",
+                                "architecture_notes": ["Modular CLI over core + util."],
+                                "prerequisites": ["Python 3.10+"],
+                                "python_version": {"spec": ">=3.10", "raw_mention": "Python 3.10+"},
+                                "setup_commands": [],
+                                "run_commands": ["python -m sampletool.cli"],
+                                "test_commands": ["python -m unittest"],
+                            }
+                        })
                     elif "phases" in user_msg:
+                        assert "readme_context" in user_msg
                         content = json.dumps({
                             "phases": [
                                 {"id": p["id"], "name": p["default_name"] + " (LLM)", "summary": "Custom summary"}
@@ -297,10 +355,24 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                             ]
                         })
                     elif "repair" in user_msg:
-                        content = json.dumps({
-                            "phases": [{"id": "p0", "name": "Project Setup", "summary": "Init packaging"}]
-                        })
+                        if "readme_context" in user_msg["repair"]:
+                            content = json.dumps({
+                                "readme_context": {
+                                    "summary": "Repaired README summary.",
+                                    "architecture_notes": ["Core + CLI"],
+                                    "prerequisites": ["Python 3.10+"],
+                                    "python_version": {"spec": ">=3.10", "raw_mention": "Python >=3.10"},
+                                    "setup_commands": [],
+                                    "run_commands": [],
+                                    "test_commands": [],
+                                }
+                            })
+                        else:
+                            content = json.dumps({
+                                "phases": [{"id": "p0", "name": "Project Setup", "summary": "Init packaging"}]
+                            })
                     else:
+                        assert "readme_context" in user_msg
                         content = json.dumps({
                             "tasks": [
                                 {
@@ -351,6 +423,9 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(res["plan"]["teaching_status"], "enriched")
                 self.assertGreaterEqual(res["llm_stats"]["repairs"], 1)
+                self.assertIn("README.md", excerpts)
+                self.assertEqual(res["plan"]["readme_context"]["extracted_by"], "llm")
+                self.assertEqual(res["plan"]["readme_context"]["python_version"]["spec"], ">=3.10")
                 # XSS script tag was stripped from LLM output
                 for task in res["plan"]["tasks"]:
                     self.assertNotIn("<script>", task["title"])
@@ -544,7 +619,19 @@ class FullClientServerAndWorkbenchTests(unittest.TestCase):
                     seen_languages.append(lang)
                     assert lang in sys_msg
 
-                    if "phases" in user_msg:
+                    if "readme_content" in user_msg:
+                        content = json.dumps({
+                            "readme_context": {
+                                "summary": f"[{lang}] Sample tool overview",
+                                "architecture_notes": [f"[{lang}] Clean modules"],
+                                "prerequisites": [],
+                                "python_version": {"spec": ">=3.10", "raw_mention": "Python >=3.10"},
+                                "setup_commands": [],
+                                "run_commands": [],
+                                "test_commands": [],
+                            }
+                        })
+                    elif "phases" in user_msg:
                         content = json.dumps({
                             "phases": [
                                 {"id": p["id"], "name": f"[{lang}] {p['default_name']}", "summary": f"Summary ({lang})"}

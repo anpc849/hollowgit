@@ -11,7 +11,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from hollowgit.core import gitio, venv_mgr
-from hollowgit.core.manifest import build_manifest, build_teaching_excerpts, sha256_hex
+from hollowgit.core.manifest import build_manifest, build_teaching_excerpts, find_readme_path, sha256_hex
 from hollowgit.core.milestones import run_milestone
 from hollowgit.core.plan import hydrate_plan_from_clone
 from hollowgit.core.sample import build_sample_repo
@@ -212,14 +212,28 @@ def init_session(
     workspace_abs = os.path.abspath(workspace_dir)
     os.makedirs(workspace_abs, exist_ok=True)
     provisioned = materialize_provisioning(workspace_abs, plan, final_clone) if materialize_now else []
+    py_req = venv_mgr.detect_python_requirement(
+        workspace_abs,
+        clone_blobs=extraction.blobs,
+        readme_context=plan.get("readme_context"),
+    )
     repo_env = (
-        venv_mgr.ensure_repo_venv(workspace_abs, manifest=extraction.manifest)
+        venv_mgr.ensure_repo_venv(
+            workspace_abs,
+            manifest=extraction.manifest,
+            required_python=py_req["spec"] if py_req else None,
+            required_source=py_req["source"] if py_req else None,
+        )
         if setup_venv
         else {
             "kind": "none",
             "ready": False,
             "path": None,
             "python_bin": None,
+            "python_version": None,
+            "required_python": py_req["spec"] if py_req else None,
+            "required_source": py_req["source"] if py_req else None,
+            "version_match": True,
             "creator": None,
             "dep_files": venv_mgr.detect_dependency_files(workspace_abs, extraction.manifest),
             "deps_installed": False,
@@ -318,6 +332,7 @@ def get_roadmap_state(workspace_dir: str) -> dict:
         "history_trust": plan.get("history_trust", "unverified"),
         "teaching_status": plan.get("teaching_status", "deterministic"),
         "teaching_language": plan.get("teaching_language", session.get("language_llm", "en")),
+        "readme_context": plan.get("readme_context"),
         "phases": plan["phases"],
         "tasks": tasks,
         "milestones": plan.get("milestones", []),
@@ -614,7 +629,20 @@ def refresh_session_language(
         blobs = _load_target_blobs(old_plan, session["clone_dir"])
         excerpts = {}
         used = 0
+        # Always include root README first so LLM keeps full project context on language switch.
+        readme_path = find_readme_path(f["path"] for f in manifest.get("files", []))
+        if readme_path:
+            readme_entry = next((f for f in manifest.get("files", []) if f["path"] == readme_path), None)
+            if readme_entry and readme_entry.get("blob_oid"):
+                try:
+                    raw_readme = gitio.blob(session["clone_dir"], readme_entry["blob_oid"])[:12_000]
+                    excerpts[readme_path] = raw_readme.decode("utf-8", "replace")
+                    used += len(raw_readme)
+                except OSError:
+                    pass
         for rel_path in sorted(blobs):
+            if rel_path in excerpts:
+                continue
             snippet = blobs[rel_path][:6_000]
             if used + len(snippet) > 180_000:
                 remaining = 180_000 - used
@@ -655,11 +683,53 @@ def refresh_session_language(
     return get_roadmap_state(ws)
 
 
-def setup_session_env(workspace_dir: str) -> dict:
-    """Create or verify the isolated per-repo virtualenv inside the learner workspace."""
-    session, _plan, manifest = load_session_bundle(workspace_dir)
+def _load_config_blobs_from_clone(clone_dir: str, manifest: dict) -> dict[str, bytes]:
+    config_names = {".python-version", "pyproject.toml", "setup.cfg", "runtime.txt", ".tool-versions"}
+    out: dict[str, bytes] = {}
+    for entry in manifest.get("files", []):
+        path = entry.get("path")
+        oid = entry.get("blob_oid")
+        if path in config_names and oid:
+            try:
+                out[path] = gitio.blob(clone_dir, oid)
+            except (OSError, RuntimeError):
+                pass
+    return out
+
+
+def setup_session_env(
+    workspace_dir: str,
+    *,
+    python_version: str | None = None,
+    recreate: bool = False,
+) -> dict:
+    """Create, verify, or recreate the isolated per-repo virtualenv inside the learner workspace."""
+    session, plan, manifest = load_session_bundle(workspace_dir)
     ws = session["workspace_dir"]
-    info = venv_mgr.ensure_repo_venv(ws, manifest=manifest, force_python=True)
+    req_spec: str | None = None
+    req_source: str | None = None
+    if python_version and python_version.strip().lower() != "auto":
+        req_spec = python_version.strip()
+        req_source = "user"
+    else:
+        clone_blobs = _load_config_blobs_from_clone(session["clone_dir"], manifest)
+        py_req = venv_mgr.detect_python_requirement(
+            ws,
+            clone_blobs=clone_blobs,
+            readme_context=plan.get("readme_context"),
+        )
+        if py_req:
+            req_spec = py_req["spec"]
+            req_source = py_req["source"]
+
+    info = venv_mgr.ensure_repo_venv(
+        ws,
+        manifest=manifest,
+        force_python=True,
+        required_python=req_spec,
+        required_source=req_source,
+        recreate=recreate,
+    )
     venv_mgr.ensure_workspace_vscode_settings(ws, info)
     session["repo_env"] = info
     save_session_state(ws, session)

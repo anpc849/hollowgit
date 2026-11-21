@@ -15,7 +15,7 @@ from . import classify, gitio, parsers
 
 
 SCHEMA_VERSION = "1.0.0"
-PLANNER_VERSION = "planner-2026-11-21.2/ast-only/validator-1"
+PLANNER_VERSION = "planner-2026-11-21.3/ast-only/validator-1"
 
 
 def sha256_hex(data: bytes) -> str:
@@ -613,15 +613,51 @@ def build_manifest(
     return Extraction(manifest=manifest, authorable=sorted(authorable), blobs=blobs)
 
 
+_README_PRIORITY = ("readme.md", "readme.markdown", "readme.rst", "readme.txt", "readme")
+
+
+def find_readme_path(paths) -> str | None:
+    """Locate the root-level README file (case-insensitive) if present."""
+    root_candidates: dict[str, str] = {}
+    for p in paths:
+        if not isinstance(p, str) or "/" in p:
+            continue
+        low = p.lower()
+        if low in _README_PRIORITY or low.startswith("readme."):
+            root_candidates.setdefault(low, p)
+    for name in _README_PRIORITY:
+        if name in root_candidates:
+            return root_candidates[name]
+    for low in sorted(root_candidates):
+        return root_candidates[low]
+    return None
+
+
 def build_teaching_excerpts(
     extraction: Extraction,
     max_total_bytes: int = 180_000,
     max_per_file_bytes: int = 6_000,
+    max_readme_bytes: int = 12_000,
 ) -> dict[str, str]:
-    """Build bounded client-uploaded excerpts for server-side LLM teaching (10.3 #6)."""
+    """Build bounded client-uploaded excerpts for server-side LLM teaching (10.3 #6).
+
+    Always includes the root README (if present) first so the server LLM can extract
+    structured project context and runtime prerequisites for every repository.
+    """
     excerpts: dict[str, str] = {}
     used = 0
+
+    readme_path = find_readme_path(extraction.blobs.keys())
+    if readme_path:
+        raw_readme = extraction.blobs.get(readme_path)
+        if raw_readme:
+            snippet = raw_readme[:max_readme_bytes]
+            excerpts[readme_path] = snippet.decode("utf-8", "replace")
+            used += len(snippet)
+
     for path in extraction.authorable:
+        if path in excerpts:
+            continue
         blob = extraction.blobs.get(path)
         if not blob:
             continue

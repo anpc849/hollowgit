@@ -92,8 +92,11 @@ class ClientBridge {
     return this.run(args);
   }
 
-  setupEnv(workspace) {
-    return this.run(["setup-env", "--workspace", workspace]);
+  setupEnv(workspace, { pythonVersion, recreate = false } = {}) {
+    const args = ["setup-env", "--workspace", workspace];
+    if (pythonVersion) args.push("--python-version", pythonVersion);
+    if (recreate) args.push("--recreate");
+    return this.run(args);
   }
 
   installDeps(workspace, { consent, workspaceTrust, timeout }) {

@@ -29,7 +29,7 @@ const LLM_LANGUAGES = [
   { code: "hi", label: "हिन्दी / Hindi (hi)" },
 ];
 
-function renderEnvSection(preflight, repoEnv) {
+function renderEnvSection(preflight, repoEnv, readmeContext = null) {
   const ready = preflight ? preflight.ready : true;
   const missing = preflight ? preflight.missingCount : 0;
   const checks = (preflight && preflight.checks) || [];
@@ -45,16 +45,29 @@ function renderEnvSection(preflight, repoEnv) {
   if (repoEnv && repoEnv.kind === "python") {
     const venvOk = Boolean(repoEnv.ready && repoEnv.path);
     const deps = (repoEnv.dep_files || []).join(", ") || "none detected";
+    const pyVer = repoEnv.python_version ? `Python ${repoEnv.python_version}` : "Python";
+    const reqLabel = repoEnv.required_python
+      ? ` · Required: <code>${escapeHtml(repoEnv.required_python)}</code> (${escapeHtml(repoEnv.required_source || "repo")})`
+      : "";
+    const mismatchWarn = repoEnv.required_python && repoEnv.version_match === false
+      ? `<div class="env-row fail" style="margin-top:4px;"><span class="env-mark">!</span><div>Python version mismatch — click <b>Change Python</b> (with <code>uv</code> installed) to recreate venv with <code>${escapeHtml(repoEnv.required_python)}</code>.</div></div>`
+      : "";
+    const prereqs = readmeContext && Array.isArray(readmeContext.prerequisites) && readmeContext.prerequisites.length
+      ? `<div class="muted" style="margin:4px 0;"><b>README prerequisites:</b> ${escapeHtml(readmeContext.prerequisites.join("; "))}</div>`
+      : "";
     venvCard = `
       <div class="subcard">
         <div class="row-between">
           <b>Isolated Repo Env</b>
-          <span class="pill ${venvOk ? "passed" : "regressed"}">${venvOk ? escapeHtml(repoEnv.creator || "venv") : "not ready"}</span>
+          <span class="pill ${venvOk ? (repoEnv.version_match === false ? "milestone" : "passed") : "regressed"}">${venvOk ? escapeHtml(`${pyVer} (${repoEnv.creator || "venv"})`) : "not ready"}</span>
         </div>
-        <div class="muted" style="margin:4px 0;">Path: <code>.hollowgit/venv</code> · Deps: ${escapeHtml(deps)}</div>
+        <div class="muted" style="margin:4px 0;">Path: <code>.hollowgit/venv</code>${reqLabel} · Deps: ${escapeHtml(deps)}</div>
+        ${prereqs}
+        ${mismatchWarn}
         <div class="btn-row">
           <button class="btn secondary" data-msg="openIsolatedTerminal">Open Isolated Terminal</button>
           <button class="btn secondary" data-msg="installRepoDeps">Install Deps in venv</button>
+          <button class="btn secondary" data-msg="changePythonVersion">Change Python</button>
         </div>
       </div>`;
   }
@@ -287,7 +300,7 @@ function renderSettingsView({ roadmap, preflight, projects = [], ghostMode = "in
         </select>
       </div>
     </section>
-    ${renderEnvSection(preflight, repoEnv)}
+    ${renderEnvSection(preflight, repoEnv, roadmap ? roadmap.readme_context : null)}
     ${renderProjectsSection(projects)}
   `;
 }

@@ -73,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_env = sub.add_parser("setup-env")
     p_env.add_argument("--workspace", required=True)
+    p_env.add_argument("--python-version")
+    p_env.add_argument("--recreate", action="store_true")
 
     p_deps = sub.add_parser("install-deps")
     p_deps.add_argument("--workspace", required=True)
@@ -130,7 +132,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "preflight":
             out = {"ok": True, **venv_mgr.detect_environment()}
         elif args.cmd == "setup-env":
-            out = setup_session_env(args.workspace)
+            out = setup_session_env(
+                args.workspace,
+                python_version=args.python_version,
+                recreate=args.recreate,
+            )
         elif args.cmd == "install-deps":
             out = install_session_deps(
                 args.workspace,

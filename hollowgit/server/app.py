@@ -13,13 +13,18 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from hollowgit import __version__
-from hollowgit.core.manifest import PLANNER_VERSION
+from hollowgit.core.manifest import PLANNER_VERSION, find_readme_path
 from hollowgit.core.plan import PlanRejected, build_plan_from_manifest
 from hollowgit.core.validate import validate_manifest, validate_plan
 
 from .cache import PlanCache
 from .github_verify import GitHubVerifier
-from .llm_teaching import SUPPORTED_LANGUAGES, OpenRouterEnricher, normalize_language
+from .llm_teaching import (
+    SUPPORTED_LANGUAGES,
+    OpenRouterEnricher,
+    extract_readme_context_deterministic,
+    normalize_language,
+)
 
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MB
 
@@ -140,6 +145,12 @@ class AicoreService:
             return 422, {"error": exc.code, "message": exc.message}
 
         det_plan["teaching_language"] = "en"
+        if isinstance(excerpts, dict):
+            readme_path = find_readme_path(excerpts.keys())
+            if readme_path and isinstance(excerpts.get(readme_path), str):
+                det_plan["readme_context"] = extract_readme_context_deterministic(
+                    readme_path, excerpts[readme_path][:12_000],
+                )
 
         # 5. Optional OpenRouter LLM teaching enrichment
         final_plan = det_plan

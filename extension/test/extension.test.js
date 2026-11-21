@@ -202,7 +202,20 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
       history_trust: "verified",
       teaching_status: "enriched",
       teaching_language: "vi",
-      session: { repo_env: { kind: "python", ready: true, path: "/tmp/ws/.hollowgit/venv", creator: "venv", dep_files: ["pyproject.toml"] } },
+      readme_context: { summary: "Demo app", prerequisites: ["python3-tk"] },
+      session: {
+        repo_env: {
+          kind: "python",
+          ready: true,
+          path: "/tmp/ws/.hollowgit/venv",
+          python_version: "3.12.3",
+          required_python: ">=3.10",
+          required_source: "README.md (LLM)",
+          version_match: true,
+          creator: "uv",
+          dep_files: ["pyproject.toml"],
+        },
+      },
       phases: [{ id: "p0", order: 1, name: "Bootstrap", summary: "Setup" }],
       tasks: [{ id: "t_1", order: 1, title: "Setup project", path: "pyproject.toml", start_line: 1, end_line: 5, status: "passed", tier: "milestone", phase: { id: "p0", name: "Bootstrap" } }],
       provisioning: [{ path: "README.md", reason: "doc" }],
@@ -240,6 +253,10 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
   assert.ok(settingsHtml.includes("中文 / Chinese (zh)"));
   assert.ok(settingsHtml.includes("Environment &amp; Isolation"));
   assert.ok(settingsHtml.includes("Isolated Repo Env"));
+  assert.ok(settingsHtml.includes("Python 3.12.3 (uv)"));
+  assert.ok(settingsHtml.includes("README.md (LLM)"));
+  assert.ok(settingsHtml.includes("python3-tk"));
+  assert.ok(settingsHtml.includes("Change Python"));
   assert.ok(settingsHtml.includes("Practice Projects"));
   assert.ok(settingsHtml.includes("Apply \"vi\" to Current Repo"));
 });
