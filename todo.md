@@ -54,19 +54,23 @@ Currently `hollowgit/core/` and `hollowgit/server/` sit in the same package as `
 
 ---
 
-## 4. Supabase Setup (Authentication, Subscriptions, & Fair-Use Guardrails)
+## 4. Supabase Setup (Authentication, Free Plan Quota, Subscriptions, & Fair-Use Guardrails)
 
 ### Tasks
 - [ ] **4.1 Supabase Auth for VS Code Extension**:
   - Add sign-in / account status in the HollowGit Settings panel (`Sign in with GitHub / Google`).
   - Handle OAuth callback via VS Code URI handler (`vscode://hollowgit.hollowgit/auth-callback`), storing the session JWT securely in VS Code `context.secrets` (`SecretStorage`) and forwarding `Authorization: Bearer <token>` on `/v1/plans` and `/v1/plans/enrich-batch`.
-- [ ] **4.2 Minimal Supabase Postgres schema (Free-tier optimized, <200 bytes/row)**:
-  - `profiles`: `user_id (uuid PK)`, `email`, `plan_tier ('free' | 'pro')`, `subscription_status`, `current_period_end`, `created_at`.
-  - `daily_usage`: `(user_id, usage_date)` composite PK, `new_repos_count int`, `enriched_tasks_count int` — enforces fair-use anti-bot guardrails on the Unlimited tier (e.g. max 20 new repository initializations/day/user and 300 newly generated tasks/day/user).
+- [ ] **4.2 Free Plan vs. Pro Plan (Unlimited Repos, Capped Task Quota on Free Tier)**:
+  - **Core product rule**: Free users can open and initialize **unlimited repositories** (no repo count limit so they can freely explore and try HollowGit on any repo), **but are capped on the number of LLM-enriched tasks generated** (e.g., a global Free quota of `FREE_TASK_QUOTA = 15` or `20` tasks total, or only the first `N` tasks per session within their free task allowance).
+  - When a Free user completes their unlocked tasks and reaches a locked task (or triggers `enrich-batch` beyond their free task quota), the server returns a structured `402 / quota_exceeded` response (`{ error: "free_task_quota_reached", unlocked_tasks, free_quota_limit, upgrade_url }`).
+  - In the VS Code Sidebar & Editor: display a clear, non-destructive **"Unlock All Tasks — Upgrade to Pro"** call-to-action card when the learner hits a locked task, allowing them to subscribe and immediately resume from that exact task without losing local progress.
+- [ ] **4.3 Minimal Supabase Postgres schema (Free-tier optimized, <200 bytes/row)**:
+  - `profiles`: `user_id (uuid PK)`, `email`, `plan_tier ('free' | 'pro')`, `free_tasks_used int DEFAULT 0`, `free_tasks_limit int DEFAULT 20`, `subscription_status`, `current_period_end`, `created_at`.
+  - `daily_usage`: `(user_id, usage_date)` composite PK, `new_repos_count int`, `enriched_tasks_count int` — enforces fair-use anti-bot guardrails on the Pro Unlimited tier (e.g. max 20 new repository initializations/day/user and 300 newly generated tasks/day/user).
   - `plan_cache_index`: `(plan_id, teaching_mode)` composite PK, `repo_id`, `head_sha`, `manifest_hash`, `planner_version`, `r2_object_key`, `total_tasks`, `enriched_tasks`, `updated_at`.
-- [ ] **4.3 Billing webhook integration (Stripe / LemonSqueezy / Paddle)**:
+- [ ] **4.4 Billing webhook integration (Stripe / LemonSqueezy / Paddle)**:
   - Webhook endpoint (`POST /v1/billing/webhook`) verifying provider signature and updating `profiles.plan_tier` and `subscription_status` for the \$5/month Early-Bird, \$10/month Pro Unlimited, and Annual plans.
-- [ ] **4.4 Supabase Free-tier keep-alive**:
+- [ ] **4.5 Supabase Free-tier keep-alive**:
   - Add a daily scheduled ping (`SELECT 1` via Cloudflare Cron Trigger) so the Supabase Free project never auto-pauses during low-traffic periods.
 
 ---
