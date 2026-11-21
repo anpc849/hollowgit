@@ -236,19 +236,25 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
     },
   };
 
-  // Main view: focused on active task + roadmap only
+  // Main view: focused on active task + roadmap only (no Check / Ghost buttons cluttering task card)
   const mainHtml = renderSidebarHtml({ ...baseState, settingsOpen: false });
   assert.ok(mainHtml.includes("Setup project"));
+  assert.ok(mainHtml.includes("Open in Editor"));
   assert.ok(mainHtml.includes("exit 0, 0.12s"));
   assert.ok(mainHtml.includes("Ran 5 tests OK"));
+  assert.equal(mainHtml.includes("data-msg=\"checkCurrentTask\""), false);
+  assert.equal(mainHtml.includes("data-msg=\"toggleGhostText\""), false);
   assert.equal(mainHtml.includes("Target Reference"), false);
   assert.equal(mainHtml.includes("Environment &amp; Isolation"), false);
   assert.equal(mainHtml.includes("Practice Projects"), false);
 
-  // Settings view: contains language_llm (10 languages), Environment & Isolation, Practice Projects
-  const settingsHtml = renderSidebarHtml({ ...baseState, settingsOpen: true });
+  // Settings view: contains language_llm (10 languages), Ghost settings, Environment & Isolation, Practice Projects
+  const settingsHtml = renderSidebarHtml({ ...baseState, ghostLines: 10, settingsOpen: true });
   assert.equal(LLM_LANGUAGES.length, 10);
   assert.ok(settingsHtml.includes("language_llm"));
+  assert.ok(settingsHtml.includes("ghostModeSelect"));
+  assert.ok(settingsHtml.includes("ghostLinesSelect"));
+  assert.ok(settingsHtml.includes("10 lines"));
   assert.ok(settingsHtml.includes("Tiếng Việt / Vietnamese (vi)"));
   assert.ok(settingsHtml.includes("中文 / Chinese (zh)"));
   assert.ok(settingsHtml.includes("Environment &amp; Isolation"));

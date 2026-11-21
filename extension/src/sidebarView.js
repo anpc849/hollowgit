@@ -88,7 +88,7 @@ function renderEnvSection(preflight, repoEnv, readmeContext = null) {
     </section>`;
 }
 
-function renderActiveTaskCard(detail, ghostMode) {
+function renderActiveTaskCard(detail) {
   if (!detail || !detail.task) return "";
   const task = detail.task;
   const tf = task.target.files[0];
@@ -141,9 +141,7 @@ function renderActiveTaskCard(detail, ghostMode) {
       <h2 class="task-title">${escapeHtml(task.title)}</h2>
       <div class="muted" style="margin-bottom:8px;"><code>${escapeHtml(tf.path)}</code> · lines ${ref.start_line}-${ref.end_line}</div>
       <div class="btn-row" style="margin-bottom:10px;">
-        <button class="btn primary" data-msg="openTaskFile" data-task="${escapeHtml(task.id)}">Open in Editor</button>
-        <button class="btn secondary" data-msg="toggleGhostText">Ghost: ${escapeHtml(ghostMode)}</button>
-        <button class="btn secondary" data-msg="checkCurrentTask">Check</button>
+        <button class="btn primary full" data-msg="openTaskFile" data-task="${escapeHtml(task.id)}">Open in Editor</button>
       </div>
       <div class="teach-box">
         <div class="teach-item"><b>Goal:</b> ${escapeHtml(t.goal)}</div>
@@ -249,7 +247,14 @@ function renderProjectsSection(projects) {
     </section>`;
 }
 
-function renderSettingsView({ roadmap, preflight, projects = [], ghostMode = "inline", languageLlm = "en" }) {
+function renderSettingsView({
+  roadmap,
+  preflight,
+  projects = [],
+  ghostMode = "inline",
+  ghostLines = 6,
+  languageLlm = "en",
+}) {
   const repoEnv = roadmap && roadmap.session ? roadmap.session.repo_env : null;
   const currentRepoLang = roadmap
     ? (roadmap.teaching_language || (roadmap.session && roadmap.session.language_llm) || "en")
@@ -265,6 +270,15 @@ function renderSettingsView({ roadmap, preflight, projects = [], ghostMode = "in
     { value: "off", label: "Off" },
   ].map((item) => (
     `<option value="${item.value}" ${item.value === ghostMode ? "selected" : ""}>${item.label}</option>`
+  )).join("");
+
+  const ghostLineChoices = [1, 3, 6, 10, 15, 20];
+  if (!ghostLineChoices.includes(Number(ghostLines))) {
+    ghostLineChoices.push(Number(ghostLines));
+    ghostLineChoices.sort((a, b) => a - b);
+  }
+  const ghostLineOptions = ghostLineChoices.map((n) => (
+    `<option value="${n}" ${Number(ghostLines) === n ? "selected" : ""}>${n} line${n === 1 ? "" : "s"}</option>`
   )).join("");
 
   const applyRepoBtn = roadmap
@@ -284,7 +298,7 @@ function renderSettingsView({ roadmap, preflight, projects = [], ghostMode = "in
       </div>
     </header>
     <section class="card">
-      <div class="section-label">LLM &amp; Learning Preferences</div>
+      <div class="section-label">LLM &amp; Ghost Code</div>
       <div class="field-group">
         <label class="field-label" for="languageLlmSelect"><b>LLM Teaching Language</b> (<code>language_llm</code>)</label>
         <select id="languageLlmSelect" class="select-input" data-change="setLanguageLlm">
@@ -294,9 +308,15 @@ function renderSettingsView({ roadmap, preflight, projects = [], ghostMode = "in
         ${applyRepoBtn}
       </div>
       <div class="field-group" style="margin-top:10px;">
-        <label class="field-label" for="ghostModeSelect"><b>Inline Ghost Code Mode</b></label>
+        <label class="field-label" for="ghostModeSelect"><b>Ghost Code Mode</b></label>
         <select id="ghostModeSelect" class="select-input" data-change="setGhostTextMode">
           ${ghostOptions}
+        </select>
+      </div>
+      <div class="field-group" style="margin-top:8px;">
+        <label class="field-label" for="ghostLinesSelect"><b>Ghost Preview Lines</b></label>
+        <select id="ghostLinesSelect" class="select-input" data-change="setGhostTextLines">
+          ${ghostLineOptions}
         </select>
       </div>
     </section>
@@ -311,6 +331,7 @@ function renderSidebarHtml({
   preflight,
   projects = [],
   ghostMode = "inline",
+  ghostLines = 6,
   languageLlm = "en",
   settingsOpen = false,
 } = {}) {
@@ -344,11 +365,11 @@ function renderSidebarHtml({
     : "";
 
   const bodyHtml = settingsOpen
-    ? renderSettingsView({ roadmap, preflight, projects, ghostMode, languageLlm })
+    ? renderSettingsView({ roadmap, preflight, projects, ghostMode, ghostLines, languageLlm })
     : `
       ${headerHtml}
       ${envWarningBanner}
-      ${renderActiveTaskCard(detail, ghostMode)}
+      ${renderActiveTaskCard(detail)}
       ${renderRoadmapSection(roadmap, selectedId, (projects || []).length)}
     `;
 

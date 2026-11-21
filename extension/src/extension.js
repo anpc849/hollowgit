@@ -78,6 +78,7 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "closeSettings") await toggleSettings(false);
       else if (msg.type === "setLanguageLlm") await setLanguageLlm(msg.value);
       else if (msg.type === "setGhostTextMode") await setGhostTextMode(msg.value);
+      else if (msg.type === "setGhostTextLines") await setGhostTextLines(msg.value);
       else if (msg.type === "applyLanguageToRepo") await applyLanguageToRepo();
     } catch (err) {
       vscode.window.showErrorMessage(`HollowGit: ${err && err.message ? err.message : String(err)}`);
@@ -107,6 +108,7 @@ function createController(vscode, context, overrides = {}) {
       preflight: lastPreflight,
       projects: discoverProjects(workspaceRoot()),
       ghostMode: ghostController.getMode(),
+      ghostLines: ghostController.getMaxLines(),
       languageLlm: currentLanguageLlm(),
       settingsOpen,
       ...extra,
@@ -144,6 +146,16 @@ function createController(vscode, context, overrides = {}) {
     syncSidebar();
     ghostController.refreshDecorations(vscode.window.activeTextEditor);
     return next;
+  }
+
+  async function setGhostTextLines(linesVal) {
+    const parsed = Math.max(1, Math.min(20, Number(linesVal) || 6));
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    if (typeof conf.update === "function") {
+      await conf.update("ghostTextLines", parsed, true);
+    }
+    syncSidebar();
+    return parsed;
   }
 
   async function applyLanguageToRepo() {
