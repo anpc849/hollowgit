@@ -17,6 +17,7 @@ from .session import (
     refresh_session_language,
     run_session_milestone,
     save_and_check_file,
+    set_session_mode,
     setup_session_env,
 )
 from .storage import load_session_bundle
@@ -82,6 +83,10 @@ def main(argv: list[str] | None = None) -> int:
     p_deps.add_argument("--workspace-trust", action="store_true")
     p_deps.add_argument("--timeout", type=float, default=300.0)
 
+    p_mode = sub.add_parser("set-mode")
+    p_mode.add_argument("--workspace", required=True)
+    p_mode.add_argument("--mode", required=True, choices=["free-edit", "strict", "reset"])
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "validate-url":
@@ -144,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
                 workspace_trust=args.workspace_trust,
                 timeout_s=args.timeout,
             )
+        elif args.cmd == "set-mode":
+            out = set_session_mode(args.workspace, args.mode)
         else:
             out = {"ok": False, "error": "E_CMD", "message": f"unknown command {args.cmd}"}
         print(json.dumps(out, ensure_ascii=False))

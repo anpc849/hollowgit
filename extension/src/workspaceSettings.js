@@ -24,7 +24,7 @@ function resolveVenvPython(workspaceDir, repoEnv) {
  * `.hollowgit/venv` and disables GitHub Copilot inline autocompletions inside
  * this HollowGit practice folder (never touches global User settings).
  */
-function ensureWorkspaceVscodeSettings(workspaceDir, repoEnv = null) {
+function ensureWorkspaceVscodeSettings(workspaceDir, repoEnv = null, { graduated = false } = {}) {
   if (!workspaceDir || !fs.existsSync(workspaceDir)) {
     return { updated: false, pythonBin: null, settingsPath: null };
   }
@@ -61,8 +61,13 @@ function ensureWorkspaceVscodeSettings(workspaceDir, repoEnv = null) {
     next["python-envs.workspaceSearchPaths"] = prevSearch;
   }
 
-  next["github.copilot.enable"] = { "*": false };
-  next["github.copilot.editor.enableAutoCompletions"] = false;
+  if (graduated) {
+    delete next["github.copilot.enable"];
+    delete next["github.copilot.editor.enableAutoCompletions"];
+  } else {
+    next["github.copilot.enable"] = { "*": false };
+    next["github.copilot.editor.enableAutoCompletions"] = false;
+  }
 
   const beforeJson = JSON.stringify(existing, null, 2);
   const afterJson = JSON.stringify(next, null, 2);

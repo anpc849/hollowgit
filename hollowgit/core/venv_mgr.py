@@ -45,11 +45,14 @@ def venv_python(workspace_dir: str) -> str | None:
 def ensure_workspace_vscode_settings(
     workspace_dir: str,
     repo_env: dict | None = None,
+    *,
+    graduated: bool = False,
 ) -> str | None:
     """Write workspace-local .vscode/settings.json for isolated Python & Copilot isolation.
 
     Only touches ``<workspace>/.vscode/settings.json`` (never global user settings) and
-    preserves any existing workspace settings.
+    preserves any existing workspace settings. When ``graduated`` is True (repo 100%
+    completed), Copilot isolation keys are removed so the user can freely customize code.
     """
     ws = os.path.abspath(workspace_dir)
     settings_path = os.path.join(ws, ".vscode", "settings.json")
@@ -77,10 +80,14 @@ def ensure_workspace_vscode_settings(
             search_paths.insert(0, ".hollowgit/venv")
         updated["python-envs.workspaceSearchPaths"] = search_paths
 
-    # Disable Copilot inline autocompletions strictly inside this HollowGit practice workspace
-    # so Copilot never conflicts with HollowGit's exact repo target suggestions.
-    updated["github.copilot.enable"] = {"*": False}
-    updated["github.copilot.editor.enableAutoCompletions"] = False
+    if graduated:
+        updated.pop("github.copilot.enable", None)
+        updated.pop("github.copilot.editor.enableAutoCompletions", None)
+    else:
+        # Disable Copilot inline autocompletions strictly inside this HollowGit practice workspace
+        # so Copilot never conflicts with HollowGit's exact repo target suggestions.
+        updated["github.copilot.enable"] = {"*": False}
+        updated["github.copilot.editor.enableAutoCompletions"] = False
 
     os.makedirs(os.path.dirname(settings_path), exist_ok=True)
     with open(settings_path, "w", encoding="utf-8") as handle:

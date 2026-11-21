@@ -307,14 +307,36 @@ def _compute_task_statuses(session: dict, plan: dict) -> list[dict]:
     return out
 
 
+def _maybe_graduate_session(ws: str, session: dict, plan: dict) -> bool:
+    """Auto-graduate a session into Free-Edit Mode once all tasks are completed.
+
+    Does not re-graduate if the user explicitly switched back to strict mode
+    (``graduation_override == "strict"``) until they complete the repo again.
+    """
+    all_ids = {t["id"] for t in plan.get("tasks", [])}
+    completed = set(session.get("completed_task_ids", []))
+    if all_ids and all_ids.issubset(completed):
+        if not session.get("graduated") and session.get("graduation_override") != "strict":
+            session["graduated"] = True
+            session["graduated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            session.pop("graduation_override", None)
+            save_session_state(ws, session)
+            venv_mgr.ensure_workspace_vscode_settings(ws, session.get("repo_env"), graduated=True)
+            return True
+    return bool(session.get("graduated", False))
+
+
 def get_roadmap_state(workspace_dir: str) -> dict:
     session, plan, _manifest = load_session_bundle(workspace_dir)
+    _maybe_graduate_session(session["workspace_dir"], session, plan)
     tasks = _compute_task_statuses(session, plan)
     active = next(
         (t["id"] for t in tasks if t["status"] in {"regressed", "milestone_pending", "unlocked"}),
         tasks[-1]["id"] if tasks else None,
     )
     passed_count = sum(1 for t in tasks if t["status"] == "passed")
+    graduated = bool(session.get("graduated", False))
+    complete = (passed_count == len(tasks) and len(tasks) > 0) or graduated
     return {
         "session": {
             "workspace_dir": session["workspace_dir"],
@@ -322,6 +344,8 @@ def get_roadmap_state(workspace_dir: str) -> dict:
             "server_url": session["server_url"],
             "plan_id": session["plan_id"],
             "language_llm": session.get("language_llm", plan.get("teaching_language", "en")),
+            "graduated": graduated,
+            "graduated_at": session.get("graduated_at"),
             "cached_from_server": session.get("cached_from_server", False),
             "verification": session.get("verification", {}),
             "llm_stats": session.get("llm_stats", {}),
@@ -344,7 +368,8 @@ def get_roadmap_state(workspace_dir: str) -> dict:
             "total": len(tasks),
             "percent": round(100 * passed_count / len(tasks), 1) if tasks else 100.0,
             "active_task_id": active,
-            "complete": passed_count == len(tasks) and len(tasks) > 0,
+            "complete": complete,
+            "graduated": graduated,
         },
         "milestone_results": session.get("milestone_results", {}),
     }
@@ -428,6 +453,24 @@ def save_and_check_file(
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         with open(dest, "wb") as handle:
             handle.write(content.encode("utf-8"))
+
+    # Graduated / Free-Edit Mode: once the repo is 100% complete, learner customizations
+    # never regress completed tasks or re-lock the roadmap.
+    if session.get("graduated"):
+        return {
+            "ok": True,
+            "graduated": True,
+            "path": rel_path,
+            "task_passed": False,
+            "milestone_ready": False,
+            "deps_satisfied": True,
+            "error": "",
+            "message": "Repo graduated (Free-Edit Mode): custom edits keep 100% completion.",
+            "checks": [],
+            "regressed": [],
+            "relocked": [],
+            "roadmap": get_roadmap_state(ws),
+        }
 
     tasks_for_path = [
         t for t in plan["tasks"]
@@ -513,6 +556,11 @@ def save_and_check_file(
     session["completed_task_ids"] = sorted(completed)
     session["code_passed_task_ids"] = sorted(code_passed)
     session["regressed_task_ids"] = sorted(regressed)
+    all_ids = {t["id"] for t in plan.get("tasks", [])}
+    if all_ids and all_ids.issubset(completed) and session.get("graduation_override") != "strict":
+        session["graduated"] = True
+        session.setdefault("graduated_at", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        venv_mgr.ensure_workspace_vscode_settings(ws, session.get("repo_env"), graduated=True)
     save_session_state(ws, session)
 
     return {
@@ -595,6 +643,11 @@ def run_session_milestone(
         session["completed_task_ids"] = sorted(completed)
         session["code_passed_task_ids"] = sorted(code_passed)
         session["regressed_task_ids"] = sorted(regressed)
+        all_ids = {t["id"] for t in plan.get("tasks", [])}
+        if all_ids and all_ids.issubset(completed) and session.get("graduation_override") != "strict":
+            session["graduated"] = True
+            session.setdefault("graduated_at", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+            venv_mgr.ensure_workspace_vscode_settings(ws, session.get("repo_env"), graduated=True)
     save_session_state(ws, session)
     return {
         "ok": exec_res.ok,
@@ -689,6 +742,36 @@ def _load_config_blobs_from_clone(clone_dir: str, manifest: dict) -> dict[str, b
             except (OSError, RuntimeError):
                 pass
     return out
+
+
+def set_session_mode(workspace_dir: str, mode: str) -> dict:
+    """Switch a workspace between 'free-edit', 'strict' (AST checking), or 'reset' (practice again)."""
+    session, _plan, _manifest = load_session_bundle(workspace_dir)
+    ws = session["workspace_dir"]
+    if mode == "free-edit":
+        session["graduated"] = True
+        session.setdefault("graduated_at", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        session.pop("graduation_override", None)
+    elif mode == "strict":
+        session["graduated"] = False
+        session["graduation_override"] = "strict"
+    elif mode == "reset":
+        session["graduated"] = False
+        session.pop("graduated_at", None)
+        session.pop("graduation_override", None)
+        session["completed_task_ids"] = []
+        session["code_passed_task_ids"] = []
+        session["regressed_task_ids"] = []
+        session["milestone_results"] = {}
+        session["last_checks"] = {}
+    else:
+        raise ClientError("E_MODE", f"unknown session mode {mode!r}; expected free-edit, strict, or reset")
+
+    save_session_state(ws, session)
+    venv_mgr.ensure_workspace_vscode_settings(
+        ws, session.get("repo_env"), graduated=bool(session.get("graduated")),
+    )
+    return {"ok": True, "mode": mode, "roadmap": get_roadmap_state(ws)}
 
 
 def setup_session_env(

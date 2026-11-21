@@ -22,6 +22,7 @@ from hollowgit.client.session import (
     refresh_session_language,
     run_session_milestone,
     save_and_check_file,
+    set_session_mode,
 )
 from hollowgit.client.url_check import resolve_source, validate_github_url
 from hollowgit.core import manifest, milestones, parsers, sample, validate, venv_mgr
@@ -585,9 +586,23 @@ class FullClientServerAndWorkbenchTests(unittest.TestCase):
 
         final = get_roadmap_state(ws)
         self.assertTrue(final["progress"]["complete"])
+        self.assertTrue(final["progress"]["graduated"])
         self.assertEqual(final["progress"]["passed"], 7)
 
-        # Regression re-locking (spec 1.3 #10): break sampletool/core.py -> relocks cli.py & test_core.py!
+        # Graduated / Free-Edit Mode: learner customizations never regress completed tasks
+        # and Copilot isolation keys are removed from workspace .vscode/settings.json.
+        custom_res = save_and_check_file(ws, "sampletool/core.py", content="def custom_feature():\n    return 42\n")
+        self.assertTrue(custom_res["ok"])
+        self.assertTrue(custom_res["graduated"])
+        self.assertEqual(custom_res["regressed"], [])
+        self.assertEqual(custom_res["roadmap"]["progress"]["passed"], 7)
+        with open(os.path.join(ws, ".vscode", "settings.json"), "r", encoding="utf-8") as handle:
+            grad_cfg = json.load(handle)
+        self.assertNotIn("github.copilot.enable", grad_cfg)
+        self.assertIn(".hollowgit/venv/", grad_cfg["python.defaultInterpreterPath"])
+
+        # Re-enabling strict mode restores spec 1.3 #10 regression re-locking!
+        set_session_mode(ws, "strict")
         core_task = next(t for t in final["tasks"] if t["path"] == "sampletool/core.py")
         regr = save_and_check_file(ws, "sampletool/core.py", content="def broken():\n    pass\n")
         self.assertIn(core_task["id"], regr["regressed"])

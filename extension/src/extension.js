@@ -83,6 +83,8 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "setAutoOpenNextTask") await setAutoOpenNextTask(msg.value);
       else if (msg.type === "setShowTaskNotifications") await setShowTaskNotifications(msg.value);
       else if (msg.type === "applyLanguageToRepo") await applyLanguageToRepo();
+      else if (msg.type === "resumeStrictMode") await setSessionMode("strict");
+      else if (msg.type === "resetRepoProgress") await resetRepoProgress();
     } catch (err) {
       vscode.window.showErrorMessage(`HollowGit: ${err && err.message ? err.message : String(err)}`);
     }
@@ -93,15 +95,21 @@ function createController(vscode, context, overrides = {}) {
     return conf.get("languageLlm", "en") || "en";
   }
 
+  function isGraduated() {
+    return Boolean(lastRoadmap && lastRoadmap.progress && lastRoadmap.progress.graduated);
+  }
+
   function updateStatusBars() {
     const mode = ghostController.getMode();
-    ghostStatusBar.text = `$(sparkle) Ghost: ${mode}`;
+    ghostStatusBar.text = isGraduated() ? "$(sparkle) Ghost: paused" : `$(sparkle) Ghost: ${mode}`;
     if (!lastRoadmap || !lastRoadmap.progress) {
       statusBar.text = lastPreflight && !lastPreflight.ready ? "HollowGit: Setup Needed" : "HollowGit: Ready";
       return;
     }
     const p = lastRoadmap.progress;
-    statusBar.text = `HollowGit: ${p.passed}/${p.total} (${p.percent}%)`;
+    statusBar.text = p.graduated
+      ? `HollowGit: ✓ ${p.passed}/${p.total} (Free-Edit)`
+      : `HollowGit: ${p.passed}/${p.total} (${p.percent}%)`;
   }
 
   function syncSidebar(extra = {}) {
@@ -256,7 +264,8 @@ function createController(vscode, context, overrides = {}) {
   async function syncWorkspaceIsolation(ws, roadmap) {
     if (!ws || !roadmap) return;
     const repoEnv = roadmap.session ? roadmap.session.repo_env : null;
-    const res = ensureWorkspaceVscodeSettings(ws, repoEnv);
+    const graduated = Boolean(roadmap.progress && roadmap.progress.graduated);
+    const res = ensureWorkspaceVscodeSettings(ws, repoEnv, { graduated });
     const pyBin = res.pythonBin || (repoEnv && repoEnv.python_bin);
     const venvPath = (repoEnv && repoEnv.path) || (pyBin ? path.join(ws, ".hollowgit", "venv") : null);
     if (!pyBin || !vscode.extensions || typeof vscode.extensions.getExtension !== "function") {
@@ -339,7 +348,12 @@ function createController(vscode, context, overrides = {}) {
       if (currentTaskId) {
         const detailRes = await bridge.getTaskDetail(ws, currentTaskId);
         activeDetail = detailRes.detail;
-        ghostController.setTaskTarget(activeDetail);
+        if (isGraduated()) {
+          ghostController.clear();
+          diagnostics.clear();
+        } else {
+          ghostController.setTaskTarget(activeDetail);
+        }
       }
       syncSidebar();
       await ensureAutoIsolatedTerminal();
@@ -641,6 +655,10 @@ function createController(vscode, context, overrides = {}) {
 
   async function handleActiveEditorChanged(editor) {
     if (!editor || !editor.document) return;
+    if (isGraduated()) {
+      ghostController.clear();
+      return;
+    }
     const ws = workspaceRoot();
     if (!ws) return;
     const rel = ghostController._relPathForDocument(editor.document);
@@ -692,17 +710,23 @@ function createController(vscode, context, overrides = {}) {
     const conf = vscode.workspace.getConfiguration("hollowgit");
     const showNotif = conf.get("showTaskNotifications", true);
 
-    if (roadmap.progress.complete) {
+    if (roadmap.progress.complete || roadmap.progress.graduated) {
       currentTaskId = nextId || passedTaskId;
       if (currentTaskId) {
         await selectTask(currentTaskId, false);
       } else {
         syncSidebar();
       }
+      if (roadmap.progress.graduated) {
+        ghostController.clear();
+        diagnostics.clear();
+        await syncWorkspaceIsolation(workspaceRoot(), roadmap);
+        syncSidebar();
+      }
       if (showNotif) {
         const repoLabel = roadmap.repo ? `${roadmap.repo.owner}/${roadmap.repo.name}` : "repository";
         vscode.window.showInformationMessage(
-          `HollowGit: Completed all ${roadmap.progress.total} tasks in ${repoLabel}!`,
+          `HollowGit: Completed all ${roadmap.progress.total} tasks in ${repoLabel}! Free-Edit Mode is now active.`,
         );
       }
       return;
@@ -776,6 +800,7 @@ function createController(vscode, context, overrides = {}) {
   async function handleDocumentSaved(doc) {
     const ws = workspaceRoot();
     if (!ws || !doc || !doc.uri) return null;
+    if (isGraduated()) return { ok: true, graduated: true };
     const fsPath = doc.uri.fsPath;
     if (!fsPath.startsWith(ws + path.sep)) return null;
     const rel = path.relative(ws, fsPath).split(path.sep).join("/");
@@ -893,6 +918,42 @@ function createController(vscode, context, overrides = {}) {
     return res;
   }
 
+  async function setSessionMode(mode) {
+    const ws = workspaceRoot();
+    if (!ws || typeof bridge.setMode !== "function") return null;
+    const res = await bridge.setMode(ws, mode);
+    if (res.roadmap) lastRoadmap = res.roadmap;
+    if (mode === "reset" && lastRoadmap && lastRoadmap.progress) {
+      currentTaskId = lastRoadmap.progress.active_task_id;
+    }
+    await syncWorkspaceIsolation(ws, lastRoadmap);
+    if (isGraduated()) {
+      ghostController.clear();
+      diagnostics.clear();
+      syncSidebar();
+    } else if (currentTaskId) {
+      await selectTask(currentTaskId, false);
+    } else {
+      syncSidebar();
+    }
+    if (mode === "strict") {
+      vscode.window.showInformationMessage("HollowGit: Strict AST checks re-enabled for this repo.");
+    } else if (mode === "reset") {
+      vscode.window.showInformationMessage("HollowGit: Progress reset. Ready to practice again!");
+    }
+    return res;
+  }
+
+  async function resetRepoProgress() {
+    const choice = await vscode.window.showWarningMessage(
+      "Reset all HollowGit task progress for this repo? Your files on disk will NOT be deleted.",
+      { modal: true },
+      "Reset Progress",
+    );
+    if (choice !== "Reset Progress") return null;
+    return setSessionMode("reset");
+  }
+
   async function materializeProvisioning() {
     const ws = workspaceRoot();
     if (!ws) return null;
@@ -917,6 +978,8 @@ function createController(vscode, context, overrides = {}) {
     setGhostTextLines,
     setAutoOpenNextTask,
     setShowTaskNotifications,
+    setSessionMode,
+    resetRepoProgress,
     applyLanguageToRepo,
     openRepo,
     switchProject,

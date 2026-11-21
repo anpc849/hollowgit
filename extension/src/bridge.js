@@ -106,6 +106,10 @@ class ClientBridge {
     if (timeout !== undefined) args.push("--timeout", String(timeout));
     return this.run(args);
   }
+
+  setMode(workspace, mode) {
+    return this.run(["set-mode", "--workspace", workspace, "--mode", mode]);
+  }
 }
 
 module.exports = { ClientBridge };

@@ -754,3 +754,67 @@ test("Passing a task auto-opens next task file and shows passed-file CodeLens ba
     fs.rmSync(ws, { recursive: true, force: true });
   }
 });
+
+test("Graduated / Free-Edit Mode pauses AST checks, clears Ghost/CodeLens, and re-enables Copilot", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-grad-"));
+  try {
+    const fakePy = path.join(ws, ".hollowgit", "venv", "bin", "python");
+    fs.mkdirSync(path.dirname(fakePy), { recursive: true });
+    fs.writeFileSync(fakePy, "");
+
+    // First write guided settings (Copilot disabled), then graduate (Copilot re-enabled, venv kept)
+    ensureWorkspaceVscodeSettings(ws, { kind: "python", ready: true, python_bin: fakePy }, { graduated: false });
+    let cfg = JSON.parse(fs.readFileSync(path.join(ws, ".vscode", "settings.json"), "utf8"));
+    assert.deepEqual(cfg["github.copilot.enable"], { "*": false });
+
+    ensureWorkspaceVscodeSettings(ws, { kind: "python", ready: true, python_bin: fakePy }, { graduated: true });
+    cfg = JSON.parse(fs.readFileSync(path.join(ws, ".vscode", "settings.json"), "utf8"));
+    assert.equal("github.copilot.enable" in cfg, false);
+    assert.equal(cfg["python.defaultInterpreterPath"], "${workspaceFolder}/.hollowgit/venv/bin/python");
+
+    const gradRoadmap = {
+      repo: { owner: "acme", name: "mini-agi", head_sha: "f012aa4" },
+      history_trust: "verified",
+      teaching_status: "enriched",
+      session: { repo_env: { kind: "python", ready: true, path: path.join(ws, ".hollowgit", "venv"), python_bin: fakePy } },
+      phases: [{ id: "p0", order: 1, name: "Core", summary: "" }],
+      tasks: [{ id: "t_1", order: 1, title: "App", path: "app.py", start_line: 1, end_line: 5, status: "passed", tier: "standard", phase: { id: "p0", name: "Core" } }],
+      provisioning: [],
+      progress: { passed: 1, total: 1, percent: 100, active_task_id: "t_1", complete: true, graduated: true },
+    };
+    const gradDetail = {
+      task: { id: "t_1", order: 1, title: "App", phase: { id: "p0", name: "Core" }, target: { files: [{ path: "app.py", mode: "create", source_ref: { start_line: 1, end_line: 5 } }] }, teaching: { goal: "", why_here: "", history_note: "" }, pass: { tier: "standard", checks: [] } },
+      status: "passed", expected_prefix: "pass\n", directives: [], last_checks: [],
+    };
+
+    const mainHtml = renderSidebarHtml({ roadmap: gradRoadmap, detail: gradDetail, settingsOpen: false });
+    assert.ok(mainHtml.includes("Completed — Free-Edit Mode"));
+    const settingsHtml = renderSidebarHtml({ roadmap: gradRoadmap, detail: gradDetail, settingsOpen: true });
+    assert.ok(settingsHtml.includes("Resume Strict AST Checks"));
+
+    let onSaveCalls = 0;
+    const vscode = makeMockVscode();
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: ws } }];
+    const ctrl = createController(vscode, null, {
+      preflightRunner: readyPreflight,
+      bridge: {
+        async getRoadmap() { return { ok: true, roadmap: gradRoadmap }; },
+        async getTaskDetail() { return { ok: true, detail: gradDetail }; },
+        async onSave() { onSaveCalls += 1; return { ok: true }; },
+      },
+    });
+    await ctrl.refreshRoadmap();
+
+    // Status bar reflects Free-Edit Mode, CodeLens is hidden, and saving custom code skips AST bridge!
+    assert.ok(ctrl.statusBar.text.includes("Free-Edit"));
+    const doc = makeMockDocument(path.join(ws, "app.py"), ["def custom(): pass"]);
+    assert.equal(ctrl.codeLensProvider.provideCodeLenses(doc).length, 0);
+    const saveRes = await ctrl.handleDocumentSaved({ uri: { fsPath: path.join(ws, "app.py") } });
+    assert.equal(saveRes.graduated, true);
+    assert.equal(onSaveCalls, 0);
+
+    ctrl.ghostController.dispose();
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});

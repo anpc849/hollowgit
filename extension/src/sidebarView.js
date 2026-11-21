@@ -336,6 +336,24 @@ function renderSettingsView({
         </select>
       </div>
     </section>
+    ${roadmap ? `
+      <section class="card">
+        <div class="row-between" style="margin-bottom:6px;">
+          <span class="section-label" style="margin:0;">Session Mode</span>
+          <span class="pill ${roadmap.progress && roadmap.progress.graduated ? "passed" : "unlocked"}">${roadmap.progress && roadmap.progress.graduated ? "Free-Edit" : "Guided"}</span>
+        </div>
+        <div class="muted" style="margin-bottom:8px;">
+          ${roadmap.progress && roadmap.progress.graduated
+            ? "Repo is graduated: custom edits never regress progress, AST checks &amp; Ghost Code are paused, and Copilot is re-enabled."
+            : "AST checks verify each file on save. Once all tasks pass, Free-Edit Mode unlocks automatically."}
+        </div>
+        <div class="btn-row">
+          ${roadmap.progress && roadmap.progress.graduated
+            ? '<button class="btn secondary" data-msg="resumeStrictMode">Resume Strict AST Checks</button>'
+            : ""}
+          <button class="btn secondary" data-msg="resetRepoProgress">Reset Progress</button>
+        </div>
+      </section>` : ""}
     ${renderEnvSection(preflight, repoEnv, roadmap ? roadmap.readme_context : null)}
     ${renderProjectsSection(projects)}
   `;
@@ -382,11 +400,23 @@ function renderSidebarHtml({
       </section>`
     : "";
 
+  const graduatedBanner = roadmap && roadmap.progress && roadmap.progress.graduated
+    ? `
+      <section class="card graduated-banner">
+        <div class="row-between" style="margin-bottom:4px;">
+          <b>🎓 Completed — Free-Edit Mode</b>
+          <span class="pill passed">100%</span>
+        </div>
+        <div class="muted">All tasks passed! Feel free to customize, refactor, or build on top of this repo — your edits won't regress progress. AST checks &amp; Ghost Code are paused and Copilot is re-enabled.</div>
+      </section>`
+    : "";
+
   const bodyHtml = settingsOpen
     ? renderSettingsView({ roadmap, preflight, projects, ghostMode, ghostLines, autoOpenNextTask, showTaskNotifications, languageLlm })
     : `
       ${headerHtml}
       ${envWarningBanner}
+      ${graduatedBanner}
       ${renderActiveTaskCard(detail)}
       ${renderRoadmapSection(roadmap, selectedId, (projects || []).length)}
     `;
@@ -418,6 +448,10 @@ function renderSidebarHtml({
   .warn-banner {
     border-color: var(--vscode-editorWarning-foreground, #d97706);
     background: rgba(245, 158, 11, 0.1);
+  }
+  .graduated-banner {
+    border-color: var(--vscode-testing-iconPassed, #22c55e);
+    background: rgba(34, 197, 94, 0.1);
   }
   .subcard {
     margin-top: 8px; padding: 7px 8px; border-radius: 5px;

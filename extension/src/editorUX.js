@@ -32,6 +32,9 @@ class HollowGitCodeLensProvider {
     if (!workspaceRoot || !document || !document.uri) {
       return [];
     }
+    if (roadmap && roadmap.progress && roadmap.progress.graduated) {
+      return [];
+    }
     const topRange = new this.vscode.Range(
       new this.vscode.Position(0, 0),
       new this.vscode.Position(0, 0),
