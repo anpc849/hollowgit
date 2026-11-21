@@ -194,6 +194,11 @@
           "default": true,
           "description": "Automatically open the next task's file in the editor when you pass a task."
         },
+        "hollowgit.showTaskNotifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show bottom-right VS Code notifications when tasks pass or milestones complete."
+        },
         "hollowgit.ghostTextMode": {
           "type": "string",
           "enum": [

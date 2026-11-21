@@ -254,6 +254,7 @@ function renderSettingsView({
   ghostMode = "inline",
   ghostLines = 6,
   autoOpenNextTask = true,
+  showTaskNotifications = true,
   languageLlm = "en",
 }) {
   const repoEnv = roadmap && roadmap.session ? roadmap.session.repo_env : null;
@@ -327,6 +328,13 @@ function renderSettingsView({
           <option value="false" ${!autoOpenNextTask ? "selected" : ""}>Stay on current file (show button to open next)</option>
         </select>
       </div>
+      <div class="field-group" style="margin-top:8px;">
+        <label class="field-label" for="showTaskNotificationsSelect"><b>Task Pass Notifications</b></label>
+        <select id="showTaskNotificationsSelect" class="select-input" data-change="setShowTaskNotifications">
+          <option value="true" ${showTaskNotifications ? "selected" : ""}>On (show popup when task passes)</option>
+          <option value="false" ${!showTaskNotifications ? "selected" : ""}>Off (quiet mode)</option>
+        </select>
+      </div>
     </section>
     ${renderEnvSection(preflight, repoEnv, roadmap ? roadmap.readme_context : null)}
     ${renderProjectsSection(projects)}
@@ -341,6 +349,7 @@ function renderSidebarHtml({
   ghostMode = "inline",
   ghostLines = 6,
   autoOpenNextTask = true,
+  showTaskNotifications = true,
   languageLlm = "en",
   settingsOpen = false,
 } = {}) {
@@ -374,7 +383,7 @@ function renderSidebarHtml({
     : "";
 
   const bodyHtml = settingsOpen
-    ? renderSettingsView({ roadmap, preflight, projects, ghostMode, ghostLines, autoOpenNextTask, languageLlm })
+    ? renderSettingsView({ roadmap, preflight, projects, ghostMode, ghostLines, autoOpenNextTask, showTaskNotifications, languageLlm })
     : `
       ${headerHtml}
       ${envWarningBanner}

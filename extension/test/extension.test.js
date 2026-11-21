@@ -740,6 +740,15 @@ test("Passing a task auto-opens next task file and shows passed-file CodeLens ba
     assert.equal(openedDocs.length, 0);
     assert.ok(vscode.messages.info.some((m) => m.includes("Next task: #2 (exceptions.py)")));
 
+    // 4. When showTaskNotifications=false -> suppresses popup while still advancing/opening next task
+    await ctrl.setAutoOpenNextTask(true);
+    await ctrl.setShowTaskNotifications(false);
+    const infoCountBefore = vscode.messages.info.length;
+    openedDocs.length = 0;
+    await ctrl.handleDocumentSaved({ uri: { fsPath: path.join(ws, "spinner.py") } });
+    assert.equal(openedDocs.length, 1);
+    assert.equal(vscode.messages.info.length, infoCountBefore);
+
     ctrl.ghostController.dispose();
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
