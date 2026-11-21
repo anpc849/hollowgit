@@ -884,6 +884,40 @@ relabeling every candidate.
   evidence that the pass rule in `docs/aicore_spec.md` is wrong.
 - Token mode was not exercised; `compare_modes.py` was left untouched.
 
+### Post-fix verification (`proto/ast-checker-fixes`)
+
+All three checker findings above were fixed in `prototype/aicore/parsers.py`:
+
+1. **String escapes (`_string_value` / `_decode_js_escape`)**: concatenate all
+   `string_fragment`, `string_content`, and decoded `escape_sequence` children rather
+   than returning only the first fragment, so `"\n- "` and `"\Q- "` differ while
+   quote-equivalent escapes (`'a"b'` vs `"a\"b"`) match.
+2. **Comment-only blocks (`_canonical_node`)**: collapse nodes whose non-comment
+   children are empty to `(ntype,)` and unwrap `parenthesized_expression` ignoring
+   comments, so removing comments inside an empty block (such as `catch { /* note */ }`)
+   matches `catch { }`.
+3. **Token-position directive anchors (`directives`)**: anchor directives by their
+   position (`inline:<idx>`, `before:<idx>`, `after:<idx>`) in the normalised code
+   token stream (ordinary comments, optional semicolons, and trailing commas removed)
+   rather than raw line text. This keeps anchors stable across AST-equivalent edits
+   on the anchored line and also catches directives moved between identical lines.
+
+Regression tests for all three fixes were added in `prototype/aicore/negatives.py`
+(and wired into `prototype/run_pocketflow.py`). Re-running the full independent
+oracle (`--max-prefixes-per-repo 0 --old-sample 100`) and all four runners
+(`run_pocketflow.py`, `run_milestones.py`, `run_codeflow.py`, `run_gitdiagram.py`)
+yielded `RESULT: PASS`:
+
+- `MUST_ACCEPT`: 8,302 / 8,302 accepted (**0 false rejects**)
+- `MUST_REJECT`: 8,534 / 8,534 rejected (**0 false accepts**)
+- `AMBIGUOUS`: 1,446 recorded (unchanged)
+- ASI targeted suite: 11/11 decided cases matched (1 ambiguous)
+- Behavioural oracle: 14/14 `MUST_ACCEPT` behaviour ok (7/10 `MUST_REJECT` still passing
+  behaviour, rejected by the stricter AST checker)
+
+The tree-sitter TypeScript limitation on `import x from "y"` followed by a line
+starting with `+` remains a known upstream grammar limitation.
+
 ## Visualiser
 
 ```bash

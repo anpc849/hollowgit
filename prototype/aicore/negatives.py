@@ -191,6 +191,18 @@ def _directive_synthetic_negatives() -> list[dict]:
         ("directive: change inline ordinary js comment", parsers.JAVASCRIPT,
          b"// @ts-ignore\nconst x = 1; // ordinary\n",
          b"// @ts-ignore\nconst x = 1; // changed prose\n", True),
+        ("directive: trailing comma on anchored python line", parsers.PYTHON,
+         b"# noqa\ndef add(left, right):\n    return left + right\n",
+         b"# noqa\ndef add(left, right,):\n    return left + right\n", True),
+        ("directive: trailing comma on anchored js line", parsers.JAVASCRIPT,
+         b"// @ts-check\n(function (kit) {\n})();\n",
+         b"// @ts-check\n(function (kit,) {\n})();\n", True),
+        ("directive: move python directive between identical lines", parsers.PYTHON,
+         b"# noqa\nx += 1\nx += 1\n",
+         b"x += 1\n# noqa\nx += 1\n", False),
+        ("directive: move js directive between identical lines", parsers.JAVASCRIPT,
+         b"// @ts-ignore\nx += 1;\nx += 1;\n",
+         b"x += 1;\n// @ts-ignore\nx += 1;\n", False),
     ]
     results = []
     for name, language, source, changed, accepted in cases:
@@ -267,6 +279,30 @@ def directive_negatives(plan: dict, extraction: Extraction) -> list[dict]:
             + _real_directive_negatives(plan, extraction))
 
 
+def ast_canonical_negatives() -> list[dict]:
+    """Regression checks for JS/TS string escapes and comment-only blocks."""
+    cases = [
+        ("ast: changed js string escape", parsers.TYPESCRIPT,
+         b'const s = "\\n- ";\n', b'const s = "\\Q- ";\n', False),
+        ("ast: quote swap with escaped quote", parsers.TYPESCRIPT,
+         b"const s = 'a\"b';\n", b'const s = "a\\"b";\n', True),
+        ("ast: remove comment in empty catch block", parsers.TYPESCRIPT,
+         b"try { work(); } catch { /* note */ }\n",
+         b"try { work(); } catch { }\n", True),
+        ("ast: comment inside parenthesized expression", parsers.TYPESCRIPT,
+         b"const x = (/* note */ a);\n", b"const x = a;\n", True),
+    ]
+    results = []
+    for name, language, source, changed, accepted in cases:
+        matched = parsers.ast_equal(language, changed, source)
+        ok = matched if accepted else not matched
+        if accepted:
+            results.append({"name": name, "accepted_by_design": ok})
+        else:
+            results.append({"name": name, "rejected": ok})
+    return results
+
+
 def all_negatives(plan: dict, extraction: Extraction) -> list[dict]:
     return [
         wrong_character(plan, extraction),
@@ -275,5 +311,6 @@ def all_negatives(plan: dict, extraction: Extraction) -> list[dict]:
         whitespace_only(plan, extraction),
         comment_only(plan, extraction),
         before_dependency(plan, extraction),
+        *ast_canonical_negatives(),
         *directive_negatives(plan, extraction),
     ]

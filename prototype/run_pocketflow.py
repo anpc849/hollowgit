@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from aicore.manifest import build_manifest, canonical_bytes, manifest_hash  # noqa: E402
-from aicore.negatives import directive_negatives  # noqa: E402
+from aicore.negatives import ast_canonical_negatives, directive_negatives  # noqa: E402
 from aicore.plan import build_plan  # noqa: E402
 from aicore.simulate import (  # noqa: E402
     negative_before_dependency,
@@ -113,6 +113,7 @@ def main() -> int:
         negative_whitespace(plan, extraction),
         negative_comment_only(plan, extraction),
         negative_before_dependency(plan, extraction),
+        *ast_canonical_negatives(),
         *directive_negatives(plan, extraction),
     ]
     for item in negatives:

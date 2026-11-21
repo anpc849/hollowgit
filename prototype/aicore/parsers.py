@@ -8,6 +8,7 @@ their coverage is marked in parser provenance.
 from __future__ import annotations
 
 import ast
+import bisect
 import io
 import json
 import posixpath
@@ -347,13 +348,55 @@ def python_imports(data: bytes, path: str, files: set[str]) -> tuple[list[Import
     return imports, warnings
 
 
+def _decode_js_escape(seq: str) -> str:
+    """Decode a single JS/TS escape sequence to its runtime string value."""
+    if not seq.startswith("\\") or len(seq) < 2:
+        return seq
+    ch = seq[1]
+    simple = {
+        "n": "\n", "r": "\r", "t": "\t", "b": "\b",
+        "f": "\f", "v": "\v", "0": "\0",
+        "\\": "\\", "'": "'", '"': '"', "`": "`",
+    }
+    if ch in simple and len(seq) == 2:
+        return simple[ch]
+    if ch in {"\n", "\r"}:
+        return ""
+    if ch == "x" and len(seq) == 4:
+        try:
+            return chr(int(seq[2:4], 16))
+        except (ValueError, OverflowError):
+            return seq
+    if ch == "u":
+        try:
+            if seq.startswith("\\u{") and seq.endswith("}"):
+                return chr(int(seq[3:-1], 16))
+            if len(seq) == 6:
+                return chr(int(seq[2:6], 16))
+        except (ValueError, OverflowError):
+            return seq
+    if len(seq) == 2:
+        return ch
+    return seq
+
+
 def _string_value(node, data: bytes) -> str | None:
     if node is None:
         return None
     if node.type in {"string", "template_string"}:
+        parts: list[str] = []
         for child in node.named_children:
             if child.type in {"string_fragment", "string_content"}:
-                return data[child.start_byte:child.end_byte].decode("utf-8", "replace")
+                parts.append(data[child.start_byte:child.end_byte].decode("utf-8", "replace"))
+            elif child.type == "escape_sequence":
+                seq = data[child.start_byte:child.end_byte].decode("utf-8", "replace")
+                parts.append(_decode_js_escape(seq))
+            elif child.type == "template_substitution":
+                # Keep the leading static fragment for interpolated template
+                # strings in import specifiers; AST/token match walks template_string separately.
+                return parts[0] if parts else None
+        if parts or not node.named_children:
+            return "".join(parts)
         return data[node.start_byte:node.end_byte].decode("utf-8", "replace").strip("'\"`")
     return None
 
@@ -790,55 +833,47 @@ def _normalise_directive_text(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def _normalise_anchor_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip())
+def _drop_positioned_separators(tokens: list[tuple]) -> list[tuple]:
+    """Drop optional semicolons and trailing commas from positioned code tokens."""
+    out: list[tuple] = []
+    for index, token in enumerate(tokens):
+        kind, value = token[0], token[1]
+        if kind == "OP" and value == ";":
+            continue
+        if kind == "OP" and value == ",":
+            nxt = tokens[index + 1] if index + 1 < len(tokens) else None
+            if nxt is None or (nxt[0] == "OP" and nxt[1] in {")", "]", "}"}):
+                continue
+        out.append(token)
+    return out
 
 
-def _comment_only_line(line: str, language: str) -> bool:
-    stripped = line.strip()
-    if not stripped:
-        return True
-    if language == PYTHON:
-        return stripped.startswith("#")
-    return stripped.startswith(("//", "/*", "*", "*/"))
+def _token_directive_anchor(
+    code_tokens: list[tuple],
+    end_positions: list,
+    d_start,
+    d_start_line: int,
+    d_end_line: int,
+) -> str:
+    """Anchor a directive by its position in the normalised code token stream.
 
-
-def _anchor_code_text(line: str, language: str) -> str:
-    """Code on a line with comments removed, so comment prose never anchors."""
-    if language == PYTHON:
-        return _normalise_anchor_text(line.split("#", 1)[0])
-    text = re.sub(r"/\*.*?\*/", "", line).split("//", 1)[0]
-    return _normalise_anchor_text(text)
-
-
-def _directive_anchor(lines: list[str], start_line: int, end_line: int,
-                      before_text: str, after_text: str, language: str) -> str:
-    """Anchor a directive to the code it applies to, not to an absolute line.
-
-    Ordinary comments can be inserted or removed without moving the anchor, so
-    deleting an ordinary comment never changes the directive sequence.
+    Comments, optional semicolons and trailing commas are excluded from the
+    token stream, so AST-equivalent edits on an anchored line do not move the
+    anchor, while relocating a directive (even between identical lines) does.
     """
-    if before_text.strip():
-        text = _anchor_code_text(before_text, language)
-        if text:
-            return "inline:" + text
-    if after_text.strip():
-        text = _anchor_code_text(after_text, language)
-        if text:
-            return "inline:" + text
-    for line in lines[end_line:]:
-        if _comment_only_line(line, language):
-            continue
-        text = _anchor_code_text(line, language)
-        if text:
-            return "before:" + text
-    for line in reversed(lines[: start_line - 1]):
-        if _comment_only_line(line, language):
-            continue
-        text = _anchor_code_text(line, language)
-        if text:
-            return "after:" + text
-    return "file"
+    if not code_tokens:
+        return "file"
+    idx = bisect.bisect_right(end_positions, d_start)
+    same_line = False
+    if idx > 0 and code_tokens[idx - 1][5] >= d_start_line:
+        same_line = True
+    elif idx < len(code_tokens) and code_tokens[idx][4] <= d_end_line:
+        same_line = True
+    if same_line:
+        return f"inline:{idx}"
+    if idx < len(code_tokens):
+        return f"before:{idx}"
+    return f"after:{idx}"
 
 
 def _directive_kind(text: str, language: str, line: int) -> str | None:
@@ -887,61 +922,124 @@ def directives(language: str, data: bytes) -> list[dict]:
 
 def _python_directives(data: bytes) -> list[dict]:
     text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-    lines = text.split("\n")
-    found: list[dict] = []
+    code_tokens: list[tuple] = []
+    raw_directives: list[tuple[str, str, int, int, tuple[int, int]]] = []
     try:
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-            if tok.type != tokenize.COMMENT:
+            if tok.type == tokenize.COMMENT:
+                line_no = tok.start[0]
+                kind = _directive_kind(tok.string, PYTHON, line_no)
+                if kind is not None:
+                    raw_directives.append((
+                        kind,
+                        _normalise_directive_text(tok.string),
+                        line_no,
+                        tok.end[0],
+                        tok.start,
+                    ))
                 continue
-            line_no = tok.start[0]
-            kind = _directive_kind(tok.string, PYTHON, line_no)
-            if kind is None:
+            if tok.type in {
+                tokenize.NEWLINE, tokenize.NL, tokenize.ENDMARKER,
+                tokenize.ENCODING, tokenize.INDENT, tokenize.DEDENT,
+            }:
                 continue
-            before = lines[line_no - 1][: tok.start[1]] if line_no <= len(lines) else ""
-            anchor = "header" if kind in {"shebang", "encoding"} else _directive_anchor(
-                lines, line_no, line_no, before, "", PYTHON,
-            )
-            found.append({
-                "kind": kind,
-                "text": _normalise_directive_text(tok.string),
-                "anchor": anchor,
-                "line": line_no,
-            })
+            if tok.type == tokenize.OP:
+                code_tokens.append(("OP", tok.string, tok.start, tok.end, tok.start[0], tok.end[0]))
+            elif tok.type in {tokenize.NAME, tokenize.NUMBER, tokenize.STRING}:
+                code_tokens.append((str(tok.type), "", tok.start, tok.end, tok.start[0], tok.end[0]))
+            elif tok.type == tokenize.ERRORTOKEN and tok.string.strip():
+                code_tokens.append(("ERRORTOKEN", tok.string, tok.start, tok.end, tok.start[0], tok.end[0]))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
+    if not raw_directives:
+        return []
+    code_tokens = _drop_positioned_separators(code_tokens)
+    end_positions = [tok[3] for tok in code_tokens]
+    found: list[dict] = []
+    for kind, norm_text, start_line, end_line, start_pos in raw_directives:
+        anchor = "header" if kind in {"shebang", "encoding"} else _token_directive_anchor(
+            code_tokens, end_positions, start_pos, start_line, end_line,
+        )
+        found.append({
+            "kind": kind,
+            "text": norm_text,
+            "anchor": anchor,
+            "line": start_line,
+        })
     return found
 
 
 def _tree_directives(language: str, data: bytes) -> list[dict]:
+    data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     result = tree(language, data)
-    raw_lines = data.split(b"\n")
-    lines = [line.decode("utf-8", "replace").rstrip("\r") for line in raw_lines]
-    found: list[dict] = []
+    code_tokens: list[tuple] = []
+    raw_directives: list[tuple[str, str, int, int, int]] = []
 
-    def walk(node):
+    def walk(node, in_for: bool = False):
         if node.type in {"comment", "html_comment", "line_comment", "block_comment"}:
             text = data[node.start_byte:node.end_byte].decode("utf-8", "replace")
             start_line = node.start_point[0] + 1
             end_line = node.end_point[0] + 1
             kind = _directive_kind(text, language, start_line)
-            if kind is None:
+            if kind is not None:
+                raw_directives.append((
+                    kind,
+                    _normalise_directive_text(text),
+                    start_line,
+                    end_line,
+                    node.start_byte,
+                ))
+            return
+        if node.type == "string":
+            code_tokens.append((
+                "STRING", "", node.start_byte, node.end_byte,
+                node.start_point[0] + 1, node.end_point[0] + 1,
+            ))
+            return
+        if node.type == "jsx_text":
+            text = re.sub(r"\s+", " ", data[node.start_byte:node.end_byte].decode("utf-8", "replace")).strip()
+            if text:
+                code_tokens.append((
+                    "JSX_TEXT", "", node.start_byte, node.end_byte,
+                    node.start_point[0] + 1, node.end_point[0] + 1,
+                ))
+            return
+        child_for = in_for or node.type == "for_statement"
+        if not node.children:
+            if node.start_byte == node.end_byte:
                 return
-            start_col = node.start_point[1]
-            end_col = node.end_point[1]
-            before = raw_lines[start_line - 1][:start_col].decode("utf-8", "replace") if start_line <= len(raw_lines) else ""
-            after = raw_lines[end_line - 1][end_col:].decode("utf-8", "replace") if end_line <= len(raw_lines) else ""
-            anchor = _directive_anchor(lines, start_line, end_line, before, after, language)
-            found.append({
-                "kind": kind,
-                "text": _normalise_directive_text(text),
-                "anchor": anchor,
-                "line": start_line,
-            })
+            text = data[node.start_byte:node.end_byte].decode("utf-8", "replace")
+            if not text.strip():
+                return
+            start_line = node.start_point[0] + 1
+            end_line = node.end_point[0] + 1
+            if text == ";":
+                if child_for:
+                    code_tokens.append(("OP_FOR_SEMI", ";", node.start_byte, node.end_byte, start_line, end_line))
+            elif text in {",", "(", ")", "[", "]", "{", "}", ".", ":", "=", "=>"}:
+                code_tokens.append(("OP", text, node.start_byte, node.end_byte, start_line, end_line))
+            else:
+                code_tokens.append((node.type, "", node.start_byte, node.end_byte, start_line, end_line))
             return
         for child in node.children:
-            walk(child)
+            walk(child, child_for)
 
     walk(result.root_node)
+    if not raw_directives:
+        return []
+    code_tokens = _drop_positioned_separators(code_tokens)
+    end_positions = [tok[3] for tok in code_tokens]
+    found: list[dict] = []
+    for kind, norm_text, start_line, end_line, start_byte in raw_directives:
+        anchor = _token_directive_anchor(
+            code_tokens, end_positions, start_byte, start_line, end_line,
+        )
+        found.append({
+            "kind": kind,
+            "text": norm_text,
+            "anchor": anchor,
+            "line": start_line,
+        })
     return found
 
 
@@ -1089,8 +1187,13 @@ def _canonical_node(language: str, data: bytes, node):
     ntype = node.type
     if ntype in {"comment", "html_comment", "line_comment", "block_comment"}:
         return None
-    if ntype in {"parenthesized_expression"} and len(node.named_children) == 1:
-        return _canonical_node(language, data, node.named_children[0])
+    if ntype in {"parenthesized_expression"}:
+        inner = [
+            c for c in node.named_children
+            if c.type not in {"comment", "html_comment", "line_comment", "block_comment"}
+        ]
+        if len(inner) == 1:
+            return _canonical_node(language, data, inner[0])
     if ntype == "string":
         value = _string_value(node, data)
         return ("string", value if value is not None else _node_text(data, node))
@@ -1132,6 +1235,8 @@ def _canonical_node(language: str, data: bytes, node):
                     if c.type not in {"comment", "html_comment", "line_comment", "block_comment"})
         if x is not None
     )
+    if not children:
+        return (ntype,)
     return (ntype, children)
 
 
