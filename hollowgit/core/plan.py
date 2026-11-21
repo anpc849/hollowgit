@@ -471,12 +471,6 @@ def _checks_for_manifest(path: str, entry: dict, fp: FilePlan, final: bool) -> l
             "expected_prefix_sha256": prefix_sha,
             "encoding": "utf-8",
         })
-        if final:
-            checks.append({
-                "type": "file_sha256",
-                "path": path,
-                "sha256": entry["content_sha256"],
-            })
     return checks
 
 

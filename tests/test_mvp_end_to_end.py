@@ -371,6 +371,14 @@ class FullClientServerAndWorkbenchTests(unittest.TestCase):
             path = detail["task"]["target"]["files"][0]["path"]
             expected = detail["expected_prefix"]
 
+            if path == "pyproject.toml":
+                # Config text_match must accept missing final EOF newline and CRLF
+                no_eof_crlf = expected.rstrip("\n").replace("\n", "\r\n")
+                ok_cfg = save_and_check_file(ws, path, content=no_eof_crlf, task_id=tid)
+                self.assertTrue(ok_cfg["ok"], f"expected config text_match without trailing newline to pass: {ok_cfg}")
+                self.assertTrue(ok_cfg["task_passed"])
+                continue
+
             if path == "sampletool/util.py":
                 # 1. Removing directive comment MUST fail with DIRECTIVE_MISMATCH
                 no_dir = expected.replace("# noqa: E501\n", "")

@@ -15,7 +15,7 @@ from . import classify, gitio, parsers
 
 
 SCHEMA_VERSION = "1.0.0"
-PLANNER_VERSION = "planner-2026-11-21.1/ast-only/validator-1"
+PLANNER_VERSION = "planner-2026-11-21.2/ast-only/validator-1"
 
 
 def sha256_hex(data: bytes) -> str:

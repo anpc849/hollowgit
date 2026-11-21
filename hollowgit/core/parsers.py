@@ -127,9 +127,12 @@ def python_ast_equal(a: bytes, b: bytes) -> bool:
 
 
 def text_normalise(data: bytes) -> bytes:
-    """Section 6.6 text-v1: CRLF -> LF, trailing whitespace ignored."""
+    """Section 6.6 text-v1: CRLF -> LF, trailing whitespace and final EOF newline ignored."""
     text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-    return "\n".join(line.rstrip() for line in text.split("\n")).encode("utf-8")
+    lines = [line.rstrip() for line in text.split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines).encode("utf-8")
 
 
 def text_equal(a: bytes, b: bytes) -> bool:

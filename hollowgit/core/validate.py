@@ -417,13 +417,17 @@ def validate_plan(
 
 
 def _first_diff_line(actual: bytes, expected: bytes) -> str:
-    a_lines = actual.replace(b"\r\n", b"\n").decode("utf-8", "replace").splitlines()
-    e_lines = expected.replace(b"\r\n", b"\n").decode("utf-8", "replace").splitlines()
+    a_norm = actual.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    e_norm = expected.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    a_lines = a_norm.decode("utf-8", "replace").splitlines()
+    e_lines = e_norm.decode("utf-8", "replace").splitlines()
     for idx, (a, e) in enumerate(zip(a_lines, e_lines), start=1):
         if a != e:
             return f"first difference at line {idx}"
     if len(a_lines) != len(e_lines):
         return f"line count differs: actual {len(a_lines)} vs expected {len(e_lines)}"
+    if a_norm.endswith(b"\n") != e_norm.endswith(b"\n"):
+        return "trailing newline at EOF differs"
     return "content differs"
 
 

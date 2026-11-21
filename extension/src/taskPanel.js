@@ -51,7 +51,7 @@ function renderTaskHtml(detail) {
   .code { font-family: var(--vscode-editor-font-family, monospace); font-size: 12.5px; overflow-x: auto; background: rgba(0,0,0,0.2); padding: 10px; border-radius: 6px; }
   .line { display: flex; gap: 10px; white-space: pre; }
   .ln { min-width: 32px; text-align: right; opacity: 0.5; user-select: none; }
-  .dir { min-width: 12px; color: #f59e0b; font-weight: bold; }
+  .dir { min-width: 12px; color: #f59e0b; font-weight: bold; user-select: none; }
   button { padding: 6px 12px; cursor: pointer; }
 </style>
 </head>
