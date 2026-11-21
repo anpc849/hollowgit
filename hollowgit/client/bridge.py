@@ -14,6 +14,7 @@ from .session import (
     init_session,
     install_session_deps,
     materialize_provisioning,
+    refresh_session_language,
     run_session_milestone,
     save_and_check_file,
     setup_session_env,
@@ -36,7 +37,15 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--server-url", required=True)
     p_init.add_argument("--storage-dir")
     p_init.add_argument("--teaching-mode", default="auto")
+    p_init.add_argument("--language-llm", default="en")
     p_init.add_argument("--no-excerpts", action="store_true")
+
+    p_lang = sub.add_parser("refresh-language")
+    p_lang.add_argument("--workspace", required=True)
+    p_lang.add_argument("--language-llm", required=True)
+    p_lang.add_argument("--server-url")
+    p_lang.add_argument("--no-excerpts", action="store_true")
+    p_lang.add_argument("--force-refresh", action="store_true")
 
     p_road = sub.add_parser("roadmap")
     p_road.add_argument("--workspace", required=True)
@@ -86,6 +95,18 @@ def main(argv: list[str] | None = None) -> int:
                     storage_dir=args.storage_dir,
                     include_excerpts=not args.no_excerpts,
                     teaching_mode=args.teaching_mode,
+                    language_llm=args.language_llm,
+                ),
+            }
+        elif args.cmd == "refresh-language":
+            out = {
+                "ok": True,
+                "roadmap": refresh_session_language(
+                    args.workspace,
+                    args.language_llm,
+                    server_url=args.server_url,
+                    include_excerpts=not args.no_excerpts,
+                    force_refresh=args.force_refresh,
                 ),
             }
         elif args.cmd == "roadmap":

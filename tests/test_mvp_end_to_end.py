@@ -19,6 +19,7 @@ from hollowgit.client.session import (
     get_roadmap_state,
     get_task_detail,
     init_session,
+    refresh_session_language,
     run_session_milestone,
     save_and_check_file,
 )
@@ -508,6 +509,104 @@ class FullClientServerAndWorkbenchTests(unittest.TestCase):
         nodes_tasks = [t for t in roadmap["tasks"] if t["path"] == "nodes.py"]
         self.assertGreaterEqual(len(nodes_tasks), 4)
         self.assertEqual(roadmap["repo"]["owner"], "The-Pocket")
+
+    def test_language_llm_end_to_end_and_cache_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen_languages: list[str] = []
+
+            class MockLangOpenRouter(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    sys_msg = req_body["messages"][0]["content"]
+                    user_msg = json.loads(req_body["messages"][1]["content"])
+                    lang = (user_msg.get("target_language") or {}).get("code", "en")
+                    seen_languages.append(lang)
+                    assert lang in sys_msg
+
+                    if "phases" in user_msg:
+                        content = json.dumps({
+                            "phases": [
+                                {"id": p["id"], "name": f"[{lang}] {p['default_name']}", "summary": f"Summary ({lang})"}
+                                for p in user_msg["phases"]
+                            ]
+                        })
+                    else:
+                        content = json.dumps({
+                            "tasks": [
+                                {
+                                    "id": t["id"],
+                                    "title": f"[{lang}] Build {t['path']}",
+                                    "goal": f"Goal in {lang} for {t['path']}",
+                                    "why_here": f"Order note in {lang}",
+                                    "walkthrough": [],
+                                    "senior_tradeoffs": [f"Tradeoff ({lang})"],
+                                }
+                                for t in user_msg.get("tasks", [])
+                            ]
+                        })
+                    reply = json.dumps({
+                        "choices": [{"message": {"content": content}}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 30},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+
+            llm_srv = HTTPServer(("127.0.0.1", 0), MockLangOpenRouter)
+            threading.Thread(target=llm_srv.serve_forever, daemon=True).start()
+            llm_url = f"http://127.0.0.1:{llm_srv.server_address[1]}/chat/completions"
+
+            cfg = ServerConfig(
+                host="127.0.0.1",
+                port=0,
+                cache_path=os.path.join(tmp, "lang_cache.sqlite3"),
+                openrouter_api_key="test-mock-key",
+                openrouter_url=llm_url,
+            )
+            httpd, service = create_http_server(cfg)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            srv_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+            try:
+                ws = os.path.join(tmp, "learner-lang")
+                storage = os.path.join(tmp, "storage-lang")
+                # 1. Start session in English
+                road_en = init_session("sample:good", ws, srv_url, storage_dir=storage, language_llm="en")
+                self.assertEqual(road_en["teaching_language"], "en")
+                self.assertTrue(road_en["tasks"][0]["title"].startswith("[en]"))
+
+                # Complete task #1 before switching language
+                first = road_en["tasks"][0]
+                det = get_task_detail(ws, first["id"])
+                save_res = save_and_check_file(ws, first["path"], content=det["expected_prefix"], task_id=first["id"])
+                self.assertTrue(save_res["task_passed"])
+
+                # 2. Switch language to Vietnamese -> generates [vi] plan AND preserves completed task!
+                road_vi = refresh_session_language(ws, "vi")
+                self.assertEqual(road_vi["teaching_language"], "vi")
+                self.assertTrue(road_vi["tasks"][0]["title"].startswith("[vi]"))
+                self.assertEqual(road_vi["progress"]["passed"], 1)
+                self.assertIn("vi", seen_languages)
+
+                # 3. Switching back to English hits SQLite cache (both en & vi coexist in cache!)
+                calls_before = len(seen_languages)
+                road_en_cached = refresh_session_language(ws, "en")
+                self.assertEqual(road_en_cached["teaching_language"], "en")
+                self.assertTrue(road_en_cached["session"]["cached_from_server"])
+                self.assertEqual(len(seen_languages), calls_before)
+                self.assertEqual(road_en_cached["progress"]["passed"], 1)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                service.close()
+                llm_srv.shutdown()
+                llm_srv.server_close()
 
 
 if __name__ == "__main__":

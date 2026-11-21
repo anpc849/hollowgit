@@ -34,6 +34,8 @@ function createController(vscode, context, overrides = {}) {
   let lastRoadmap = null;
   let activeDetail = null;
   let lastPreflight = null;
+  let settingsOpen = false;
+  let autoTerminalOpened = false;
 
   const ghostController = new GhostTextController(vscode, workspaceRoot);
   const diagnostics = new HollowGitDiagnostics(vscode);
@@ -69,10 +71,21 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "openIsolatedTerminal") await openIsolatedTerminal();
       else if (msg.type === "installRepoDeps") await installRepoDeps();
       else if (msg.type === "switchProjectDir") await switchProjectDir(msg.dir);
+      else if (msg.type === "toggleSettings") await toggleSettings();
+      else if (msg.type === "openSettings") await toggleSettings(true);
+      else if (msg.type === "closeSettings") await toggleSettings(false);
+      else if (msg.type === "setLanguageLlm") await setLanguageLlm(msg.value);
+      else if (msg.type === "setGhostTextMode") await setGhostTextMode(msg.value);
+      else if (msg.type === "applyLanguageToRepo") await applyLanguageToRepo();
     } catch (err) {
       vscode.window.showErrorMessage(`HollowGit: ${err && err.message ? err.message : String(err)}`);
     }
   });
+
+  function currentLanguageLlm() {
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    return conf.get("languageLlm", "en") || "en";
+  }
 
   function updateStatusBars() {
     const mode = ghostController.getMode();
@@ -92,10 +105,74 @@ function createController(vscode, context, overrides = {}) {
       preflight: lastPreflight,
       projects: discoverProjects(workspaceRoot()),
       ghostMode: ghostController.getMode(),
+      languageLlm: currentLanguageLlm(),
+      settingsOpen,
       ...extra,
     });
     updateStatusBars();
     codeLensProvider.refresh();
+  }
+
+  async function toggleSettings(forceState) {
+    settingsOpen = typeof forceState === "boolean" ? forceState : !settingsOpen;
+    if (settingsOpen && !lastPreflight) {
+      await checkEnvironment(false);
+    }
+    syncSidebar();
+    return settingsOpen;
+  }
+
+  async function setLanguageLlm(language) {
+    const lang = (language || "en").trim();
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    if (typeof conf.update === "function") {
+      await conf.update("languageLlm", lang, true);
+    }
+    syncSidebar();
+    return lang;
+  }
+
+  async function setGhostTextMode(mode) {
+    const allowed = new Set(["inline", "overlay", "off"]);
+    const next = allowed.has(mode) ? mode : "inline";
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    if (typeof conf.update === "function") {
+      await conf.update("ghostTextMode", next, true);
+    }
+    syncSidebar();
+    ghostController.refreshDecorations(vscode.window.activeTextEditor);
+    return next;
+  }
+
+  async function applyLanguageToRepo() {
+    const ws = workspaceRoot();
+    if (!ws || !lastRoadmap) return null;
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const languageLlm = currentLanguageLlm();
+    const serverUrl = conf.get("serverUrl", "http://127.0.0.1:8787");
+    const uploadExcerpts = conf.get("uploadExcerpts", true);
+    const taskFn = () => bridge.refreshLanguage({
+      workspace: ws,
+      languageLlm,
+      serverUrl,
+      uploadExcerpts,
+    });
+    const res = vscode.window.withProgress
+      ? await vscode.window.withProgress(
+          { location: vscode.ProgressLocation ? vscode.ProgressLocation.Notification : 15, title: `HollowGit: Updating teaching language to "${languageLlm}"...` },
+          taskFn,
+        )
+      : await taskFn();
+    lastRoadmap = res.roadmap;
+    if (currentTaskId) {
+      const detailRes = await bridge.getTaskDetail(ws, currentTaskId);
+      activeDetail = detailRes.detail;
+      ghostController.setTaskTarget(activeDetail);
+    }
+    settingsOpen = false;
+    syncSidebar();
+    vscode.window.showInformationMessage(`HollowGit: teaching language updated to "${languageLlm}".`);
+    return lastRoadmap;
   }
 
   async function checkEnvironment(showNotification = false) {
@@ -105,13 +182,16 @@ function createController(vscode, context, overrides = {}) {
       projectRoot: conf.get("projectRoot", "") || path.resolve(__dirname, "..", ".."),
       serverUrl: conf.get("serverUrl", "http://127.0.0.1:8787"),
     });
-    syncSidebar({ envOpen: showNotification || !lastPreflight.ready });
+    if (showNotification) {
+      settingsOpen = true;
+    }
+    syncSidebar();
     if (showNotification) {
       if (lastPreflight.ready) {
         vscode.window.showInformationMessage("HollowGit environment check passed: all required tools are ready.");
       } else {
         const missing = lastPreflight.checks.filter((c) => c.required && !c.ok).map((c) => c.label).join(", ");
-        vscode.window.showWarningMessage(`HollowGit missing required tools: ${missing}. See the Environment panel.`);
+        vscode.window.showWarningMessage(`HollowGit missing required tools: ${missing}. See Settings -> Environment.`);
       }
     }
     return lastPreflight;
@@ -133,6 +213,14 @@ function createController(vscode, context, overrides = {}) {
     return activeDetail;
   }
 
+  async function ensureAutoIsolatedTerminal() {
+    if (autoTerminalOpened || !lastRoadmap) return null;
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    if (!conf.get("autoOpenTerminal", true)) return null;
+    autoTerminalOpened = true;
+    return openIsolatedTerminal({ preserveFocus: true, reuseExisting: true });
+  }
+
   async function refreshRoadmap() {
     const ws = workspaceRoot();
     if (!lastPreflight) {
@@ -151,6 +239,7 @@ function createController(vscode, context, overrides = {}) {
         ghostController.setTaskTarget(activeDetail);
       }
       syncSidebar();
+      await ensureAutoIsolatedTerminal();
       return lastRoadmap;
     } catch {
       syncSidebar();
@@ -243,7 +332,9 @@ function createController(vscode, context, overrides = {}) {
     const env = await checkEnvironment(false);
     if (!env.ready) {
       const missing = env.checks.filter((c) => c.required && !c.ok).map((c) => c.label).join(", ");
-      vscode.window.showErrorMessage(`HollowGit cannot start — missing required tools: ${missing}. Fix them in the Environment drawer first.`);
+      settingsOpen = true;
+      syncSidebar();
+      vscode.window.showErrorMessage(`HollowGit cannot start — missing required tools: ${missing}. Fix them in Settings -> Environment first.`);
       return null;
     }
 
@@ -295,11 +386,13 @@ function createController(vscode, context, overrides = {}) {
     const conf = vscode.workspace.getConfiguration("hollowgit");
     const serverUrl = conf.get("serverUrl", "http://127.0.0.1:8787");
     const uploadExcerpts = conf.get("uploadExcerpts", true);
+    const languageLlm = currentLanguageLlm();
     const initTask = () => bridge.initSession({
       source: checked.canonical,
       workspace: targetDir,
       serverUrl,
       uploadExcerpts,
+      languageLlm,
     });
     const res = vscode.window.withProgress
       ? await vscode.window.withProgress(
@@ -319,11 +412,18 @@ function createController(vscode, context, overrides = {}) {
     return { targetDir, roadmap: lastRoadmap };
   }
 
-  async function openIsolatedTerminal() {
+  async function openIsolatedTerminal({ preserveFocus = false, reuseExisting = false } = {}) {
     const ws = workspaceRoot();
     if (!ws) {
       vscode.window.showErrorMessage("Open a HollowGit learner folder first.");
       return null;
+    }
+    const existingList = Array.isArray(vscode.window.terminals) ? vscode.window.terminals : [];
+    const existing = existingList.find(
+      (t) => t && (t.name === "HollowGit (Isolated venv)" || t.name === "HollowGit"),
+    );
+    if (reuseExisting && existing) {
+      return existing;
     }
     let venvPath = lastRoadmap && lastRoadmap.session && lastRoadmap.session.repo_env && lastRoadmap.session.repo_env.path;
     if (!venvPath && typeof bridge.setupEnv === "function") {
@@ -349,7 +449,7 @@ function createController(vscode, context, overrides = {}) {
       cwd: ws,
       env,
     });
-    term.show();
+    term.show(preserveFocus);
     return term;
   }
 
@@ -549,6 +649,10 @@ function createController(vscode, context, overrides = {}) {
     ghostStatusBar,
     checkEnvironment,
     refreshRoadmap,
+    toggleSettings,
+    setLanguageLlm,
+    setGhostTextMode,
+    applyLanguageToRepo,
     openRepo,
     switchProject,
     switchProjectDir,
@@ -584,6 +688,7 @@ function activate(context) {
     vscode.commands.registerCommand("hollowgit.openRepo", () => ctrl.openRepo()),
     vscode.commands.registerCommand("hollowgit.switchProject", () => ctrl.switchProject()),
     vscode.commands.registerCommand("hollowgit.refreshRoadmap", () => ctrl.refreshRoadmap()),
+    vscode.commands.registerCommand("hollowgit.toggleSettings", () => ctrl.toggleSettings()),
     vscode.commands.registerCommand("hollowgit.checkEnvironment", () => ctrl.checkEnvironment(true)),
     vscode.commands.registerCommand("hollowgit.openIsolatedTerminal", () => ctrl.openIsolatedTerminal()),
     vscode.commands.registerCommand("hollowgit.installRepoDeps", () => ctrl.installRepoDeps()),

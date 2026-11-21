@@ -22,17 +22,48 @@ class PlanCache:
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS plans (
-                    plan_id TEXT PRIMARY KEY,
+                    plan_id TEXT NOT NULL,
                     repo_id TEXT NOT NULL,
                     head_sha TEXT NOT NULL,
                     manifest_hash TEXT NOT NULL,
                     planner_version TEXT NOT NULL,
                     teaching_mode TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    plan_json TEXT NOT NULL
+                    plan_json TEXT NOT NULL,
+                    PRIMARY KEY (plan_id, teaching_mode)
                 )
                 """
             )
+            # Migrate older single-PK schema (plan_id TEXT PRIMARY KEY) so multiple
+            # teaching_mode / language variants can be cached for the same plan_id.
+            cols = self._conn.execute("PRAGMA table_info(plans)").fetchall()
+            pk_cols = [c[1] for c in cols if c[5] > 0]
+            if pk_cols == ["plan_id"]:
+                self._conn.execute(
+                    """
+                    CREATE TABLE plans_v2 (
+                        plan_id TEXT NOT NULL,
+                        repo_id TEXT NOT NULL,
+                        head_sha TEXT NOT NULL,
+                        manifest_hash TEXT NOT NULL,
+                        planner_version TEXT NOT NULL,
+                        teaching_mode TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        plan_json TEXT NOT NULL,
+                        PRIMARY KEY (plan_id, teaching_mode)
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO plans_v2
+                    (plan_id, repo_id, head_sha, manifest_hash, planner_version, teaching_mode, created_at, plan_json)
+                    SELECT plan_id, repo_id, head_sha, manifest_hash, planner_version, teaching_mode, created_at, plan_json
+                    FROM plans
+                    """
+                )
+                self._conn.execute("DROP TABLE plans")
+                self._conn.execute("ALTER TABLE plans_v2 RENAME TO plans")
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_plans_lookup
@@ -65,7 +96,7 @@ class PlanCache:
     def get_by_id(self, plan_id: str) -> dict | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT plan_json FROM plans WHERE plan_id = ?",
+                "SELECT plan_json FROM plans WHERE plan_id = ? ORDER BY created_at DESC LIMIT 1",
                 (plan_id,),
             ).fetchone()
         if not row:

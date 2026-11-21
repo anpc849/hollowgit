@@ -19,7 +19,7 @@ from hollowgit.core.validate import validate_manifest, validate_plan
 
 from .cache import PlanCache
 from .github_verify import GitHubVerifier
-from .llm_teaching import OpenRouterEnricher
+from .llm_teaching import SUPPORTED_LANGUAGES, OpenRouterEnricher, normalize_language
 
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MB
 
@@ -63,6 +63,7 @@ class AicoreService:
             "compare_mode": "ast",
             "github_verify_enabled": self.verifier.enabled,
             "llm_enabled": self.enricher.configured,
+            "supported_languages": SUPPORTED_LANGUAGES,
             "cached_plans": self.cache.count(),
         }
 
@@ -103,7 +104,8 @@ class AicoreService:
         repo_id = f"{repo.get('host', 'github.com')}/{repo['owner']}/{repo['name']}".lower()
         requested_llm = options.get("teaching_mode", "auto") != "deterministic"
         use_llm = self.enricher.configured and requested_llm
-        cache_mode = "llm" if use_llm else "deterministic"
+        language_llm = normalize_language(options.get("language_llm"))
+        cache_mode = f"llm:{language_llm}" if use_llm else "deterministic"
         include_docs_raw = options.get("include_docs") or []
         include_docs = set(include_docs_raw) if include_docs_raw else None
         enable_milestones = bool(options.get("enable_milestones", True))
@@ -118,7 +120,12 @@ class AicoreService:
                     "plan": cached_plan,
                     "cached": True,
                     "verification": verification.as_dict(),
-                    "llm_stats": {"enabled": use_llm, "status": "cache_hit", "calls": 0},
+                    "llm_stats": {
+                        "enabled": use_llm,
+                        "status": "cache_hit",
+                        "calls": 0,
+                        "language": language_llm if use_llm else "en",
+                    },
                 }
 
         # 4. Deterministic AST-only plan (never uses git or raw blobs)
@@ -132,11 +139,15 @@ class AicoreService:
         except PlanRejected as exc:
             return 422, {"error": exc.code, "message": exc.message}
 
+        det_plan["teaching_language"] = "en"
+
         # 5. Optional OpenRouter LLM teaching enrichment
         final_plan = det_plan
-        llm_stats_dict: dict = {"enabled": False, "status": "deterministic", "calls": 0}
+        llm_stats_dict: dict = {"enabled": False, "status": "deterministic", "calls": 0, "language": "en"}
         if use_llm:
-            enriched_plan, llm_stats = self.enricher.enrich_plan(det_plan, excerpts=excerpts)
+            enriched_plan, llm_stats = self.enricher.enrich_plan(
+                det_plan, excerpts=excerpts, language=language_llm,
+            )
             p_issues = validate_plan(enriched_plan, manifest, blobs=None)
             if p_issues:
                 # Defence in depth: never ship an invalid LLM-edited plan.

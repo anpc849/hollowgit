@@ -16,7 +16,20 @@ const STATUS_BADGE = {
   locked: { icon: "·", cls: "locked", label: "locked" },
 };
 
-function renderEnvSection(preflight, repoEnv, envOpen) {
+const LLM_LANGUAGES = [
+  { code: "en", label: "English (en)" },
+  { code: "vi", label: "Tiếng Việt / Vietnamese (vi)" },
+  { code: "zh", label: "中文 / Chinese (zh)" },
+  { code: "ja", label: "日本語 / Japanese (ja)" },
+  { code: "ko", label: "한국어 / Korean (ko)" },
+  { code: "es", label: "Español / Spanish (es)" },
+  { code: "fr", label: "Français / French (fr)" },
+  { code: "de", label: "Deutsch / German (de)" },
+  { code: "pt", label: "Português / Portuguese (pt)" },
+  { code: "hi", label: "हिन्दी / Hindi (hi)" },
+];
+
+function renderEnvSection(preflight, repoEnv) {
   const ready = preflight ? preflight.ready : true;
   const missing = preflight ? preflight.missingCount : 0;
   const checks = (preflight && preflight.checks) || [];
@@ -47,19 +60,19 @@ function renderEnvSection(preflight, repoEnv, envOpen) {
   }
 
   return `
-    <details class="card env-card" ${envOpen || !ready ? "open" : ""}>
-      <summary class="row-between">
-        <span><b>Environment &amp; Isolation</b></span>
+    <section class="card env-card">
+      <div class="row-between" style="margin-bottom:6px;">
+        <span class="section-label" style="margin:0;">Environment &amp; Isolation</span>
         <span class="pill ${ready ? "passed" : "regressed"}">${ready ? "Ready" : `${missing} missing`}</span>
-      </summary>
-      <div class="env-body">
+      </div>
+      <div class="env-body" style="margin-top:0;">
         ${rows || '<div class="muted">Click Re-check to inspect local tools.</div>'}
         ${venvCard}
         <div class="btn-row" style="margin-top:8px;">
           <button class="btn secondary" data-msg="checkEnvironment">Re-check Tools</button>
         </div>
       </div>
-    </details>`;
+    </section>`;
 }
 
 function renderActiveTaskCard(detail, ghostMode) {
@@ -134,13 +147,17 @@ function renderActiveTaskCard(detail, ghostMode) {
     </section>`;
 }
 
-function renderRoadmapSection(roadmap, selectedTaskId) {
+function renderRoadmapSection(roadmap, selectedTaskId, projectsCount = 0) {
   if (!roadmap) {
+    const projectsHint = projectsCount > 0
+      ? `<button class="btn secondary full" style="margin-top:6px;" data-msg="openSettings">Open Practice Projects (${projectsCount}) in Settings</button>`
+      : "";
     return `
       <section class="card empty-card">
         <h3>Start a HollowGit Session</h3>
         <p class="muted">Reconstruct any public GitHub repo task by task with inline Ghost Code, AST+closure verification, and an isolated per-repo virtualenv.</p>
         <button class="btn primary full" data-msg="openRepo">Open Repository</button>
+        ${projectsHint}
       </section>`;
   }
 
@@ -192,9 +209,8 @@ function renderRoadmapSection(roadmap, selectedTaskId) {
     </section>`;
 }
 
-function renderProjectsSection(projects, hasActiveRoadmap) {
-  if (!projects || !projects.length) return "";
-  const rows = projects.map((p) => {
+function renderProjectsSection(projects) {
+  const rows = (projects || []).map((p) => {
     const activeCls = p.isCurrent ? "selected" : "";
     const tag = p.isCurrent ? "<span class='pill passed'>current</span>" : "<span class='muted'>open ↗</span>";
     return `
@@ -207,24 +223,87 @@ function renderProjectsSection(projects, hasActiveRoadmap) {
       </div>`;
   }).join("");
 
-  if (!hasActiveRoadmap) {
-    return `
-      <section class="card">
-        <div class="section-label">Practice Projects (${projects.length})</div>
-        <div class="phase-list">${rows}</div>
-      </section>`;
-  }
   return `
-    <details class="card env-card">
-      <summary class="row-between">
-        <span><b>Practice Projects</b></span>
-        <span class="muted">${projects.length} folder(s)</span>
-      </summary>
-      <div class="phase-list" style="margin-top:6px;">${rows}</div>
-    </details>`;
+    <section class="card">
+      <div class="row-between" style="margin-bottom:6px;">
+        <span class="section-label" style="margin:0;">Practice Projects</span>
+        <span class="muted">${(projects || []).length} folder(s)</span>
+      </div>
+      ${rows || '<div class="muted" style="margin-bottom:8px;">No HollowGit project subfolders found in this practice directory yet.</div>'}
+      <div class="btn-row" style="margin-top:8px;">
+        <button class="btn secondary" data-msg="openRepo">Open New Repository</button>
+      </div>
+    </section>`;
 }
 
-function renderSidebarHtml({ roadmap, detail, preflight, projects = [], ghostMode = "inline", envOpen = false } = {}) {
+function renderSettingsView({ roadmap, preflight, projects = [], ghostMode = "inline", languageLlm = "en" }) {
+  const repoEnv = roadmap && roadmap.session ? roadmap.session.repo_env : null;
+  const currentRepoLang = roadmap
+    ? (roadmap.teaching_language || (roadmap.session && roadmap.session.language_llm) || "en")
+    : null;
+
+  const langOptions = LLM_LANGUAGES.map((item) => (
+    `<option value="${escapeHtml(item.code)}" ${item.code === languageLlm ? "selected" : ""}>${escapeHtml(item.label)}</option>`
+  )).join("");
+
+  const ghostOptions = [
+    { value: "inline", label: "Inline Ghost Text (Copilot-style)" },
+    { value: "overlay", label: "Single-line Overlay" },
+    { value: "off", label: "Off" },
+  ].map((item) => (
+    `<option value="${item.value}" ${item.value === ghostMode ? "selected" : ""}>${item.label}</option>`
+  )).join("");
+
+  const applyRepoBtn = roadmap
+    ? `
+      <div class="btn-row" style="margin-top:8px;">
+        <button class="btn primary full" data-msg="applyLanguageToRepo">
+          Apply "${escapeHtml(languageLlm)}" to Current Repo${currentRepoLang && currentRepoLang !== languageLlm ? ` (now: ${escapeHtml(currentRepoLang)})` : ""}
+        </button>
+      </div>`
+    : "";
+
+  return `
+    <header class="hdr">
+      <div class="row-between">
+        <div class="repo-name">⚙ Settings</div>
+        <button class="btn secondary" data-msg="closeSettings">← Back</button>
+      </div>
+    </header>
+    <section class="card">
+      <div class="section-label">LLM &amp; Learning Preferences</div>
+      <div class="field-group">
+        <label class="field-label" for="languageLlmSelect"><b>LLM Teaching Language</b> (<code>language_llm</code>)</label>
+        <select id="languageLlmSelect" class="select-input" data-change="setLanguageLlm">
+          ${langOptions}
+        </select>
+        <div class="muted" style="margin-top:4px;">Language used by the LLM to write phase labels, goals, walkthroughs, and senior tradeoffs.</div>
+        ${applyRepoBtn}
+      </div>
+      <div class="field-group" style="margin-top:10px;">
+        <label class="field-label" for="ghostModeSelect"><b>Inline Ghost Code Mode</b></label>
+        <select id="ghostModeSelect" class="select-input" data-change="setGhostTextMode">
+          ${ghostOptions}
+        </select>
+      </div>
+    </section>
+    ${renderEnvSection(preflight, repoEnv)}
+    ${renderProjectsSection(projects)}
+  `;
+}
+
+function renderSidebarHtml({
+  roadmap,
+  detail,
+  preflight,
+  projects = [],
+  ghostMode = "inline",
+  languageLlm = "en",
+  settingsOpen = false,
+} = {}) {
+  const teachingLang = roadmap
+    ? (roadmap.teaching_language || (roadmap.session && roadmap.session.language_llm) || "")
+    : "";
   const headerHtml = roadmap
     ? `
       <header class="hdr">
@@ -235,13 +314,30 @@ function renderSidebarHtml({ roadmap, detail, preflight, projects = [], ghostMod
         <div class="progress-track"><div class="progress-fill" style="width:${roadmap.progress.percent}%"></div></div>
         <div class="row-between muted" style="margin-top:4px;">
           <span>${roadmap.progress.passed}/${roadmap.progress.total} tasks (${roadmap.progress.percent}%)</span>
-          <span>${escapeHtml(roadmap.history_trust)} · ${escapeHtml(roadmap.teaching_status)}</span>
+          <span>${escapeHtml(roadmap.history_trust)} · ${escapeHtml(roadmap.teaching_status)}${teachingLang ? ` · ${escapeHtml(teachingLang)}` : ""}</span>
         </div>
       </header>`
     : "";
 
-  const repoEnv = roadmap && roadmap.session ? roadmap.session.repo_env : null;
   const selectedId = detail && detail.task ? detail.task.id : (roadmap && roadmap.progress ? roadmap.progress.active_task_id : null);
+  const envWarningBanner = preflight && !preflight.ready
+    ? `
+      <section class="card warn-banner">
+        <div class="row-between">
+          <span><b>Setup needed:</b> ${preflight.missingCount} required tool(s) missing.</span>
+          <button class="btn secondary" data-msg="openSettings">Settings</button>
+        </div>
+      </section>`
+    : "";
+
+  const bodyHtml = settingsOpen
+    ? renderSettingsView({ roadmap, preflight, projects, ghostMode, languageLlm })
+    : `
+      ${headerHtml}
+      ${envWarningBanner}
+      ${renderActiveTaskCard(detail, ghostMode)}
+      ${renderRoadmapSection(roadmap, selectedId, (projects || []).length)}
+    `;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -267,9 +363,21 @@ function renderSidebarHtml({ roadmap, detail, preflight, projects = [], ghostMod
     border: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.25));
     border-radius: 6px; padding: 9px 10px; margin-bottom: 8px;
   }
+  .warn-banner {
+    border-color: var(--vscode-editorWarning-foreground, #d97706);
+    background: rgba(245, 158, 11, 0.1);
+  }
   .subcard {
     margin-top: 8px; padding: 7px 8px; border-radius: 5px;
     background: rgba(128,128,128,0.08); border: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.2));
+  }
+  .field-group { display: flex; flex-direction: column; }
+  .field-label { font-size: 12px; margin-bottom: 4px; }
+  .select-input {
+    width: 100%; padding: 5px 7px; border-radius: 4px; font-size: 12px;
+    background: var(--vscode-dropdown-background, #1e1e1e);
+    color: var(--vscode-dropdown-foreground, var(--vscode-foreground));
+    border: 1px solid var(--vscode-dropdown-border, rgba(128,128,128,0.4));
   }
   .row-between { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
   .muted { opacity: 0.72; font-size: 11.5px; }
@@ -319,7 +427,6 @@ function renderSidebarHtml({ roadmap, detail, preflight, projects = [], ghostMod
     color: var(--vscode-foreground); max-height: 180px; overflow: auto; white-space: pre-wrap; font-size: 11px;
   }
 
-  .env-card summary { cursor: pointer; list-style: none; }
   .env-body { margin-top: 8px; }
   .env-row { display: flex; gap: 7px; align-items: flex-start; padding: 3px 0; font-size: 11.5px; }
   .env-mark { font-weight: 700; min-width: 12px; }
@@ -360,14 +467,16 @@ function renderSidebarHtml({ roadmap, detail, preflight, projects = [], ghostMod
 </style>
 </head>
 <body>
-  ${headerHtml}
-  ${renderEnvSection(preflight, repoEnv, envOpen)}
-  ${renderActiveTaskCard(detail, ghostMode)}
-  ${renderRoadmapSection(roadmap, selectedId)}
-  ${renderProjectsSection(projects, Boolean(roadmap))}
+  ${bodyHtml}
 
   <script>
     const vscode = acquireVsCodeApi();
+    document.addEventListener("change", (ev) => {
+      const sel = ev.target.closest("[data-change]");
+      if (sel) {
+        vscode.postMessage({ type: sel.dataset.change, value: sel.value });
+      }
+    });
     document.addEventListener("click", (ev) => {
       const switchRow = ev.target.closest("[data-switch-dir]");
       if (switchRow) {
@@ -401,7 +510,15 @@ class HollowGitSidebarProvider {
   constructor(onMessage) {
     this.onMessage = onMessage;
     this.view = null;
-    this.state = { roadmap: null, detail: null, preflight: null, projects: [], ghostMode: "inline", envOpen: false };
+    this.state = {
+      roadmap: null,
+      detail: null,
+      preflight: null,
+      projects: [],
+      ghostMode: "inline",
+      languageLlm: "en",
+      settingsOpen: false,
+    };
   }
 
   resolveWebviewView(webviewView) {
@@ -424,4 +541,4 @@ class HollowGitSidebarProvider {
   }
 }
 
-module.exports = { HollowGitSidebarProvider, renderSidebarHtml };
+module.exports = { HollowGitSidebarProvider, LLM_LANGUAGES, renderSidebarHtml };

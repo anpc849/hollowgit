@@ -155,6 +155,7 @@ def init_session(
     allow_local: bool = True,
     include_excerpts: bool = True,
     teaching_mode: str = "auto",
+    language_llm: str = "en",
     enable_milestones: bool = True,
     materialize_now: bool = True,
     setup_venv: bool = True,
@@ -192,6 +193,7 @@ def init_session(
         excerpts=excerpts,
         options={
             "teaching_mode": teaching_mode,
+            "language_llm": language_llm,
             "enable_milestones": enable_milestones,
         },
     )
@@ -233,6 +235,7 @@ def init_session(
         "clone_dir": final_clone,
         "workspace_dir": workspace_abs,
         "plan_id": plan["plan_id"],
+        "language_llm": plan.get("teaching_language", language_llm),
         "cached_from_server": bool(response.get("cached", False)),
         "verification": response.get("verification", {}),
         "llm_stats": response.get("llm_stats", {}),
@@ -303,6 +306,7 @@ def get_roadmap_state(workspace_dir: str) -> dict:
             "source": session["source"],
             "server_url": session["server_url"],
             "plan_id": session["plan_id"],
+            "language_llm": session.get("language_llm", plan.get("teaching_language", "en")),
             "cached_from_server": session.get("cached_from_server", False),
             "verification": session.get("verification", {}),
             "llm_stats": session.get("llm_stats", {}),
@@ -312,6 +316,7 @@ def get_roadmap_state(workspace_dir: str) -> dict:
         "repo": plan["repo"],
         "history_trust": plan.get("history_trust", "unverified"),
         "teaching_status": plan.get("teaching_status", "deterministic"),
+        "teaching_language": plan.get("teaching_language", session.get("language_llm", "en")),
         "phases": plan["phases"],
         "tasks": tasks,
         "milestones": plan.get("milestones", []),
@@ -588,6 +593,65 @@ def run_session_milestone(
         "checks": code_checks,
         "roadmap": get_roadmap_state(ws),
     }
+
+
+def refresh_session_language(
+    workspace_dir: str,
+    language_llm: str,
+    *,
+    server_url: str | None = None,
+    include_excerpts: bool = True,
+    force_refresh: bool = False,
+) -> dict:
+    """Re-fetch teaching prose for the current session in another language while preserving progress."""
+    session, old_plan, manifest = load_session_bundle(workspace_dir)
+    ws = session["workspace_dir"]
+    target_server = server_url or session["server_url"]
+
+    excerpts: dict[str, str] | None = None
+    if include_excerpts:
+        blobs = _load_target_blobs(old_plan, session["clone_dir"])
+        excerpts = {}
+        used = 0
+        for rel_path in sorted(blobs):
+            snippet = blobs[rel_path][:6_000]
+            if used + len(snippet) > 180_000:
+                remaining = 180_000 - used
+                if remaining < 256:
+                    break
+                snippet = snippet[:remaining]
+            excerpts[rel_path] = snippet.decode("utf-8", "replace")
+            used += len(snippet)
+
+    response = upload_plan_request(
+        target_server,
+        manifest,
+        excerpts=excerpts,
+        options={
+            "teaching_mode": "auto",
+            "language_llm": language_llm,
+            "enable_milestones": True,
+            "force_refresh": force_refresh,
+        },
+    )
+    new_plan = response["plan"]
+    hydrated_blobs = hydrate_plan_from_clone(new_plan, session["clone_dir"], manifest)
+    issues = validate_plan(new_plan, manifest, blobs=hydrated_blobs)
+    if issues:
+        raise ClientError(
+            issues[0].code,
+            f"local plan validation failed: {issues[0].message}",
+            {"issues": [i.as_dict() for i in issues]},
+        )
+
+    session["server_url"] = target_server
+    session["plan_id"] = new_plan["plan_id"]
+    session["language_llm"] = new_plan.get("teaching_language", language_llm)
+    session["cached_from_server"] = bool(response.get("cached", False))
+    session["verification"] = response.get("verification", session.get("verification", {}))
+    session["llm_stats"] = response.get("llm_stats", {})
+    save_session_bundle(ws, session, new_plan, manifest)
+    return get_roadmap_state(ws)
 
 
 def setup_session_env(workspace_dir: str) -> dict:

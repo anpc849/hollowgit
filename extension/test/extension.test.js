@@ -15,7 +15,7 @@ const {
   resolvePracticeRoot,
   resolveProjectTarget,
 } = require("../src/projects");
-const { renderSidebarHtml } = require("../src/sidebarView");
+const { LLM_LANGUAGES, renderSidebarHtml } = require("../src/sidebarView");
 
 function makeMockVscode({ isTrusted = true, modalChoice = "Approve & Run Tests", ghostTextMode = "inline" } = {}) {
   const messages = { info: [], warn: [], error: [] };
@@ -98,10 +98,19 @@ function makeMockVscode({ isTrusted = true, modalChoice = "Approve & Run Tests",
     },
     window: {
       activeTextEditor: null,
+      terminals,
       createStatusBarItem: () => ({ text: "", command: "", show() {} }),
       createOutputChannel: () => ({ appendLine() {}, show() {}, dispose() {} }),
       createTerminal: (opts) => {
-        const term = { ...opts, shown: false, show() { this.shown = true; } };
+        const term = {
+          ...opts,
+          shown: false,
+          preserveFocus: null,
+          show(preserveFocus = false) {
+            this.shown = true;
+            this.preserveFocus = preserveFocus;
+          },
+        };
         terminals.push(term);
         return term;
       },
@@ -181,14 +190,17 @@ test("computeGhostSuggestion handles empty files, mid-line typing, comments, bla
   assert.equal(parseErrorLine("AST differs (first difference at line 5)"), 4);
 });
 
-test("Unified sidebar renders roadmap + task + env without Target Reference and displays exit 0", () => {
-  const html = renderSidebarHtml({
+test("Unified sidebar keeps main view clean and moves Env + Projects + language_llm into Settings", () => {
+  const baseState = {
     preflight: { ready: true, missingCount: 0, checks: [{ id: "git", label: "Git", required: true, ok: true, detail: "ok" }] },
+    projects: [{ dir: "/tmp/p1", folderName: "demo", repoLabel: "acme/demo", passed: 1, total: 1, isCurrent: true }],
     ghostMode: "inline",
+    languageLlm: "vi",
     roadmap: {
       repo: { owner: "acme", name: "demo", head_sha: "abcdef1234" },
       history_trust: "verified",
       teaching_status: "enriched",
+      teaching_language: "vi",
       session: { repo_env: { kind: "python", ready: true, path: "/tmp/ws/.hollowgit/venv", creator: "venv", dep_files: ["pyproject.toml"] } },
       phases: [{ id: "p0", order: 1, name: "Bootstrap", summary: "Setup" }],
       tasks: [{ id: "t_1", order: 1, title: "Setup project", path: "pyproject.toml", start_line: 1, end_line: 5, status: "passed", tier: "milestone", phase: { id: "p0", name: "Bootstrap" } }],
@@ -208,14 +220,27 @@ test("Unified sidebar renders roadmap + task + env without Target Reference and 
       milestone: { id: "m1", commands: [{ kind: "test", command: "python -m unittest" }] },
       milestone_result: { ok: true, code: "passed", exit_code: 0, duration_s: 0.12, output_tail: "Ran 5 tests OK" },
     },
-  });
+  };
 
-  assert.ok(html.includes("Setup project"));
-  assert.ok(html.includes("Isolated Repo Env"));
-  assert.ok(html.includes("exit 0, 0.12s"));
-  assert.ok(html.includes("Ran 5 tests OK"));
-  // Target Reference block must be removed since code is suggested inline.
-  assert.equal(html.includes("Target Reference"), false);
+  // Main view: focused on active task + roadmap only
+  const mainHtml = renderSidebarHtml({ ...baseState, settingsOpen: false });
+  assert.ok(mainHtml.includes("Setup project"));
+  assert.ok(mainHtml.includes("exit 0, 0.12s"));
+  assert.ok(mainHtml.includes("Ran 5 tests OK"));
+  assert.equal(mainHtml.includes("Target Reference"), false);
+  assert.equal(mainHtml.includes("Environment &amp; Isolation"), false);
+  assert.equal(mainHtml.includes("Practice Projects"), false);
+
+  // Settings view: contains language_llm (10 languages), Environment & Isolation, Practice Projects
+  const settingsHtml = renderSidebarHtml({ ...baseState, settingsOpen: true });
+  assert.equal(LLM_LANGUAGES.length, 10);
+  assert.ok(settingsHtml.includes("language_llm"));
+  assert.ok(settingsHtml.includes("Tiếng Việt / Vietnamese (vi)"));
+  assert.ok(settingsHtml.includes("中文 / Chinese (zh)"));
+  assert.ok(settingsHtml.includes("Environment &amp; Isolation"));
+  assert.ok(settingsHtml.includes("Isolated Repo Env"));
+  assert.ok(settingsHtml.includes("Practice Projects"));
+  assert.ok(settingsHtml.includes("Apply \"vi\" to Current Repo"));
 });
 
 test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and milestone gates", async () => {
@@ -306,6 +331,17 @@ test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and mi
   const ctrl = createController(vscode, null, { bridge: mockBridge, preflightRunner: readyPreflight });
   await ctrl.refreshRoadmap();
 
+  // Auto-opens isolated terminal once on repo load (preserving editor focus)
+  assert.equal(vscode.terminals.length, 1);
+  assert.equal(vscode.terminals[0].shown, true);
+  assert.equal(vscode.terminals[0].preserveFocus, true);
+  assert.equal(vscode.terminals[0].env.VIRTUAL_ENV, "/tmp/learner-ws/.hollowgit/venv");
+  assert.ok(vscode.terminals[0].env.PATH.startsWith("/tmp/learner-ws/.hollowgit/venv/bin"));
+
+  // Subsequent refreshRoadmap() does NOT spawn duplicate isolated terminals
+  await ctrl.refreshRoadmap();
+  assert.equal(vscode.terminals.length, 1);
+
   // CodeLens renders 4 actions on line 0 of target file
   const doc = makeMockDocument("/tmp/learner-ws/pyproject.toml", ["[pro"]);
   const lenses = ctrl.codeLensProvider.provideCodeLenses(doc);
@@ -322,7 +358,7 @@ test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and mi
   assert.equal(diags.length, 1);
   assert.equal(diags[0].range.start.line, 1);
 
-  // Open Isolated Terminal injects VIRTUAL_ENV + venv bin on PATH
+  // Manual Open Isolated Terminal injects VIRTUAL_ENV + venv bin on PATH
   const term = await ctrl.openIsolatedTerminal();
   assert.equal(term.shown, true);
   assert.equal(term.env.VIRTUAL_ENV, "/tmp/learner-ws/.hollowgit/venv");
@@ -368,9 +404,10 @@ test("openRepo creates project subfolder (never nested) and reloads VS Code into
     assert.equal(found[0].passed, 1);
     assert.equal(found[0].total, 2);
 
-    // 2. Running openRepo while currently inside p1 creates sibling PocketFlow/ and calls vscode.openFolder!
+    // 2. Running openRepo while currently inside p1 creates sibling PocketFlow/ and forwards languageLlm!
     const openedFolders = [];
     let initWorkspaceArg = null;
+    let initLanguageArg = null;
     const vscode = makeMockVscode();
     vscode.workspace.workspaceFolders = [{ uri: { fsPath: p1 } }];
     vscode.window.showInputBox = async () => "https://github.com/The-Pocket/PocketFlow";
@@ -382,10 +419,12 @@ test("openRepo creates project subfolder (never nested) and reloads VS Code into
       bridge: {
         async initSession(opts) {
           initWorkspaceArg = opts.workspace;
+          initLanguageArg = opts.languageLlm;
           return {
             ok: true,
             roadmap: {
               repo: { owner: "The-Pocket", name: "PocketFlow", head_sha: "abc1234" },
+              teaching_language: opts.languageLlm,
               session: { repo_env: { kind: "python", ready: true, creator: "venv" } },
               phases: [],
               tasks: [],
@@ -397,9 +436,11 @@ test("openRepo creates project subfolder (never nested) and reloads VS Code into
       },
     });
 
+    await ctrl.setLanguageLlm("vi");
     const out = await ctrl.openRepo();
     const expectedSubfolder = path.join(practiceRoot, "PocketFlow");
     assert.equal(initWorkspaceArg, expectedSubfolder);
+    assert.equal(initLanguageArg, "vi");
     assert.equal(out.targetDir, expectedSubfolder);
     assert.equal(openedFolders.length, 1);
     assert.equal(openedFolders[0].fsPath, expectedSubfolder);

@@ -48,10 +48,19 @@ class ClientBridge {
     });
   }
 
-  initSession({ source, workspace, serverUrl, uploadExcerpts = true }) {
+  initSession({ source, workspace, serverUrl, uploadExcerpts = true, languageLlm = "en" }) {
     const args = ["init", "--source", source, "--workspace", workspace, "--server-url", serverUrl];
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
+    if (languageLlm) args.push("--language-llm", languageLlm);
     if (!uploadExcerpts) args.push("--no-excerpts");
+    return this.run(args);
+  }
+
+  refreshLanguage({ workspace, languageLlm, serverUrl, uploadExcerpts = true, forceRefresh = false }) {
+    const args = ["refresh-language", "--workspace", workspace, "--language-llm", languageLlm || "en"];
+    if (serverUrl) args.push("--server-url", serverUrl);
+    if (!uploadExcerpts) args.push("--no-excerpts");
+    if (forceRefresh) args.push("--force-refresh");
     return this.run(args);
   }
 

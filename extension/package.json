@@ -61,6 +61,11 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "hollowgit.toggleSettings",
+        "title": "HollowGit: Settings",
+        "icon": "$(settings-gear)"
+      },
+      {
         "command": "hollowgit.checkEnvironment",
         "title": "HollowGit: Check Environment",
         "icon": "$(checklist)"
@@ -111,24 +116,19 @@
           "group": "navigation@1"
         },
         {
-          "command": "hollowgit.switchProject",
+          "command": "hollowgit.openIsolatedTerminal",
           "when": "view == hollowgit.panel",
           "group": "navigation@2"
         },
         {
-          "command": "hollowgit.checkEnvironment",
+          "command": "hollowgit.refreshRoadmap",
           "when": "view == hollowgit.panel",
           "group": "navigation@3"
         },
         {
-          "command": "hollowgit.openIsolatedTerminal",
+          "command": "hollowgit.toggleSettings",
           "when": "view == hollowgit.panel",
           "group": "navigation@4"
-        },
-        {
-          "command": "hollowgit.refreshRoadmap",
-          "when": "view == hollowgit.panel",
-          "group": "navigation@5"
         }
       ]
     },
@@ -154,6 +154,40 @@
           "type": "boolean",
           "default": true,
           "description": "Upload bounded source excerpts for server-side LLM teaching when enabled on the server."
+        },
+        "hollowgit.languageLlm": {
+          "type": "string",
+          "enum": [
+            "en",
+            "vi",
+            "zh",
+            "ja",
+            "ko",
+            "es",
+            "fr",
+            "de",
+            "pt",
+            "hi"
+          ],
+          "enumDescriptions": [
+            "English (en)",
+            "Tiếng Việt / Vietnamese (vi)",
+            "中文 / Chinese (zh)",
+            "日本語 / Japanese (ja)",
+            "한국어 / Korean (ko)",
+            "Español / Spanish (es)",
+            "Français / French (fr)",
+            "Deutsch / German (de)",
+            "Português / Portuguese (pt)",
+            "हिन्दी / Hindi (hi)"
+          ],
+          "default": "en",
+          "description": "Target language for LLM-generated phase labels, task explanations, walkthroughs, and senior tradeoffs."
+        },
+        "hollowgit.autoOpenTerminal": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically open the isolated repo terminal (.hollowgit/venv activated) when a HollowGit repo session opens."
         },
         "hollowgit.ghostTextMode": {
           "type": "string",
