@@ -26,7 +26,7 @@ from hollowgit.client.session import (
 from hollowgit.client.url_check import resolve_source, validate_github_url
 from hollowgit.core import manifest, milestones, parsers, sample, validate, venv_mgr
 from hollowgit.server.app import ServerConfig, create_http_server
-from hollowgit.server.llm_teaching import extract_readme_context_deterministic
+from hollowgit.server.llm_teaching import extract_readme_context_deterministic, extract_task_slice_excerpt
 from hollowgit.workbench.app import create_workbench_server
 
 
@@ -253,6 +253,40 @@ class CoreAndValidationTests(unittest.TestCase):
             )
             self.assertEqual(det["summary"], "A tiny GUI clock app.")
             self.assertEqual(det["python_version"]["spec"], ">=3.10")
+
+    def test_extract_task_slice_excerpt_uses_exact_slice_lines_and_preserves_class_methods(self):
+        # Simulate a 500-line file with imports at top, giant prompt + class in slice 2, CLI in slice 3.
+        lines = [f"# header line {i}" for i in range(1, 104)]
+        lines.append("CRITIC_PROMPT = '''")
+        lines.extend([f"prompt rule {i} " + ("x" * 60) for i in range(40)])
+        lines.append("'''")
+        lines.append("class MiniAGI:")
+        for m_idx in range(10):
+            lines.append(f"    def method_{m_idx}(self, x):")
+            lines.extend([f"        step_{k} = x + {k}  # detail" for k in range(25)])
+        slice2_end = len(lines)
+        lines.append("def get_bool_env(name: str) -> bool:")
+        lines.append("    return name == 'true'")
+        lines.append('if __name__ == "__main__":')
+        lines.append("    print('run cli')")
+        full_text = "\n".join(lines)
+
+        # Slice 2 excerpt must start at line 104, compact huge prompt, include class MiniAGI + methods,
+        # and NEVER show slice 1 header lines!
+        s2 = extract_task_slice_excerpt(full_text, 104, slice2_end, max_chars=4_000)
+        self.assertLessEqual(len(s2), 4_100)
+        self.assertIn("104: CRITIC_PROMPT", s2)
+        self.assertIn("class MiniAGI:", s2)
+        self.assertIn("def method_0", s2)
+        self.assertIn("def method_9", s2)
+        self.assertNotIn("# header line 1", s2)
+
+        # Slice 3 excerpt must strictly show lines slice2_end+1..end (get_bool_env + __main__)!
+        s3 = extract_task_slice_excerpt(full_text, slice2_end + 1, len(lines), max_chars=4_000)
+        self.assertIn("def get_bool_env", s3)
+        self.assertIn('if __name__ == "__main__":', s3)
+        self.assertNotIn("class MiniAGI:", s3)
+        self.assertNotIn("# header line 1", s3)
 
 
 class ServerMockIntegrationsTests(unittest.TestCase):

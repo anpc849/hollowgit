@@ -15,7 +15,7 @@ from . import classify, gitio, parsers
 
 
 SCHEMA_VERSION = "1.0.0"
-PLANNER_VERSION = "planner-2026-11-21.4/ast-only/validator-1"
+PLANNER_VERSION = "planner-2026-11-21.5/ast-only/validator-1"
 
 
 def sha256_hex(data: bytes) -> str:
@@ -635,8 +635,8 @@ def find_readme_path(paths) -> str | None:
 
 def build_teaching_excerpts(
     extraction: Extraction,
-    max_total_bytes: int = 180_000,
-    max_per_file_bytes: int = 6_000,
+    max_total_bytes: int = 240_000,
+    max_per_file_bytes: int = 32_000,
     max_readme_bytes: int = 12_000,
 ) -> dict[str, str]:
     """Build bounded client-uploaded excerpts for server-side LLM teaching (10.3 #6).

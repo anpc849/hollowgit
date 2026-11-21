@@ -637,9 +637,9 @@ def refresh_session_language(
         for rel_path in sorted(blobs):
             if rel_path in excerpts:
                 continue
-            snippet = blobs[rel_path][:6_000]
-            if used + len(snippet) > 180_000:
-                remaining = 180_000 - used
+            snippet = blobs[rel_path][:32_000]
+            if used + len(snippet) > 240_000:
+                remaining = 240_000 - used
                 if remaining < 256:
                     break
                 snippet = snippet[:remaining]
