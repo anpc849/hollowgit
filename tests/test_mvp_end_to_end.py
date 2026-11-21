@@ -1,0 +1,478 @@
+"""End-to-end automated tests for HollowGit MVP (core, server, client, workbench, bridge)."""
+
+from __future__ import annotations
+
+import copy
+import gzip
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from hollowgit.client.session import (
+    get_roadmap_state,
+    get_task_detail,
+    init_session,
+    run_session_milestone,
+    save_and_check_file,
+)
+from hollowgit.client.url_check import resolve_source, validate_github_url
+from hollowgit.core import manifest, milestones, parsers, plan, sample, validate
+from hollowgit.server.app import ServerConfig, create_http_server
+from hollowgit.workbench.app import create_workbench_server
+
+
+def _http_json(url: str, body: dict | None = None, *, use_gzip: bool = False) -> tuple[int, dict]:
+    data = None
+    headers = {"Accept": "application/json"}
+    method = "GET"
+    if body is not None:
+        method = "POST"
+        raw = json.dumps(body).encode("utf-8")
+        if use_gzip:
+            data = gzip.compress(raw)
+            headers["Content-Encoding"] = "gzip"
+        else:
+            data = raw
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read().decode("utf-8"))
+
+
+class CoreAndValidationTests(unittest.TestCase):
+    def test_ast_only_rejects_token_mode(self):
+        with self.assertRaises(ValueError):
+            parsers.compare_code("python", b"x = 1\n", b"x = 1\n", mode="token")
+
+    def test_hostile_manifest_rejections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = sample.build_sample_repo(tmp, "good")
+            ext = manifest.build_manifest(repo)
+            self.assertEqual(validate.validate_manifest(ext.manifest), [])
+
+            # Tampered hash
+            bad_hash = copy.deepcopy(ext.manifest)
+            bad_hash["manifest_hash"] = "sha256:" + "0" * 64
+            codes = {i.code for i in validate.validate_manifest(bad_hash)}
+            self.assertIn("E_HASH", codes)
+
+            # Path traversal
+            bad_path = copy.deepcopy(ext.manifest)
+            bad_path["files"][0]["path"] = "../etc/passwd"
+            bad_path["manifest_hash"] = manifest.manifest_hash(bad_path)
+            codes = {i.code for i in validate.validate_manifest(bad_path)}
+            self.assertIn("E_PATH", codes)
+
+            # Case collision
+            case_dup = copy.deepcopy(ext.manifest)
+            dup_entry = copy.deepcopy(case_dup["files"][0])
+            dup_entry["path"] = dup_entry["path"].upper()
+            case_dup["files"].append(dup_entry)
+            case_dup["manifest_hash"] = manifest.manifest_hash(case_dup)
+            codes = {i.code for i in validate.validate_manifest(case_dup)}
+            self.assertIn("E_PATH", codes)
+
+            # Authorable line cap violation
+            big_lines = copy.deepcopy(ext.manifest)
+            src_entry = next(f for f in big_lines["files"] if f["class"] == "source")
+            src_entry["lines"] = 300001
+            big_lines["manifest_hash"] = manifest.manifest_hash(big_lines)
+            codes = {i.code for i in validate.validate_manifest(big_lines)}
+            self.assertIn("E_CAP_LINES", codes)
+
+    def test_js_package_manager_priority_detection(self):
+        pkg = json.dumps({"scripts": {"test": "vitest run"}}).encode("utf-8")
+        # 1. Explicit packageManager wins over lockfile
+        pkg_explicit = json.dumps({"packageManager": "pnpm@9.0.0", "scripts": {"test": "vitest run"}}).encode("utf-8")
+        t1 = manifest._tooling({"package.json": pkg_explicit}, {"package.json", "yarn.lock"})
+        self.assertEqual(t1["test_commands"][0]["command"], "pnpm run test")
+        # 2. bun.lock wins when packageManager unset
+        t2 = manifest._tooling({"package.json": pkg}, {"package.json", "bun.lock"})
+        self.assertEqual(t2["test_commands"][0]["command"], "bun run test")
+        # 3. Default falls back to npm test
+        t3 = manifest._tooling({"package.json": pkg}, {"package.json"})
+        self.assertEqual(t3["test_commands"][0]["command"], "npm test")
+
+    def test_milestone_executor_gates_timeout_and_stream_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m_noisy = {
+                "id": "m1",
+                "commands": [{"kind": "test", "command": "python -c \"print('A' * 120000)\"", "cwd": ".", "timeout_s": 10}],
+            }
+            # Refuses server mode, missing consent, missing workspace trust
+            self.assertEqual(milestones.run_milestone(m_noisy, tmp, consent=True, workspace_trust=True, location="server").code, "server_refused")
+            self.assertEqual(milestones.run_milestone(m_noisy, tmp, consent=False, workspace_trust=True).code, "consent_required")
+            self.assertEqual(milestones.run_milestone(m_noisy, tmp, consent=True, workspace_trust=False).code, "workspace_trust_required")
+
+            # Runs with streaming byte cap
+            res = milestones.run_milestone(m_noisy, tmp, consent=True, workspace_trust=True)
+            self.assertTrue(res.ok)
+            self.assertTrue(res.truncated_output)
+            self.assertLessEqual(len(res.output_tail), milestones.TAIL_CHARS)
+
+            # Timeout kills hanging process group
+            m_hang = {
+                "id": "m2",
+                "commands": [{"kind": "test", "command": "python -c \"import time; time.sleep(30)\"", "cwd": ".", "timeout_s": 0.6}],
+            }
+            res_hang = milestones.run_milestone(m_hang, tmp, consent=True, workspace_trust=True)
+            self.assertFalse(res_hang.ok)
+            self.assertTrue(res_hang.timed_out)
+            self.assertEqual(res_hang.code, "timeout")
+
+    def test_url_validator(self):
+        spec = validate_github_url("https://github.com/octocat/Hello-World/")
+        self.assertEqual(spec.owner, "octocat")
+        self.assertEqual(spec.name, "Hello-World")
+        for bad in (
+            "http://github.com/a/b",
+            "https://user:token@github.com/a/b",
+            "https://github.com/a/b.git",
+            "https://gitlab.com/a/b",
+            "https://github.com/a/b/tree/main",
+        ):
+            with self.assertRaises(ValueError):
+                validate_github_url(bad)
+        self.assertEqual(resolve_source("sample:good").kind, "sample")
+
+
+class ServerMockIntegrationsTests(unittest.TestCase):
+    def test_github_layer3_verification_and_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = sample.build_sample_repo(tmp, "good")
+            ext = manifest.build_manifest(repo, repo_meta={
+                "host": "github.com", "owner": "acme", "name": "demo", "is_public": True,
+            })
+            tree_items = [
+                {"path": f["path"], "type": "blob", "sha": f["blob_oid"]}
+                for f in ext.manifest["files"]
+            ]
+            seen_if_none_match = []
+
+            class MockGitHub(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_GET(self):
+                    inm = self.headers.get("If-None-Match")
+                    if inm:
+                        seen_if_none_match.append(inm)
+                        self.send_response(304)
+                        self.end_headers()
+                        return
+                    payload = json.dumps({"sha": ext.head_sha, "truncated": False, "tree": tree_items}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("ETag", '"etag-v1"')
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            gh = HTTPServer(("127.0.0.1", 0), MockGitHub)
+            gh_thread = threading.Thread(target=gh.serve_forever, daemon=True)
+            gh_thread.start()
+            gh_base = f"http://127.0.0.1:{gh.server_address[1]}"
+
+            cfg = ServerConfig(
+                host="127.0.0.1", port=0,
+                cache_path=os.path.join(tmp, "cache.sqlite3"),
+                verify_github=True, github_api_base=gh_base,
+            )
+            httpd, service = create_http_server(cfg)
+            srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            srv_thread.start()
+            srv_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+            try:
+                status, res = _http_json(srv_url + "/v1/plans", {"manifest": ext.manifest}, use_gzip=True)
+                self.assertEqual(status, 200)
+                self.assertEqual(res["plan"]["history_trust"], "verified")
+                self.assertFalse(res["cached"])
+
+                # Second request hits ETag 304 and SQLite plan cache
+                status2, res2 = _http_json(srv_url + "/v1/plans", {"manifest": ext.manifest}, use_gzip=True)
+                self.assertEqual(status2, 200)
+                self.assertTrue(res2["cached"])
+                self.assertEqual(seen_if_none_match, ['"etag-v1"'])
+
+                # Tampered blob_oid rejected with 422 E_GITHUB_MISMATCH
+                tampered = copy.deepcopy(ext.manifest)
+                tampered["files"][0]["blob_oid"] = "deadbeef" * 5
+                tampered["manifest_hash"] = manifest.manifest_hash(tampered)
+                status3, res3 = _http_json(srv_url + "/v1/plans", {"manifest": tampered})
+                self.assertEqual(status3, 422)
+                self.assertEqual(res3["error"], "E_GITHUB_MISMATCH")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                service.close()
+                gh.shutdown()
+                gh.server_close()
+
+    def test_openrouter_llm_enrichment_repair_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = sample.build_sample_repo(tmp, "good")
+            ext = manifest.build_manifest(repo)
+            excerpts = manifest.build_teaching_excerpts(ext)
+            mode = {"behavior": "repair_then_ok", "calls": 0}
+
+            class MockOpenRouter(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    user_msg = json.loads(req_body["messages"][1]["content"])
+                    mode["calls"] += 1
+
+                    if mode["behavior"] == "fail":
+                        self.send_response(500)
+                        self.end_headers()
+                        return
+
+                    if mode["behavior"] == "repair_then_ok" and mode["calls"] == 1:
+                        content = "NOT VALID JSON {"
+                    elif "phases" in user_msg:
+                        content = json.dumps({
+                            "phases": [
+                                {"id": p["id"], "name": p["default_name"] + " (LLM)", "summary": "Custom summary"}
+                                for p in user_msg["phases"]
+                            ]
+                        })
+                    elif "repair" in user_msg:
+                        content = json.dumps({
+                            "phases": [{"id": "p0", "name": "Project Setup", "summary": "Init packaging"}]
+                        })
+                    else:
+                        content = json.dumps({
+                            "tasks": [
+                                {
+                                    "id": t["id"],
+                                    "title": f"Build {t['path']} <script>alert(1)</script>",
+                                    "goal": f"Learn how {t['path']} works.",
+                                    "why_here": "Dependencies are now in place.",
+                                    "walkthrough": [{
+                                        "path": t["path"],
+                                        "start_line": t["start_line"],
+                                        "end_line": t["end_line"],
+                                        "text": "Clean walkthrough note.",
+                                    }],
+                                    "senior_tradeoffs": ["Keep modules decoupled."],
+                                }
+                                for t in user_msg.get("tasks", [])
+                            ]
+                        })
+
+                    reply = json.dumps({
+                        "choices": [{"message": {"content": content}}],
+                        "usage": {"prompt_tokens": 120, "completion_tokens": 60},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+
+            llm_srv = HTTPServer(("127.0.0.1", 0), MockOpenRouter)
+            threading.Thread(target=llm_srv.serve_forever, daemon=True).start()
+            llm_url = f"http://127.0.0.1:{llm_srv.server_address[1]}/chat/completions"
+
+            cfg = ServerConfig(
+                host="127.0.0.1", port=0,
+                cache_path=os.path.join(tmp, "cache.sqlite3"),
+                openrouter_api_key="test-mock-key",
+                openrouter_url=llm_url,
+            )
+            httpd, service = create_http_server(cfg)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            srv_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+            try:
+                status, res = _http_json(srv_url + "/v1/plans", {
+                    "manifest": ext.manifest, "excerpts": excerpts,
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(res["plan"]["teaching_status"], "enriched")
+                self.assertGreaterEqual(res["llm_stats"]["repairs"], 1)
+                # XSS script tag was stripped from LLM output
+                for task in res["plan"]["tasks"]:
+                    self.assertNotIn("<script>", task["title"])
+                self.assertEqual(validate.validate_plan(res["plan"], ext.manifest), [])
+
+                # Now simulate OpenRouter outage -> degrades cleanly, never fails plan!
+                mode["behavior"] = "fail"
+                status2, res2 = _http_json(srv_url + "/v1/plans", {
+                    "manifest": ext.manifest,
+                    "options": {"force_refresh": True},
+                })
+                self.assertEqual(status2, 200)
+                self.assertEqual(res2["plan"]["teaching_status"], "degraded")
+                self.assertEqual(validate.validate_plan(res2["plan"], ext.manifest), [])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                service.close()
+                llm_srv.shutdown()
+                llm_srv.server_close()
+
+
+class FullClientServerAndWorkbenchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        cfg = ServerConfig(
+            host="127.0.0.1", port=0,
+            cache_path=os.path.join(self.tmp.name, "cache.sqlite3"),
+        )
+        self.api_httpd, self.api_service = create_http_server(cfg)
+        threading.Thread(target=self.api_httpd.serve_forever, daemon=True).start()
+        self.server_url = f"http://127.0.0.1:{self.api_httpd.server_address[1]}"
+
+        self.wb_httpd, self.wb_state = create_workbench_server(
+            host="127.0.0.1", port=0,
+            server_url=self.server_url,
+            storage_dir=os.path.join(self.tmp.name, "storage"),
+            repo_root=os.getcwd(),
+        )
+        threading.Thread(target=self.wb_httpd.serve_forever, daemon=True).start()
+        self.wb_url = f"http://127.0.0.1:{self.wb_httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.wb_httpd.shutdown()
+        self.wb_httpd.server_close()
+        self.api_httpd.shutdown()
+        self.api_httpd.server_close()
+        self.api_service.close()
+        self.tmp.cleanup()
+
+    def test_full_learning_loop_directives_milestones_and_regression_relock(self):
+        ws = os.path.join(self.tmp.name, "learner-good")
+        storage = os.path.join(self.tmp.name, "storage-direct")
+        roadmap = init_session("sample:good", ws, self.server_url, storage_dir=storage)
+        self.assertEqual(roadmap["progress"]["total"], 7)
+        self.assertEqual(len(roadmap["milestones"]), 1)
+        # README.md was materialized with hash check
+        self.assertTrue(os.path.exists(os.path.join(ws, "README.md")))
+
+        # Complete every task in plan order
+        for task_summary in roadmap["tasks"]:
+            tid = task_summary["id"]
+            detail = get_task_detail(ws, tid)
+            path = detail["task"]["target"]["files"][0]["path"]
+            expected = detail["expected_prefix"]
+
+            if path == "sampletool/util.py":
+                # 1. Removing directive comment MUST fail with DIRECTIVE_MISMATCH
+                no_dir = expected.replace("# noqa: E501\n", "")
+                bad_res = save_and_check_file(ws, path, content=no_dir, task_id=tid)
+                self.assertFalse(bad_res["ok"])
+                self.assertTrue(any(c.get("code") == "DIRECTIVE_MISMATCH" for c in bad_res["checks"]))
+
+                # 2. Adding ordinary comment + trailing comma + CRLF MUST pass!
+                equiv = expected.replace("def add(left, right):", "def add(left, right,):  # my note").replace("\n", "\r\n")
+                ok_res = save_and_check_file(ws, path, content=equiv, task_id=tid)
+                self.assertTrue(ok_res["ok"], f"expected AST+directive pass: {ok_res}")
+                self.assertTrue(ok_res["task_passed"])
+                continue
+
+            if task_summary["tier"] == "milestone":
+                # Wrong code blocks milestone execution
+                wrong = save_and_check_file(ws, path, content="x = 1\n", task_id=tid)
+                self.assertFalse(wrong["ok"])
+                refused_code = run_session_milestone(ws, tid, consent=True, workspace_trust=True)
+                self.assertEqual(refused_code["code"], "code_check_failed")
+
+                # Valid code -> milestone_ready, NOT passed until tests approved & run
+                ok_code = save_and_check_file(ws, path, content=expected, task_id=tid)
+                self.assertTrue(ok_code["milestone_ready"])
+                self.assertFalse(ok_code["task_passed"])
+
+                # Refuses without consent / trust
+                no_consent = run_session_milestone(ws, tid, consent=False, workspace_trust=True)
+                self.assertEqual(no_consent["code"], "consent_required")
+                no_trust = run_session_milestone(ws, tid, consent=True, workspace_trust=False)
+                self.assertEqual(no_trust["code"], "workspace_trust_required")
+
+                # Passes with consent + trust
+                mile_res = run_session_milestone(ws, tid, consent=True, workspace_trust=True)
+                self.assertTrue(mile_res["ok"], f"milestone failed: {mile_res}")
+                self.assertEqual(mile_res["code"], "passed")
+            else:
+                res = save_and_check_file(ws, path, content=expected, task_id=tid)
+                self.assertTrue(res["ok"], f"task {path} failed: {res}")
+                self.assertTrue(res["task_passed"])
+
+        final = get_roadmap_state(ws)
+        self.assertTrue(final["progress"]["complete"])
+        self.assertEqual(final["progress"]["passed"], 7)
+
+        # Regression re-locking (spec 1.3 #10): break sampletool/core.py -> relocks cli.py & test_core.py!
+        core_task = next(t for t in final["tasks"] if t["path"] == "sampletool/core.py")
+        regr = save_and_check_file(ws, "sampletool/core.py", content="def broken():\n    pass\n")
+        self.assertIn(core_task["id"], regr["regressed"])
+        self.assertGreaterEqual(len(regr["relocked"]), 1)
+        self.assertFalse(regr["roadmap"]["progress"]["complete"])
+
+        # Test client bridge CLI (used by VS Code extension)
+        proc = subprocess.run(
+            [sys.executable, "-m", "hollowgit.client.bridge", "roadmap", "--workspace", ws],
+            capture_output=True, text=True, check=True,
+        )
+        bridge_out = json.loads(proc.stdout)
+        self.assertTrue(bridge_out["ok"])
+        self.assertEqual(bridge_out["roadmap"]["progress"]["total"], 7)
+
+    def test_workbench_http_api_and_static_assets(self):
+        with urllib.request.urlopen(self.wb_url + "/") as resp:
+            html = resp.read().decode("utf-8")
+            self.assertIn("HollowGit MVP", html)
+        with urllib.request.urlopen(self.wb_url + "/app.js") as resp:
+            self.assertIn("saveAndCheck", resp.read().decode("utf-8"))
+
+        status, info = _http_json(self.wb_url + "/api/info")
+        self.assertEqual(status, 200)
+        self.assertTrue(info["server_health"]["ok"])
+
+        status, init_res = _http_json(self.wb_url + "/api/session/init", {"source": "sample:notests"})
+        self.assertEqual(status, 200)
+        self.assertTrue(init_res["ok"])
+        self.assertEqual(init_res["roadmap"]["progress"]["total"], 5)
+
+        first_id = init_res["roadmap"]["progress"]["active_task_id"]
+        status, detail_res = _http_json(f"{self.wb_url}/api/session/task?id={first_id}")
+        self.assertEqual(status, 200)
+        path = detail_res["detail"]["task"]["target"]["files"][0]["path"]
+        expected = detail_res["detail"]["expected_prefix"]
+
+        status, save_res = _http_json(self.wb_url + "/api/session/save", {
+            "path": path, "content": expected, "task_id": first_id,
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(save_res["task_passed"])
+        self.assertEqual(save_res["roadmap"]["progress"]["passed"], 1)
+
+    def test_pocketflow_multi_slice_over_http(self):
+        pf_repo = os.path.join(os.getcwd(), "repo_reference", "PocketFlow-Tutorial-Codebase-Knowledge")
+        if not os.path.isdir(pf_repo):
+            self.skipTest("PocketFlow reference repo not present")
+        ws = os.path.join(self.tmp.name, "learner-pf")
+        storage = os.path.join(self.tmp.name, "storage-pf")
+        roadmap = init_session(pf_repo, ws, self.server_url, storage_dir=storage)
+        # nodes.py is split into multiple slices, all hydrated & verified over real HTTP!
+        nodes_tasks = [t for t in roadmap["tasks"] if t["path"] == "nodes.py"]
+        self.assertGreaterEqual(len(nodes_tasks), 4)
+        self.assertEqual(roadmap["repo"]["owner"], "The-Pocket")
+
+
+if __name__ == "__main__":
+    unittest.main()
