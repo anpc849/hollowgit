@@ -604,3 +604,102 @@ test("Workspace settings isolate Python interpreter + Copilot, and empty file sh
     fs.rmSync(ws, { recursive: true, force: true });
   }
 });
+
+test("Passing a task auto-opens next task file and shows passed-file CodeLens banner", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-next-"));
+  try {
+    fs.writeFileSync(path.join(ws, "spinner.py"), "pass\n", "utf8");
+    const openedDocs = [];
+    const vscode = makeMockVscode();
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: ws } }];
+    vscode.workspace.openTextDocument = async (uri) => makeMockDocument(uri.fsPath, [""]);
+    vscode.window.showTextDocument = async (doc) => {
+      openedDocs.push(doc.uri.fsPath);
+      const ed = {
+        document: doc,
+        selection: { active: new vscode.Position(0, 0) },
+        setDecorations() {},
+      };
+      vscode.window.activeTextEditor = ed;
+      return ed;
+    };
+
+    const roadmapBefore = {
+      repo: { owner: "acme", name: "mini-agi", head_sha: "f012aa4" },
+      history_trust: "verified",
+      teaching_status: "enriched",
+      session: { repo_env: { kind: "none", ready: true } },
+      phases: [{ id: "p0", order: 1, name: "Core", summary: "" }],
+      tasks: [
+        { id: "t_1", order: 1, title: "Spinner", path: "spinner.py", start_line: 1, end_line: 5, status: "unlocked", tier: "standard", phase: { id: "p0", name: "Core" } },
+        { id: "t_2", order: 2, title: "Exceptions", path: "exceptions.py", start_line: 1, end_line: 10, status: "locked", tier: "standard", phase: { id: "p0", name: "Core" } },
+      ],
+      provisioning: [],
+      progress: { passed: 0, total: 2, percent: 0, active_task_id: "t_1", complete: false },
+    };
+    const roadmapAfter = {
+      ...roadmapBefore,
+      tasks: [
+        { ...roadmapBefore.tasks[0], status: "passed" },
+        { ...roadmapBefore.tasks[1], status: "unlocked" },
+      ],
+      progress: { passed: 1, total: 2, percent: 50, active_task_id: "t_2", complete: false },
+    };
+    const details = {
+      t_1: {
+        task: { id: "t_1", order: 1, title: "Spinner", phase: { id: "p0", name: "Core" }, target: { files: [{ path: "spinner.py", mode: "create", source_ref: { start_line: 1, end_line: 5 } }] }, teaching: { goal: "", why_here: "", history_note: "" }, pass: { tier: "standard", checks: [] } },
+        status: "unlocked", expected_prefix: "pass\n", directives: [], last_checks: [],
+      },
+      t_2: {
+        task: { id: "t_2", order: 2, title: "Exceptions", phase: { id: "p0", name: "Core" }, target: { files: [{ path: "exceptions.py", mode: "create", source_ref: { start_line: 1, end_line: 10 } }] }, teaching: { goal: "", why_here: "", history_note: "" }, pass: { tier: "standard", checks: [] } },
+        status: "unlocked", expected_prefix: "class Err(Exception):\n    pass\n", directives: [], last_checks: [],
+      },
+    };
+
+    const ctrl = createController(vscode, null, {
+      preflightRunner: readyPreflight,
+      bridge: {
+        async getRoadmap() { return { ok: true, roadmap: roadmapBefore }; },
+        async getTaskDetail(_ws, tid) { return { ok: true, detail: details[tid || "t_1"] }; },
+        async onSave() {
+          return {
+            ok: true,
+            task_id: "t_1",
+            task_passed: true,
+            checks: [{ type: "ast_match", ok: true, detail: "AST match" }],
+            regressed: [],
+            relocked: [],
+            roadmap: roadmapAfter,
+          };
+        },
+      },
+    });
+    await ctrl.refreshRoadmap();
+
+    // 1. Default autoOpenNextTask=true -> passing spinner.py automatically opens exceptions.py!
+    await ctrl.handleDocumentSaved({ uri: { fsPath: path.join(ws, "spinner.py") } });
+    assert.equal(openedDocs.length, 1);
+    assert.equal(openedDocs[0], path.join(ws, "exceptions.py"));
+    assert.ok(fs.existsSync(path.join(ws, "exceptions.py")));
+    assert.ok(vscode.messages.info.some((m) => m.includes("Opened #2: exceptions.py")));
+
+    // 2. Viewing the old passed spinner.py displays a CodeLens banner to jump back to active exceptions.py
+    const passedDoc = makeMockDocument(path.join(ws, "spinner.py"), ["pass"]);
+    const passedLenses = ctrl.codeLensProvider.provideCodeLenses(passedDoc);
+    assert.equal(passedLenses.length, 2);
+    assert.ok(passedLenses[0].command.title.includes("Passed"));
+    assert.ok(passedLenses[1].command.title.includes("Open Active Task #2: exceptions.py"));
+    assert.equal(passedLenses[1].command.command, "hollowgit.openTaskFile");
+
+    // 3. When autoOpenNextTask=false -> does NOT auto-open, shows actionable notification instead
+    await ctrl.setAutoOpenNextTask(false);
+    openedDocs.length = 0;
+    await ctrl.handleDocumentSaved({ uri: { fsPath: path.join(ws, "spinner.py") } });
+    assert.equal(openedDocs.length, 0);
+    assert.ok(vscode.messages.info.some((m) => m.includes("Next task: #2 (exceptions.py)")));
+
+    ctrl.ghostController.dispose();
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});

@@ -43,6 +43,7 @@ function createController(vscode, context, overrides = {}) {
   const codeLensProvider = new HollowGitCodeLensProvider(vscode, () => ({
     workspaceRoot: workspaceRoot(),
     activeDetail,
+    roadmap: lastRoadmap,
     ghostMode: ghostController.getMode(),
   }));
   const outputChannel = vscode.window.createOutputChannel
@@ -79,6 +80,7 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "setLanguageLlm") await setLanguageLlm(msg.value);
       else if (msg.type === "setGhostTextMode") await setGhostTextMode(msg.value);
       else if (msg.type === "setGhostTextLines") await setGhostTextLines(msg.value);
+      else if (msg.type === "setAutoOpenNextTask") await setAutoOpenNextTask(msg.value);
       else if (msg.type === "applyLanguageToRepo") await applyLanguageToRepo();
     } catch (err) {
       vscode.window.showErrorMessage(`HollowGit: ${err && err.message ? err.message : String(err)}`);
@@ -102,6 +104,7 @@ function createController(vscode, context, overrides = {}) {
   }
 
   function syncSidebar(extra = {}) {
+    const conf = vscode.workspace.getConfiguration("hollowgit");
     sidebarProvider.update({
       roadmap: lastRoadmap,
       detail: activeDetail,
@@ -109,6 +112,7 @@ function createController(vscode, context, overrides = {}) {
       projects: discoverProjects(workspaceRoot()),
       ghostMode: ghostController.getMode(),
       ghostLines: ghostController.getMaxLines(),
+      autoOpenNextTask: conf.get("autoOpenNextTask", true),
       languageLlm: currentLanguageLlm(),
       settingsOpen,
       ...extra,
@@ -156,6 +160,16 @@ function createController(vscode, context, overrides = {}) {
     }
     syncSidebar();
     return parsed;
+  }
+
+  async function setAutoOpenNextTask(val) {
+    const enabled = val === true || val === "true";
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    if (typeof conf.update === "function") {
+      await conf.update("autoOpenNextTask", enabled, true);
+    }
+    syncSidebar();
+    return enabled;
   }
 
   async function applyLanguageToRepo() {
@@ -644,6 +658,100 @@ function createController(vscode, context, overrides = {}) {
     return next;
   }
 
+  async function openRelativeFileInEditor(relPath) {
+    const ws = workspaceRoot();
+    if (!ws || !relPath) return null;
+    const fullPath = path.join(ws, ...relPath.split("/"));
+    if (!fs.existsSync(fullPath)) return null;
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(fullPath));
+    return vscode.window.showTextDocument(doc, {
+      viewColumn: vscode.ViewColumn.One,
+      preview: false,
+    });
+  }
+
+  async function advanceAfterTaskPass(passedTaskId, passedPath, roadmap) {
+    if (!roadmap || !roadmap.progress) return;
+    const tasks = roadmap.tasks || [];
+    const passedTask = tasks.find((t) => t.id === passedTaskId);
+    const passedLabel = passedTask ? `#${passedTask.order} (${passedTask.path})` : (passedPath || "task");
+    const nextId = roadmap.progress.active_task_id;
+    const nextTask = tasks.find((t) => t.id === nextId);
+
+    if (roadmap.progress.complete) {
+      currentTaskId = nextId || passedTaskId;
+      if (currentTaskId) {
+        await selectTask(currentTaskId, false);
+      } else {
+        syncSidebar();
+      }
+      const repoLabel = roadmap.repo ? `${roadmap.repo.owner}/${roadmap.repo.name}` : "repository";
+      vscode.window.showInformationMessage(
+        `HollowGit: Completed all ${roadmap.progress.total} tasks in ${repoLabel}!`,
+      );
+      return;
+    }
+
+    if (!nextTask || nextTask.id === passedTaskId) {
+      if (currentTaskId) await selectTask(currentTaskId, false);
+      else syncSidebar();
+      return;
+    }
+
+    currentTaskId = nextTask.id;
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const autoOpen = conf.get("autoOpenNextTask", true);
+    const sameFile = Boolean(passedPath && nextTask.path === passedPath);
+
+    if (sameFile) {
+      await selectTask(nextTask.id, false);
+      const activeEd = vscode.window.activeTextEditor;
+      if (activeEd) {
+        ghostController.refreshDecorations(activeEd);
+        ghostController.scheduleInlineTrigger(activeEd, 120);
+      }
+      vscode.window.showInformationMessage(
+        `HollowGit: Passed ${passedLabel} → Continuing in ${nextTask.path} (Task #${nextTask.order}: L${nextTask.start_line}-${nextTask.end_line}).`,
+      );
+      return;
+    }
+
+    if (autoOpen && vscode.workspace.openTextDocument && vscode.window.showTextDocument) {
+      await openTaskFile(nextTask.id);
+      const backBtn = passedPath ? `Back to ${passedPath}` : null;
+      const promise = backBtn
+        ? vscode.window.showInformationMessage(
+            `HollowGit: Passed ${passedLabel} → Opened #${nextTask.order}: ${nextTask.path}`,
+            backBtn,
+          )
+        : vscode.window.showInformationMessage(
+            `HollowGit: Passed ${passedLabel} → Opened #${nextTask.order}: ${nextTask.path}`,
+          );
+      if (promise && typeof promise.then === "function" && backBtn) {
+        promise.then((picked) => {
+          if (picked === backBtn) {
+            openRelativeFileInEditor(passedPath).catch(() => {});
+          }
+        }, () => {});
+      }
+      return;
+    }
+
+    await selectTask(nextTask.id, false);
+    const openBtn = `Open ${nextTask.path} →`;
+    const promise = vscode.window.showInformationMessage(
+      `HollowGit: Passed ${passedLabel}! Next task: #${nextTask.order} (${nextTask.path})`,
+      openBtn,
+    );
+    if (promise && typeof promise.then === "function") {
+      promise.then((picked) => {
+        if (picked === openBtn) {
+          openTaskFile(nextTask.id).catch(() => {});
+        }
+      }, () => {});
+    }
+  }
+
   async function handleDocumentSaved(doc) {
     const ws = workspaceRoot();
     if (!ws || !doc || !doc.uri) return null;
@@ -661,8 +769,8 @@ function createController(vscode, context, overrides = {}) {
           `HollowGit: edit regressed ${res.regressed.join(", ")}; relocked ${res.relocked.length} dependent task(s).`,
         );
       } else if (res.task_passed) {
-        vscode.window.showInformationMessage("HollowGit: task passed! Next task unlocked.");
-        currentTaskId = res.roadmap.progress.active_task_id;
+        await advanceAfterTaskPass(res.task_id, rel, res.roadmap);
+        return res;
       } else if (res.milestone_ready) {
         vscode.window.showInformationMessage(
           `HollowGit: AST checks passed for ${rel}. Run milestone tests when ready.`,
@@ -722,7 +830,12 @@ function createController(vscode, context, overrides = {}) {
         outputChannel.show(true);
       }
       if (res.ok) {
+        const passedPath = detail.task.target.files[0].path;
         vscode.window.showInformationMessage(`HollowGit milestone ${milestone.id} PASSED!`);
+        if (res.roadmap) {
+          await advanceAfterTaskPass(tid, passedPath, res.roadmap);
+          return res;
+        }
       } else if (res.code === "code_check_failed") {
         const targetPath = detail.task.target.files[0].path;
         vscode.window.showWarningMessage(
@@ -748,7 +861,8 @@ function createController(vscode, context, overrides = {}) {
     if (res.roadmap) lastRoadmap = res.roadmap;
     diagnostics.updateForFile(ws, relPath, res.checks || [], detailRes.detail.directives || []);
     if (res.task_passed) {
-      currentTaskId = res.roadmap.progress.active_task_id;
+      await advanceAfterTaskPass(currentTaskId, relPath, res.roadmap);
+      return res;
     }
     await selectTask(currentTaskId, false);
     return res;
@@ -775,6 +889,8 @@ function createController(vscode, context, overrides = {}) {
     toggleSettings,
     setLanguageLlm,
     setGhostTextMode,
+    setGhostTextLines,
+    setAutoOpenNextTask,
     applyLanguageToRepo,
     openRepo,
     switchProject,

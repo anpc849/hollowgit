@@ -189,6 +189,11 @@
           "default": true,
           "description": "Automatically open the isolated repo terminal (.hollowgit/venv activated) when a HollowGit repo session opens."
         },
+        "hollowgit.autoOpenNextTask": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically open the next task's file in the editor when you pass a task."
+        },
         "hollowgit.ghostTextMode": {
           "type": "string",
           "enum": [

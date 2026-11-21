@@ -28,44 +28,72 @@ class HollowGitCodeLensProvider {
   }
 
   provideCodeLenses(document) {
-    const { workspaceRoot, activeDetail, ghostMode } = this.getState();
-    if (!workspaceRoot || !activeDetail || !activeDetail.task || !document || !document.uri) {
+    const { workspaceRoot, activeDetail, roadmap, ghostMode } = this.getState();
+    if (!workspaceRoot || !document || !document.uri) {
       return [];
     }
-    const tf = activeDetail.task.target && activeDetail.task.target.files && activeDetail.task.target.files[0];
-    if (!tf) return [];
-    const expectedPath = path.join(workspaceRoot, ...tf.path.split("/"));
-    if (path.resolve(document.uri.fsPath) !== path.resolve(expectedPath)) {
-      return [];
-    }
-
     const topRange = new this.vscode.Range(
       new this.vscode.Position(0, 0),
       new this.vscode.Position(0, 0),
     );
-    const task = activeDetail.task;
-    const lenses = [
-      new this.vscode.CodeLens(topRange, {
-        title: `$(book) HollowGit #${task.order}: ${task.title} [${activeDetail.status}]`,
-        command: "hollowgit.focusPanel",
-      }),
-      new this.vscode.CodeLens(topRange, {
-        title: `$(sparkle) Ghost: ${ghostMode}`,
-        command: "hollowgit.toggleGhostText",
-      }),
-      new this.vscode.CodeLens(topRange, {
-        title: "$(check) Check Now",
-        command: "hollowgit.checkCurrentTask",
-      }),
-    ];
-    if (activeDetail.milestone) {
-      lenses.push(new this.vscode.CodeLens(topRange, {
-        title: `$(beaker) Run Milestone ${activeDetail.milestone.id}`,
-        command: "hollowgit.runMilestone",
-        arguments: [task.id],
-      }));
+    const docResolved = path.resolve(document.uri.fsPath);
+
+    const tf = activeDetail && activeDetail.task && activeDetail.task.target && activeDetail.task.target.files
+      ? activeDetail.task.target.files[0]
+      : null;
+    if (tf) {
+      const expectedPath = path.join(workspaceRoot, ...tf.path.split("/"));
+      if (docResolved === path.resolve(expectedPath)) {
+        const task = activeDetail.task;
+        const lenses = [
+          new this.vscode.CodeLens(topRange, {
+            title: `$(book) HollowGit #${task.order}: ${task.title} [${activeDetail.status}]`,
+            command: "hollowgit.focusPanel",
+          }),
+          new this.vscode.CodeLens(topRange, {
+            title: `$(sparkle) Ghost: ${ghostMode}`,
+            command: "hollowgit.toggleGhostText",
+          }),
+          new this.vscode.CodeLens(topRange, {
+            title: "$(check) Check Now",
+            command: "hollowgit.checkCurrentTask",
+          }),
+        ];
+        if (activeDetail.milestone) {
+          lenses.push(new this.vscode.CodeLens(topRange, {
+            title: `$(beaker) Run Milestone ${activeDetail.milestone.id}`,
+            command: "hollowgit.runMilestone",
+            arguments: [task.id],
+          }));
+        }
+        return lenses;
+      }
     }
-    return lenses;
+
+    // If the learner is viewing an older passed task's file while another task is active,
+    // display a clear CodeLens banner so they don't accidentally keep editing the finished file.
+    if (roadmap && Array.isArray(roadmap.tasks) && activeDetail && activeDetail.task) {
+      const passedHere = roadmap.tasks.find(
+        (t) => t.status === "passed" && path.resolve(path.join(workspaceRoot, ...t.path.split("/"))) === docResolved,
+      );
+      const activeTask = activeDetail.task;
+      const activePath = tf ? tf.path : "";
+      if (passedHere && activePath && activeDetail.status !== "passed") {
+        return [
+          new this.vscode.CodeLens(topRange, {
+            title: `$(pass-filled) HollowGit #${passedHere.order} Passed (${passedHere.path})`,
+            command: "hollowgit.focusPanel",
+          }),
+          new this.vscode.CodeLens(topRange, {
+            title: `$(arrow-right) Open Active Task #${activeTask.order}: ${activePath}`,
+            command: "hollowgit.openTaskFile",
+            arguments: [activeTask.id],
+          }),
+        ];
+      }
+    }
+
+    return [];
   }
 }
 
