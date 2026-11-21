@@ -1160,15 +1160,14 @@ assert sha256(prefix) == expected_prefix_sha256
 
 - `tier:"task"` is the default and means code match only. `tier:"milestone"`
   adds the referenced milestone command after the code-match checks pass.
-- `ast_match.mode` is `"ast"` (AST + closure, default) or `"token"` (token stream).
-  Both compare the same normalised content; the mode is recorded so a plan is
-  reproducible. A malformed file is a code mismatch, not a separate syntax error.
+- `ast_match.mode` is `"ast"` (AST + closure; token mode was dropped by human decision
+  as slower and redundant). A malformed file is a code mismatch, not a separate syntax error.
 - A milestone task also carries an `exec` check `{type:"exec", milestone_id}`. The
   check is deferred to the milestone executor; a task runner without an executor
   fails it rather than silently skipping it. The executor requires explicit consent
   and workspace trust, runs only in the learner workspace, and refuses server mode
   (8.4).
-- Check types: `ast_match` (with `mode:"ast"|"token"`), `directive_match`
+- Check types: `ast_match` (`mode:"ast"`), `directive_match`
   (Python/JS/TS/TSX source when the prefix contains a directive), `text_match`
   (config/docs/HTML), `json_value` (JSON config), `file_exists`, `file_sha256`,
   `exec` (milestone only).
@@ -2069,6 +2068,11 @@ The human accepted the recommendations for all seven items:
    code-before-exec ordering, failure locking, timeout cleanup, no-tests fallback,
    consent/trust/server refusal and workspace provenance (8.5). npm/bun execution,
    a real sandbox and network isolation remain unverified.
+5. **AST-only code matching (decided 2026-11-21):** token mode was dropped because it
+   was slower (~1.5x) and redundant with AST+closure. The MVP (`hollowgit/`) enforces
+   `mode:"ast"` only, with token-position directive anchors and fixed JS/TS string
+   escape and empty-comment-block canonicalisation (0 false accepts / 0 false rejects
+   on the 18,282-mutation independent AST oracle).
 
 ---
 
