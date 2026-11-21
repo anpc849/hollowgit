@@ -136,6 +136,8 @@ class GhostTextController {
     this.getWorkspaceRoot = getWorkspaceRoot;
     this.activeTarget = null; // { relPath, taskId, expectedPrefix, status }
     this.targetsByPath = new Map();
+    this.lastInlineKey = null;
+    this._triggerTimer = null;
 
     this.overlayDecoration = vscode.window.createTextEditorDecorationType({
       after: {
@@ -215,6 +217,36 @@ class GhostTextController {
     return lines;
   }
 
+  _posKey(document, pos) {
+    const fsPath = document && document.uri ? document.uri.fsPath : "";
+    const ver = document && typeof document.version === "number" ? document.version : 0;
+    return `${fsPath}:${ver}:${pos.line}:${pos.character}`;
+  }
+
+  scheduleInlineTrigger(editor, delayMs = 120) {
+    if (this._triggerTimer) {
+      clearTimeout(this._triggerTimer);
+      this._triggerTimer = null;
+    }
+    if (this.getMode() !== "inline" || !editor || !editor.document) return;
+    if (!this.vscode.commands || typeof this.vscode.commands.executeCommand !== "function") return;
+    const target = this._targetForDocument(editor.document);
+    if (!target || target.status === "passed") return;
+
+    this._triggerTimer = setTimeout(() => {
+      this._triggerTimer = null;
+      if (this.getMode() !== "inline") return;
+      const active = this.vscode.window.activeTextEditor;
+      if (!active || active.document !== editor.document) return;
+      Promise.resolve(
+        this.vscode.commands.executeCommand("editor.action.inlineSuggest.trigger"),
+      ).catch(() => {});
+    }, delayMs);
+    if (typeof this._triggerTimer.unref === "function") {
+      this._triggerTimer.unref();
+    }
+  }
+
   provideInlineCompletionItems(document, position) {
     if (this.getMode() !== "inline") return [];
     const target = this._targetForDocument(document);
@@ -228,6 +260,11 @@ class GhostTextController {
     );
     if (!suggestion || suggestion.kind !== "inline" || !suggestion.text) {
       return [];
+    }
+    this.lastInlineKey = this._posKey(document, position);
+    const active = this.vscode.window.activeTextEditor;
+    if (active && active.document === document && typeof active.setDecorations === "function") {
+      active.setDecorations(this.overlayDecoration, []);
     }
     const range = new this.vscode.Range(position, position);
     return [new this.vscode.InlineCompletionItem(suggestion.text, range)];
@@ -260,7 +297,8 @@ class GhostTextController {
       return;
     }
 
-    const lineLen = editor.document.lineAt(pos.line).text.length;
+    const currentLineText = editor.document.lineAt(pos.line).text;
+    const lineLen = currentLineText.length;
     const endPos = new this.vscode.Position(pos.line, lineLen);
     const range = new this.vscode.Range(endPos, endPos);
 
@@ -273,8 +311,27 @@ class GhostTextController {
       return;
     }
 
-    // In "inline" mode, native InlineCompletionItemProvider handles prefix matches;
-    // use hintDecoration only when the learner's current line diverges from target.
+    // In "inline" mode, VS Code's native InlineCompletionItemProvider does not auto-trigger
+    // on a freshly opened empty file or blank line until the user types a character.
+    // Paint an immediate single-line ghost decoration on empty lines until native inlineSuggest
+    // serves this exact (doc, version, pos), at which point provideInlineCompletionItems clears it.
+    if (mode === "inline" && suggestion.kind === "inline") {
+      const lineIsEmpty = currentLineText.trim() === "";
+      const posKey = this._posKey(editor.document, pos);
+      if (lineIsEmpty && this.lastInlineKey !== posKey) {
+        const firstLine = suggestion.text.split("\n")[0];
+        editor.setDecorations(this.overlayDecoration, firstLine
+          ? [{ range, renderOptions: { after: { contentText: firstLine } } }]
+          : []);
+        editor.setDecorations(this.hintDecoration, []);
+        return;
+      }
+      editor.setDecorations(this.overlayDecoration, []);
+      editor.setDecorations(this.hintDecoration, []);
+      return;
+    }
+
+    // Use hintDecoration when the learner's current line diverges from target.
     editor.setDecorations(this.overlayDecoration, []);
     if (suggestion.kind === "hint" && suggestion.targetLine) {
       const preview = suggestion.targetLine.length > 90
@@ -292,6 +349,10 @@ class GhostTextController {
   }
 
   dispose() {
+    if (this._triggerTimer) {
+      clearTimeout(this._triggerTimer);
+      this._triggerTimer = null;
+    }
     this.overlayDecoration.dispose();
     this.hintDecoration.dispose();
   }

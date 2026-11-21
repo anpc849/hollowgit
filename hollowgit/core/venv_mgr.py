@@ -8,6 +8,7 @@ and Workspace Trust.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -36,6 +37,49 @@ def venv_python(workspace_dir: str) -> str | None:
         if os.path.isfile(candidate):
             return candidate
     return None
+
+
+def ensure_workspace_vscode_settings(
+    workspace_dir: str,
+    repo_env: dict | None = None,
+) -> str | None:
+    """Write workspace-local .vscode/settings.json for isolated Python & Copilot isolation.
+
+    Only touches ``<workspace>/.vscode/settings.json`` (never global user settings) and
+    preserves any existing workspace settings.
+    """
+    ws = os.path.abspath(workspace_dir)
+    settings_path = os.path.join(ws, ".vscode", "settings.json")
+    existing: dict = {}
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path, "r", encoding="utf-8") as handle:
+                parsed = json.load(handle)
+            if isinstance(parsed, dict):
+                existing = parsed
+            else:
+                return None
+        except (OSError, ValueError):
+            return None
+
+    updated = dict(existing)
+    py_bin = (repo_env or {}).get("python_bin") or venv_python(ws)
+    if py_bin:
+        is_win_layout = py_bin.replace("\\", "/").endswith("/Scripts/python.exe")
+        rel_py = ".hollowgit/venv/Scripts/python.exe" if is_win_layout else ".hollowgit/venv/bin/python"
+        updated["python.defaultInterpreterPath"] = f"${{workspaceFolder}}/{rel_py}"
+        updated["python.terminal.activateEnvironment"] = True
+
+    # Disable Copilot inline autocompletions strictly inside this HollowGit practice workspace
+    # so Copilot never conflicts with HollowGit's exact repo target suggestions.
+    updated["github.copilot.enable"] = {"*": False}
+    updated["github.copilot.editor.enableAutoCompletions"] = False
+
+    os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+    with open(settings_path, "w", encoding="utf-8") as handle:
+        json.dump(updated, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+    return settings_path
 
 
 def _probe_cmd(argv: list[str], timeout_s: float = 5.0) -> tuple[bool, str]:

@@ -174,6 +174,22 @@ class CoreAndValidationTests(unittest.TestCase):
             self.assertEqual(venv_mgr.install_repo_deps(tmp, consent=False, workspace_trust=True)["code"], "consent_required")
             self.assertEqual(venv_mgr.install_repo_deps(tmp, consent=True, workspace_trust=False)["code"], "workspace_trust_required")
 
+            # Workspace-local .vscode/settings.json configures isolated Python & disables Copilot locally
+            # while preserving any pre-existing workspace settings.
+            os.makedirs(os.path.join(tmp, ".vscode"), exist_ok=True)
+            settings_file = os.path.join(tmp, ".vscode", "settings.json")
+            with open(settings_file, "w", encoding="utf-8") as handle:
+                json.dump({"editor.tabSize": 4}, handle)
+            written = venv_mgr.ensure_workspace_vscode_settings(tmp, info)
+            self.assertEqual(written, settings_file)
+            with open(settings_file, "r", encoding="utf-8") as handle:
+                cfg = json.load(handle)
+            self.assertEqual(cfg["editor.tabSize"], 4)
+            self.assertIn(".hollowgit/venv/", cfg["python.defaultInterpreterPath"])
+            self.assertTrue(cfg["python.terminal.activateEnvironment"])
+            self.assertEqual(cfg["github.copilot.enable"], {"*": False})
+            self.assertFalse(cfg["github.copilot.editor.enableAutoCompletions"])
+
 
 class ServerMockIntegrationsTests(unittest.TestCase):
     def test_github_layer3_verification_and_mismatch(self):

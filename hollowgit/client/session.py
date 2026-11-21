@@ -225,6 +225,7 @@ def init_session(
             "deps_installed": False,
         }
     )
+    venv_mgr.ensure_workspace_vscode_settings(workspace_abs, repo_env)
 
     session = {
         "version": "1",
@@ -659,6 +660,7 @@ def setup_session_env(workspace_dir: str) -> dict:
     session, _plan, manifest = load_session_bundle(workspace_dir)
     ws = session["workspace_dir"]
     info = venv_mgr.ensure_repo_venv(ws, manifest=manifest, force_python=True)
+    venv_mgr.ensure_workspace_vscode_settings(ws, info)
     session["repo_env"] = info
     save_session_state(ws, session)
     return {"ok": bool(info.get("ready")), "repo_env": info, "roadmap": get_roadmap_state(ws)}

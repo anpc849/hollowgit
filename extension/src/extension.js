@@ -14,6 +14,7 @@ const {
 } = require("./projects");
 const { HollowGitSidebarProvider } = require("./sidebarView");
 const { validateSourceInput } = require("./urlValidator");
+const { ensureWorkspaceVscodeSettings } = require("./workspaceSettings");
 
 function createController(vscode, context, overrides = {}) {
   const cfg = vscode.workspace.getConfiguration("hollowgit");
@@ -213,6 +214,26 @@ function createController(vscode, context, overrides = {}) {
     return activeDetail;
   }
 
+  async function syncWorkspaceIsolation(ws, roadmap) {
+    if (!ws || !roadmap) return;
+    const repoEnv = roadmap.session ? roadmap.session.repo_env : null;
+    const res = ensureWorkspaceVscodeSettings(ws, repoEnv);
+    const pyBin = res.pythonBin || (repoEnv && repoEnv.python_bin);
+    if (pyBin && vscode.extensions && typeof vscode.extensions.getExtension === "function") {
+      try {
+        const pyExt = vscode.extensions.getExtension("ms-python.python");
+        if (pyExt) {
+          const api = pyExt.isActive ? pyExt.exports : await pyExt.activate();
+          if (api && api.environments && typeof api.environments.updateActiveEnvironmentPath === "function") {
+            await api.environments.updateActiveEnvironmentPath(pyBin);
+          }
+        }
+      } catch {
+        // Non-fatal: workspace .vscode/settings.json already sets python.defaultInterpreterPath.
+      }
+    }
+  }
+
   async function ensureAutoIsolatedTerminal() {
     if (autoTerminalOpened || !lastRoadmap) return null;
     const conf = vscode.workspace.getConfiguration("hollowgit");
@@ -230,6 +251,7 @@ function createController(vscode, context, overrides = {}) {
     try {
       const res = await bridge.getRoadmap(ws);
       lastRoadmap = res.roadmap;
+      await syncWorkspaceIsolation(ws, lastRoadmap);
       if (!currentTaskId && lastRoadmap.progress) {
         currentTaskId = lastRoadmap.progress.active_task_id;
       }
@@ -271,9 +293,7 @@ function createController(vscode, context, overrides = {}) {
       preview: false,
     });
     ghostController.refreshDecorations(editor);
-    if (ghostController.getMode() === "inline" && vscode.commands && vscode.commands.executeCommand) {
-      Promise.resolve(vscode.commands.executeCommand("editor.action.inlineSuggest.trigger")).catch(() => {});
-    }
+    ghostController.scheduleInlineTrigger(editor, 120);
     return editor;
   }
 
@@ -505,6 +525,7 @@ function createController(vscode, context, overrides = {}) {
       }
     }
     ghostController.refreshDecorations(editor);
+    ghostController.scheduleInlineTrigger(editor, 120);
   }
 
   async function toggleGhostText() {
@@ -527,7 +548,7 @@ function createController(vscode, context, overrides = {}) {
     const fsPath = doc.uri.fsPath;
     if (!fsPath.startsWith(ws + path.sep)) return null;
     const rel = path.relative(ws, fsPath).split(path.sep).join("/");
-    if (rel.startsWith(".hollowgit/")) return null;
+    if (rel.startsWith(".hollowgit/") || rel.startsWith(".vscode/")) return null;
     try {
       const res = await bridge.onSave(ws, rel, null);
       if (res.roadmap) lastRoadmap = res.roadmap;

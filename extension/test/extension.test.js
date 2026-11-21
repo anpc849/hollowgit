@@ -16,6 +16,7 @@ const {
   resolveProjectTarget,
 } = require("../src/projects");
 const { LLM_LANGUAGES, renderSidebarHtml } = require("../src/sidebarView");
+const { ensureWorkspaceVscodeSettings } = require("../src/workspaceSettings");
 
 function makeMockVscode({ isTrusted = true, modalChoice = "Approve & Run Tests", ghostTextMode = "inline" } = {}) {
   const messages = { info: [], warn: [], error: [] };
@@ -447,5 +448,118 @@ test("openRepo creates project subfolder (never nested) and reloads VS Code into
     assert.equal(openedFolders[0].opts.forceNewWindow, false);
   } finally {
     fs.rmSync(practiceRoot, { recursive: true, force: true });
+  }
+});
+
+test("Workspace settings isolate Python interpreter + Copilot, and empty file shows instant line-1 ghost text", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-iso-"));
+  try {
+    // Pre-existing workspace setting must be preserved
+    fs.mkdirSync(path.join(ws, ".vscode"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".vscode", "settings.json"), JSON.stringify({ "editor.fontSize": 14 }));
+
+    const fakePy = path.join(ws, ".hollowgit", "venv", "bin", "python");
+    fs.mkdirSync(path.dirname(fakePy), { recursive: true });
+    fs.writeFileSync(fakePy, "");
+
+    const res = ensureWorkspaceVscodeSettings(ws, { kind: "python", ready: true, python_bin: fakePy });
+    assert.equal(res.updated, true);
+    const saved = JSON.parse(fs.readFileSync(path.join(ws, ".vscode", "settings.json"), "utf8"));
+    assert.equal(saved["editor.fontSize"], 14);
+    assert.equal(saved["python.defaultInterpreterPath"], "${workspaceFolder}/.hollowgit/venv/bin/python");
+    assert.equal(saved["python.terminal.activateEnvironment"], true);
+    assert.deepEqual(saved["github.copilot.enable"], { "*": false });
+    assert.equal(saved["github.copilot.editor.enableAutoCompletions"], false);
+
+    // Controller activates ms-python.python environment API on refreshRoadmap
+    const activatedPyPaths = [];
+    const vscode = makeMockVscode();
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: ws } }];
+    vscode.extensions = {
+      getExtension(id) {
+        if (id !== "ms-python.python") return null;
+        return {
+          isActive: true,
+          exports: {
+            environments: {
+              async updateActiveEnvironmentPath(p) {
+                activatedPyPaths.push(p);
+              },
+            },
+          },
+        };
+      },
+    };
+
+    const sampleRoadmap = {
+      repo: { owner: "acme", name: "clock", head_sha: "1234567" },
+      history_trust: "unverified",
+      teaching_status: "deterministic",
+      session: {
+        repo_env: { kind: "python", ready: true, path: path.join(ws, ".hollowgit", "venv"), python_bin: fakePy, creator: "venv" },
+      },
+      phases: [{ id: "p0", order: 1, name: "Core", summary: "" }],
+      tasks: [{ id: "t_1", order: 1, title: "Write app.py", path: "app.py", start_line: 1, end_line: 3, status: "unlocked", tier: "standard", phase: { id: "p0", name: "Core" } }],
+      provisioning: [],
+      progress: { passed: 0, total: 1, percent: 0, active_task_id: "t_1" },
+    };
+    const sampleDetail = {
+      task: {
+        id: "t_1", order: 1, title: "Write app.py",
+        phase: { id: "p0", name: "Core" },
+        target: { files: [{ path: "app.py", mode: "create", source_ref: { start_line: 1, end_line: 3 } }] },
+        teaching: { goal: "Clock", why_here: "Start", history_note: "" },
+        pass: { tier: "standard", checks: [] },
+      },
+      status: "unlocked",
+      target_code: "import time\nfrom tkinter import Label, Tk\n",
+      expected_prefix: "import time\nfrom tkinter import Label, Tk\n",
+      directives: [],
+      last_checks: [],
+    };
+
+    const ctrl = createController(vscode, null, {
+      preflightRunner: readyPreflight,
+      bridge: {
+        async getRoadmap() { return { ok: true, roadmap: sampleRoadmap }; },
+        async getTaskDetail() { return { ok: true, detail: sampleDetail }; },
+      },
+    });
+    await ctrl.refreshRoadmap();
+    assert.deepEqual(activatedPyPaths, [fakePy]);
+
+    // Newly opened empty file in "inline" mode immediately paints line 1 via overlayDecoration!
+    const decorationsByType = new Map();
+    const emptyDoc = { ...makeMockDocument(path.join(ws, "app.py"), [""]), version: 1 };
+    const editor = {
+      document: emptyDoc,
+      selection: { active: new vscode.Position(0, 0) },
+      setDecorations(type, items) {
+        decorationsByType.set(type, items);
+      },
+    };
+    vscode.window.activeTextEditor = editor;
+
+    ctrl.ghostController.refreshDecorations(editor);
+    const initialOverlay = decorationsByType.get(ctrl.ghostController.overlayDecoration);
+    assert.equal(initialOverlay.length, 1);
+    assert.equal(initialOverlay[0].renderOptions.after.contentText, "import time");
+
+    // Once VS Code invokes provideInlineCompletionItems for (0, 0), overlayDecoration is cleared (no overlap!)
+    const inlineItems = ctrl.ghostController.provideInlineCompletionItems(emptyDoc, new vscode.Position(0, 0));
+    assert.equal(inlineItems.length, 1);
+    assert.equal(inlineItems[0].insertText, "import time\nfrom tkinter import Label, Tk");
+    assert.equal(decorationsByType.get(ctrl.ghostController.overlayDecoration).length, 0);
+
+    // Mid-line typing does NOT paint overlayDecoration (native inlineSuggest handles it with zero flicker)
+    const typingDoc = { ...makeMockDocument(path.join(ws, "app.py"), ["imp"]), version: 2 };
+    editor.document = typingDoc;
+    editor.selection = { active: new vscode.Position(0, 3) };
+    ctrl.ghostController.refreshDecorations(editor);
+    assert.equal(decorationsByType.get(ctrl.ghostController.overlayDecoration).length, 0);
+
+    ctrl.ghostController.dispose();
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
   }
 });
