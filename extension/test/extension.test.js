@@ -7,7 +7,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { validateGitHubUrl, validateSourceInput } = require("../src/urlValidator");
 const { createController } = require("../src/extension");
-const { computeGhostSuggestion } = require("../src/ghostText");
+const { computeGhostSuggestion, formatCompactHint } = require("../src/ghostText");
 const { parseErrorLine } = require("../src/editorUX");
 const {
   deriveProjectFolderName,
@@ -189,6 +189,34 @@ test("computeGhostSuggestion handles empty files, mid-line typing, comments, bla
   assert.equal(s5.targetLine, "def add(left, right):");
   assert.equal(s5.targetLineNumber, 5);
   assert.equal(parseErrorLine("AST differs (first difference at line 5)"), 4);
+
+  // Auto-closed quotes, parens, and nested delimiters still trigger inline ghost text
+  // with replaceEndCol covering the auto-closed trailer so Tab never duplicates quotes/parens!
+  const urlTarget = 'ENDPOINT = "https://search.parallel.ai/mcp"\nTIMEOUT = 30\n';
+  const sQuote = computeGhostSuggestion(['ENDPOINT = "https://sear"'], 0, 24, urlTarget, 2);
+  assert.equal(sQuote.kind, "inline");
+  assert.equal(sQuote.text, 'ch.parallel.ai/mcp"\nTIMEOUT = 30');
+  assert.equal(sQuote.replaceEndCol, 25);
+
+  const callTarget = 'def _decode(response, request_id):\n    pass\n';
+  const sParen = computeGhostSuggestion(['def _decode(response, )'], 0, 22, callTarget, 1);
+  assert.equal(sParen.kind, "inline");
+  assert.equal(sParen.text, 'request_id):');
+  assert.equal(sParen.replaceEndCol, 23);
+
+  // Mid-word cursor still returns null so we don't interrupt edits in the middle of an identifier
+  assert.equal(computeGhostSuggestion(['ENDPOINT = "https://sear"'], 0, 3, urlTarget, 1), null);
+
+  // Compact hint strips already-matched prefix and stays within editor width budget
+  const hint = formatCompactHint(
+    'ENDPOINT = "https://sear"',
+    'ENDPOINT = "https://search.parallel.ai/mcp"',
+    9,
+    48,
+  );
+  assert.ok(hint.length <= 48);
+  assert.ok(hint.includes("ch.parallel.ai/mcp\""));
+  assert.equal(hint.includes("ENDPOINT ="), false);
 });
 
 test("Unified sidebar keeps main view clean and moves Env + Projects + language_llm into Settings", () => {

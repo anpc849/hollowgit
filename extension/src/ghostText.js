@@ -8,6 +8,48 @@ function looseNormalise(line) {
     .replace(/\s+/g, " ");
 }
 
+const AUTO_CLOSED_TRAILING_RE = /^["'`)}\]:,;]+$/;
+
+function containsCharsInOrder(haystack, needle) {
+  let j = 0;
+  for (let i = 0; i < haystack.length && j < needle.length; i++) {
+    if (haystack[i] === needle[j]) j += 1;
+  }
+  return j === needle.length;
+}
+
+/**
+ * Format a compact, editor-width-friendly inline hint for a diverging line.
+ * VS Code `after` decorations do not word-wrap, so we strip the already-matched
+ * prefix and anchor right at the first differing character.
+ */
+function formatCompactHint(currentLine, targetLine, targetLineNumber, maxHintChars = 48) {
+  const cur = String(currentLine || "");
+  const tgt = String(targetLine || "");
+  const prefix = `↳ L${targetLineNumber}: `;
+  const budget = Math.max(16, maxHintChars - prefix.length);
+
+  let diffIdx = 0;
+  while (diffIdx < cur.length && diffIdx < tgt.length && cur[diffIdx] === tgt[diffIdx]) {
+    diffIdx += 1;
+  }
+
+  let body;
+  if (diffIdx >= 8 && diffIdx < tgt.length) {
+    const anchorStart = Math.max(0, diffIdx - 6);
+    const anchor = tgt.slice(anchorStart, diffIdx);
+    const rest = tgt.slice(diffIdx);
+    body = `…${anchor}▸${rest}`;
+  } else {
+    body = tgt;
+  }
+
+  if (body.length > budget) {
+    body = body.slice(0, budget - 1) + "…";
+  }
+  return prefix + body;
+}
+
 function splitTargetLines(expectedPrefix) {
   const lines = String(expectedPrefix || "")
     .replace(/\r\n/g, "\n")
@@ -64,9 +106,12 @@ function computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix,
   }
 
   const currentDocLine = docLines[safeCursorLine] || "";
-  // Only show inline completion when cursor is at (or past only trailing spaces of) the line end.
+  // Allow cursor either at line end OR immediately before VS Code auto-closed
+  // delimiters/quotes (e.g. `ENDPOINT = "https://sear|"` or `def foo(a, |)`).
   const trailingAfterCursor = currentDocLine.slice(cursorCol);
-  if (trailingAfterCursor.trim() !== "") {
+  const trailingTrimmed = trailingAfterCursor.trim();
+  const hasAutoClosedTrailing = trailingTrimmed !== "" && AUTO_CLOSED_TRAILING_RE.test(trailingTrimmed);
+  if (trailingTrimmed !== "" && !hasAutoClosedTrailing) {
     return null;
   }
 
@@ -98,14 +143,28 @@ function computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix,
   }
 
   if (firstLineRest !== null) {
+    let replaceEndCol = cursorCol;
+    let allowMultiLine = restBelowIsEmpty && clampedMax > 1;
+    if (hasAutoClosedTrailing) {
+      if (containsCharsInOrder(firstLineRest, trailingTrimmed)) {
+        // Replace through end-of-line so Tab accepts the full rest of the line cleanly
+        // without leaving duplicate closing quotes/parens/brackets.
+        replaceEndCol = currentDocLine.length;
+      } else {
+        // Auto-closed delimiter closes on a later line (e.g. `data = {|}`);
+        // only complete the remainder of this line if any, never swallow the closer.
+        allowMultiLine = false;
+      }
+    }
+
     let text = firstLineRest;
-    if (restBelowIsEmpty && clampedMax > 1) {
+    if (allowMultiLine) {
       const extra = targetLines.slice(tPtr + 1, tPtr + clampedMax);
       if (extra.length) {
         text += "\n" + extra.join("\n");
       }
     }
-    if (!text && tPtr + 1 < targetLines.length && restBelowIsEmpty) {
+    if (!text && !hasAutoClosedTrailing && tPtr + 1 < targetLines.length && restBelowIsEmpty) {
       // Current line is complete; preview next line(s) starting with newline.
       const extra = targetLines.slice(tPtr + 1, tPtr + clampedMax);
       text = "\n" + extra.join("\n");
@@ -116,6 +175,7 @@ function computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix,
     return {
       kind: "inline",
       text,
+      replaceEndCol,
       targetLine,
       targetLineNumber: tPtr + 1,
     };
@@ -153,7 +213,7 @@ class GhostTextController {
       after: {
         color: new vscode.ThemeColor("editorWarning.foreground"),
         fontStyle: "italic",
-        margin: "0 0 0 18px",
+        margin: "0 0 0 12px",
       },
     });
   }
@@ -266,7 +326,13 @@ class GhostTextController {
     if (active && active.document === document && typeof active.setDecorations === "function") {
       active.setDecorations(this.overlayDecoration, []);
     }
-    const range = new this.vscode.Range(position, position);
+    const endCol = typeof suggestion.replaceEndCol === "number"
+      ? suggestion.replaceEndCol
+      : position.character;
+    const range = new this.vscode.Range(
+      position,
+      new this.vscode.Position(position.line, endCol),
+    );
     return [new this.vscode.InlineCompletionItem(suggestion.text, range)];
   }
 
@@ -334,13 +400,17 @@ class GhostTextController {
     // Use hintDecoration when the learner's current line diverges from target.
     editor.setDecorations(this.overlayDecoration, []);
     if (suggestion.kind === "hint" && suggestion.targetLine) {
-      const preview = suggestion.targetLine.length > 90
-        ? suggestion.targetLine.slice(0, 87) + "..."
-        : suggestion.targetLine;
+      const compact = formatCompactHint(currentLineText, suggestion.targetLine, suggestion.targetLineNumber, 48);
+      const lineRange = new this.vscode.Range(new this.vscode.Position(pos.line, 0), endPos);
+      const hoverRaw = `**HollowGit Target (Line ${suggestion.targetLineNumber})**\n\n\`\`\`\n${suggestion.targetLine}\n\`\`\``;
+      const hoverMessage = this.vscode.MarkdownString
+        ? new this.vscode.MarkdownString(hoverRaw)
+        : hoverRaw;
       editor.setDecorations(this.hintDecoration, [{
-        range,
+        range: lineRange,
+        hoverMessage,
         renderOptions: {
-          after: { contentText: `↳ target L${suggestion.targetLineNumber}: ${preview}` },
+          after: { contentText: compact },
         },
       }]);
     } else {
@@ -358,4 +428,4 @@ class GhostTextController {
   }
 }
 
-module.exports = { computeGhostSuggestion, GhostTextController };
+module.exports = { computeGhostSuggestion, formatCompactHint, GhostTextController };
