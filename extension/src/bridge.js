@@ -30,11 +30,11 @@ class ClientBridge {
       child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
       child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
       child.on("error", (err) => reject(err));
-      child.on("close", () => {
+      child.on("close", (exitCode) => {
         try {
           const parsed = JSON.parse(stdout.trim() || "{}");
-          if (parsed.ok === false) {
-            const error = new Error(parsed.message || parsed.error || "bridge command failed");
+          if (exitCode !== 0) {
+            const error = new Error(parsed.message || parsed.error || stderr.trim() || `bridge exited with code ${exitCode}`);
             error.code = parsed.error || "E_BRIDGE";
             error.payload = parsed;
             reject(error);

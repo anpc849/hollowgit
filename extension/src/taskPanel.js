@@ -27,11 +27,24 @@ function renderTaskHtml(detail) {
     `<div class="chk ${c.ok ? "ok" : "fail"}"><b>${escapeHtml(c.type)}</b>: ${escapeHtml(c.detail)}</div>`
   )).join("") || `<div class="muted">Save ${escapeHtml(tf.path)} in your workspace to run AST+closure checks.</div>`;
 
+  const milestoneResultHtml = detail.milestone_result
+    ? `<div class="mile-res ${detail.milestone_result.ok ? "ok" : "fail"}">
+         <div><b>Last run:</b> ${escapeHtml(detail.milestone_result.code)} (exit ${escapeHtml(detail.milestone_result.exit_code)}, ${escapeHtml(detail.milestone_result.duration_s)}s)</div>
+         ${detail.milestone_result.output_tail ? `<pre class="mile-out">${escapeHtml(detail.milestone_result.output_tail)}</pre>` : ""}
+       </div>`
+    : "";
+
+  const milestoneHintHtml = detail.milestone && !["milestone_pending", "passed"].includes(detail.status)
+    ? `<div class="muted" style="margin-top:6px;">Complete and save <code>${escapeHtml(tf.path)}</code> first — AST checks must pass before milestone tests can run.</div>`
+    : "";
+
   const milestoneHtml = detail.milestone
     ? `<div class="card warn">
          <h3>Milestone ${escapeHtml(detail.milestone.id)}</h3>
          <p>Command: <code>${escapeHtml(detail.milestone.commands.map((c) => c.command).join(" && "))}</code></p>
          <button id="runMilestoneBtn">Run Milestone Tests (Consent Required)</button>
+         ${milestoneHintHtml}
+         ${milestoneResultHtml}
        </div>`
     : "";
 
@@ -47,6 +60,10 @@ function renderTaskHtml(detail) {
   .warn { border-color: #d97706; }
   .chk.ok { color: #22c55e; }
   .chk.fail { color: #ef4444; }
+  .mile-res { margin-top: 10px; font-size: 12px; }
+  .mile-res.ok { color: #22c55e; }
+  .mile-res.fail { color: #ef4444; }
+  .mile-out { background: rgba(0,0,0,0.3); padding: 8px; border-radius: 4px; overflow-x: auto; max-height: 220px; color: var(--vscode-foreground); white-space: pre-wrap; }
   .muted { opacity: 0.75; font-size: 12px; }
   .code { font-family: var(--vscode-editor-font-family, monospace); font-size: 12.5px; overflow-x: auto; background: rgba(0,0,0,0.2); padding: 10px; border-radius: 6px; }
   .line { display: flex; gap: 10px; white-space: pre; }

@@ -25,6 +25,9 @@ function createController(vscode, context, bridgeOverride) {
 
   const treeProvider = new RoadmapTreeProvider(vscode);
   const ghostController = new GhostTextController(vscode, workspaceRoot);
+  const outputChannel = vscode.window.createOutputChannel
+    ? vscode.window.createOutputChannel("HollowGit")
+    : { appendLine() {}, show() {}, dispose() {} };
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusBar.command = "hollowgit.showTask";
   statusBar.text = "HollowGit: Ready";
@@ -166,12 +169,16 @@ function createController(vscode, context, bridgeOverride) {
       taskPanel.onDidDispose(() => { taskPanel = null; });
       taskPanel.webview.onDidReceiveMessage(async (msg) => {
         if (!msg) return;
-        if (msg.type === "runMilestone") {
-          await runMilestone(msg.taskId);
-        } else if (msg.type === "openTaskFile") {
-          await openTaskFile(msg.taskId);
-        } else if (msg.type === "toggleGhostText") {
-          await toggleGhostText();
+        try {
+          if (msg.type === "runMilestone") {
+            await runMilestone(msg.taskId);
+          } else if (msg.type === "openTaskFile") {
+            await openTaskFile(msg.taskId);
+          } else if (msg.type === "toggleGhostText") {
+            await toggleGhostText();
+          }
+        } catch (err) {
+          vscode.window.showErrorMessage(`HollowGit: ${err && err.message ? err.message : String(err)}`);
         }
       });
     } else {
@@ -255,37 +262,63 @@ function createController(vscode, context, bridgeOverride) {
       vscode.window.showErrorMessage("HollowGit refuses to run milestone tests in an untrusted VS Code workspace.");
       return { ok: false, code: "workspace_trust_required" };
     }
-    const tid = taskId || currentTaskId;
-    const detailRes = await bridge.getTaskDetail(ws, tid);
-    const milestone = detailRes.detail.milestone;
-    if (!milestone) {
-      vscode.window.showInformationMessage("Selected task has no milestone test command.");
-      return { ok: false, code: "no_milestone" };
+    try {
+      const tid = taskId || currentTaskId;
+      const detailRes = await bridge.getTaskDetail(ws, tid);
+      const detail = detailRes.detail;
+      const milestone = detail.milestone;
+      if (!milestone) {
+        vscode.window.showInformationMessage("Selected task has no milestone test command.");
+        return { ok: false, code: "no_milestone" };
+      }
+      const cmds = milestone.commands.map((c) => c.command).join(" && ");
+      const choice = await vscode.window.showWarningMessage(
+        `Run repository tests locally in ${ws}?\nCommand: ${cmds}\n(Not a sandbox; runs in your learner workspace only.)`,
+        { modal: true },
+        "Approve & Run Tests",
+      );
+      if (choice !== "Approve & Run Tests") {
+        return { ok: false, code: "consent_required" };
+      }
+      const execTask = () => bridge.runMilestone(ws, tid, { consent: true, workspaceTrust: true });
+      const res = vscode.window.withProgress
+        ? await vscode.window.withProgress(
+            { location: vscode.ProgressLocation ? vscode.ProgressLocation.Notification : 15, title: `HollowGit: Running milestone ${milestone.id}...` },
+            execTask,
+          )
+        : await execTask();
+
+      if (res.roadmap) {
+        lastRoadmap = res.roadmap;
+        treeProvider.setRoadmap(res.roadmap);
+        updateStatusBar(res.roadmap);
+      }
+      if (res.result) {
+        outputChannel.appendLine(`=== Milestone ${milestone.id}: ${res.result.command} ===`);
+        outputChannel.appendLine(`status=${res.result.code} exit=${res.result.exit_code} duration=${res.result.duration_s}s`);
+        if (res.result.output_tail) {
+          outputChannel.appendLine(res.result.output_tail);
+        }
+        outputChannel.show(true);
+      }
+      if (res.ok) {
+        vscode.window.showInformationMessage(`HollowGit milestone ${milestone.id} PASSED!`);
+      } else if (res.code === "code_check_failed") {
+        const targetPath = detail.task.target.files[0].path;
+        vscode.window.showWarningMessage(
+          `HollowGit: Finish and save ${targetPath} so AST checks pass before running milestone tests.`,
+        );
+      } else {
+        vscode.window.showErrorMessage(`HollowGit milestone failed (${res.code || "failed"}): ${res.error || "see HollowGit Output panel"}`);
+      }
+      if (taskPanel) {
+        await showTask(tid);
+      }
+      return res;
+    } catch (err) {
+      vscode.window.showErrorMessage(`HollowGit milestone error: ${err && err.message ? err.message : String(err)}`);
+      return { ok: false, code: err.code || "error", error: err.message };
     }
-    const cmds = milestone.commands.map((c) => c.command).join(" && ");
-    const choice = await vscode.window.showWarningMessage(
-      `Run repository tests locally in ${ws}?\nCommand: ${cmds}\n(Not a sandbox; runs in your learner workspace only.)`,
-      { modal: true },
-      "Approve & Run Tests",
-    );
-    if (choice !== "Approve & Run Tests") {
-      return { ok: false, code: "consent_required" };
-    }
-    const res = await bridge.runMilestone(ws, tid, { consent: true, workspaceTrust: true });
-    if (res.roadmap) {
-      lastRoadmap = res.roadmap;
-      treeProvider.setRoadmap(res.roadmap);
-      updateStatusBar(res.roadmap);
-    }
-    if (res.ok) {
-      vscode.window.showInformationMessage(`HollowGit milestone ${milestone.id} PASSED!`);
-    } else {
-      vscode.window.showErrorMessage(`HollowGit milestone failed (${res.code || "failed"}).`);
-    }
-    if (taskPanel) {
-      await showTask(tid);
-    }
-    return res;
   }
 
   async function checkCurrentTask() {
@@ -313,6 +346,7 @@ function createController(vscode, context, bridgeOverride) {
   return {
     treeProvider,
     ghostController,
+    outputChannel,
     statusBar,
     refreshRoadmap,
     openRepo,
@@ -334,6 +368,7 @@ function activate(context) {
   context.subscriptions.push(
     ctrl.statusBar,
     ctrl.ghostController,
+    ctrl.outputChannel,
     vscode.window.registerTreeDataProvider("hollowgit.roadmap", ctrl.treeProvider),
     vscode.languages.registerInlineCompletionItemProvider(
       { pattern: "**" },

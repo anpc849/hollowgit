@@ -298,7 +298,23 @@ test("Roadmap tree provider, on-save regression warning, and milestone trust/con
   assert.equal(resApproved.ok, true);
   assert.equal(milestoneCalls, 1);
 
-  const html = renderTaskHtml(sampleDetail);
+  const html = renderTaskHtml({
+    ...sampleDetail,
+    milestone_result: { ok: true, code: "passed", exit_code: 0, duration_s: 0.12, output_tail: "Ran 5 tests OK" },
+  });
   assert.ok(html.includes("Milestone m1"));
   assert.ok(html.includes("Open pyproject.toml in Editor"));
+  assert.ok(html.includes("Ran 5 tests OK"));
+
+  // 4. code_check_failed shows clear warning message instead of failing silently.
+  const preCheckVscode = makeMockVscode({ isTrusted: true, modalChoice: "Approve & Run Tests" });
+  const preCheckCtrl = createController(preCheckVscode, null, {
+    ...mockBridge,
+    async runMilestone() {
+      return { ok: false, code: "code_check_failed", error: "Code checks must pass first", roadmap: sampleRoadmap };
+    },
+  });
+  const preRes = await preCheckCtrl.runMilestone("t_1");
+  assert.equal(preRes.code, "code_check_failed");
+  assert.ok(preCheckVscode.messages.warn.some((m) => m.includes("Finish and save pyproject.toml")));
 });
