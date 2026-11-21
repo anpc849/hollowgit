@@ -262,8 +262,9 @@ def build_graph(authorable: list[str], by_path: dict[str, dict]) -> tuple[dict[s
             continue
         directory = path.rsplit("/", 1)[0]
         candidates = [
-            l for l in layouts
-            if directory == l.rsplit("/", 1)[0] or directory.startswith(l.rsplit("/", 1)[0] + "/")
+            layout_path for layout_path in layouts
+            if directory == layout_path.rsplit("/", 1)[0]
+            or directory.startswith(layout_path.rsplit("/", 1)[0] + "/")
         ]
         if candidates:
             nearest = max(candidates, key=len)

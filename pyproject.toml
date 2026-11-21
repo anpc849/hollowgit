@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hollowgit"
+version = "0.1.0"
+description = "HollowGit MVP: AST-only dependency-first repository reconstruction server, client, CLI, and workbench."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "tree-sitter>=0.25",
+    "tree-sitter-css>=0.25",
+    "tree-sitter-html>=0.23",
+    "tree-sitter-javascript>=0.25",
+    "tree-sitter-python>=0.25",
+    "tree-sitter-typescript>=0.23",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.12",
+]
+
+[project.scripts]
+hollowgit = "hollowgit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hollowgit*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]

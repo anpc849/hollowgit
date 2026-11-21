@@ -13,7 +13,8 @@
   ],
   "main": "./src/extension.js",
   "scripts": {
-    "test": "node --test test/extension.test.js"
+    "test": "node --test test/extension.test.js",
+    "package": "vsce package --allow-missing-repository"
   },
   "activationEvents": [
     "onView:hollowgit.roadmap",
@@ -103,5 +104,8 @@
         }
       }
     }
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^4.1.1"
   }
 }

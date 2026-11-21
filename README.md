@@ -14,11 +14,13 @@ Reconstruct public repositories task by task in dependency-first order using **A
 
 ## Quick Start: Test-Drive the MVP in 1 Command
 
-Use the existing Python virtualenv (`prototype/.venv-hollowgit-proto`):
+Use the project virtualenv (`prototype/.venv-hollowgit-proto`, where `hollowgit` is installed in editable mode):
 
 ```bash
-prototype/.venv-hollowgit-proto/bin/python -m hollowgit workbench
+prototype/.venv-hollowgit-proto/bin/hollowgit workbench
 ```
+
+*(Or equivalently: `prototype/.venv-hollowgit-proto/bin/python -m hollowgit workbench`.)*
 
 This automatically starts:
 - `aicore` planning server on `http://127.0.0.1:8787`
@@ -34,43 +36,53 @@ Open **http://127.0.0.1:8788** in your browser and click **Start Learning Sessio
 
 ### Optional: Enable OpenRouter LLM Teaching
 
-The server defaults to deterministic mode (0 external API calls). To test live OpenRouter teaching prose, export `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`) before starting:
+The server defaults to deterministic mode (0 external API calls). To test live OpenRouter teaching prose, export `OPENROUTER_KEY` or `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`) before starting:
 
 ```bash
 set -a; source openrouter_key.env; set +a
-prototype/.venv-hollowgit-proto/bin/python -m hollowgit workbench
+prototype/.venv-hollowgit-proto/bin/hollowgit workbench
 ```
 
 ### Optional: Run Server & CLI Separately
 
 ```bash
 # Terminal 1: start stateless aicore server
-prototype/.venv-hollowgit-proto/bin/python -m hollowgit server --port 8787
+prototype/.venv-hollowgit-proto/bin/hollowgit server --port 8787
 
 # Terminal 2: initialize & work from CLI
-prototype/.venv-hollowgit-proto/bin/python -m hollowgit start sample:good --workspace /tmp/hg-demo
-prototype/.venv-hollowgit-proto/bin/python -m hollowgit status --workspace /tmp/hg-demo
-prototype/.venv-hollowgit-proto/bin/python -m hollowgit show --workspace /tmp/hg-demo
-prototype/.venv-hollowgit-proto/bin/python -m hollowgit check --workspace /tmp/hg-demo
+prototype/.venv-hollowgit-proto/bin/hollowgit start sample:good --workspace /tmp/hg-demo
+prototype/.venv-hollowgit-proto/bin/hollowgit status --workspace /tmp/hg-demo
+prototype/.venv-hollowgit-proto/bin/hollowgit show --workspace /tmp/hg-demo
+prototype/.venv-hollowgit-proto/bin/hollowgit check --workspace /tmp/hg-demo
 ```
 
-### VS Code Extension Development Host
+### VS Code Extension (Install `.vsix` or Development Host)
 
-1. Start the `aicore` server (`python -m hollowgit server --port 8787`).
-2. Launch VS Code with `--extensionDevelopmentPath=/path/to/hollowgit/extension` and open an empty learner folder.
-3. Set `hollowgit.pythonPath` in VS Code Settings to `/path/to/hollowgit/prototype/.venv-hollowgit-proto/bin/python`.
-4. Run **`HollowGit: Open Repository`** from the Command Palette.
+1. Package (or use the pre-built `extension/hollowgit-0.1.0.vsix`):
+   ```bash
+   npm --prefix extension run package
+   ```
+2. Install in VS Code (`code --install-extension extension/hollowgit-0.1.0.vsix`) or launch with `--extensionDevelopmentPath=/path/to/hollowgit/extension`.
+3. Start the `aicore` server (`prototype/.venv-hollowgit-proto/bin/hollowgit server --port 8787`).
+4. Set `hollowgit.pythonPath` in VS Code Settings to `/path/to/hollowgit/prototype/.venv-hollowgit-proto/bin/python`.
+5. Open an empty learner folder and run **`HollowGit: Open Repository`** from the Command Palette.
 
 ---
 
 ## Verification & Automated Tests
 
 ```bash
-# Python MVP end-to-end test suite (core, server, mock GitHub/OpenRouter, client, workbench, bridge)
-prototype/.venv-hollowgit-proto/bin/python -m unittest discover -s tests -v
+# Lint Python MVP + tests
+prototype/.venv-hollowgit-proto/bin/ruff check hollowgit tests
+
+# Python MVP end-to-end test suite (pytest or unittest)
+prototype/.venv-hollowgit-proto/bin/pytest -v
+
+# Live GitHub + OpenRouter end-to-end verification (requires network & openrouter_key.env)
+prototype/.venv-hollowgit-proto/bin/python tests/live_verify.py
 
 # VS Code extension automated tests
-node --test extension/test/extension.test.js
+npm --prefix extension test
 
 # Existing prototype verification runners
 prototype/.venv-hollowgit-proto/bin/python -I prototype/run_pocketflow.py

@@ -23,7 +23,7 @@ from hollowgit.client.session import (
     save_and_check_file,
 )
 from hollowgit.client.url_check import resolve_source, validate_github_url
-from hollowgit.core import manifest, milestones, parsers, plan, sample, validate
+from hollowgit.core import manifest, milestones, parsers, sample, validate
 from hollowgit.server.app import ServerConfig, create_http_server
 from hollowgit.workbench.app import create_workbench_server
 

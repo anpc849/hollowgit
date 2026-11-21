@@ -1999,8 +1999,11 @@ targets.
 
 Provisional gates: 300k input tokens, 50k output tokens, 12 calls, 120 s wall clock
 per plan; reject or trim before the call. Estimated latency: 30–120 s uncached,
-< 1 s cached; neither is measured for a teaching workload, and the human gave no
-number.
+< 1 s cached.
+
+Live MVP measurements (`google/gemini-2.5-flash` via OpenRouter, 2026-11-21, ✅):
+- `sample:good` (7 tasks): 2 calls, 1,555 input tokens, 1,748 output tokens, 11.85 s wall, 0 repairs, `teaching_status: "enriched"`.
+- `The-Pocket/PocketFlow-Tutorial-Codebase-Knowledge` (13 tasks, 207 files): 3 calls, 8,064 input tokens, 4,809 output tokens, 26.12 s wall, 0 repairs, `teaching_status: "enriched"`; GitHub partial-clone filter `--filter=blob:limit=1m` honored (`blob:limit=1048576`); GitHub Layer-3 REST tree verification passed (207/207 paths, `history_trust: "verified"`); second request hit SQLite cache (0 LLM calls).
 
 ### 10.3 Decisions (accepted by the human, 2026-11-13)
 

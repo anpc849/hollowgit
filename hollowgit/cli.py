@@ -20,6 +20,10 @@ from hollowgit.server.app import ServerConfig, create_http_server, serve_forever
 from hollowgit.workbench.app import create_workbench_server
 
 
+def _openrouter_key() -> str | None:
+    return os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENROUTER_KEY")
+
+
 def _server_config_from_args(args) -> ServerConfig:
     return ServerConfig(
         host=args.host,
@@ -27,7 +31,7 @@ def _server_config_from_args(args) -> ServerConfig:
         cache_path=args.cache_path,
         verify_github=args.verify_github,
         github_token=os.environ.get("GITHUB_TOKEN"),
-        openrouter_api_key=os.environ.get("OPENROUTER_API_KEY"),
+        openrouter_api_key=_openrouter_key(),
         openrouter_model=os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-flash"),
     )
 
@@ -49,7 +53,7 @@ def _cmd_workbench(args) -> int:
             cache_path=args.cache_path,
             verify_github=args.verify_github,
             github_token=os.environ.get("GITHUB_TOKEN"),
-            openrouter_api_key=os.environ.get("OPENROUTER_API_KEY"),
+            openrouter_api_key=_openrouter_key(),
             openrouter_model=os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-flash"),
         )
         api_server, api_service = create_http_server(cfg)
