@@ -219,18 +219,60 @@ function createController(vscode, context, overrides = {}) {
     const repoEnv = roadmap.session ? roadmap.session.repo_env : null;
     const res = ensureWorkspaceVscodeSettings(ws, repoEnv);
     const pyBin = res.pythonBin || (repoEnv && repoEnv.python_bin);
-    if (pyBin && vscode.extensions && typeof vscode.extensions.getExtension === "function") {
-      try {
-        const pyExt = vscode.extensions.getExtension("ms-python.python");
-        if (pyExt) {
-          const api = pyExt.isActive ? pyExt.exports : await pyExt.activate();
-          if (api && api.environments && typeof api.environments.updateActiveEnvironmentPath === "function") {
-            await api.environments.updateActiveEnvironmentPath(pyBin);
-          }
-        }
-      } catch {
-        // Non-fatal: workspace .vscode/settings.json already sets python.defaultInterpreterPath.
+    const venvPath = (repoEnv && repoEnv.path) || (pyBin ? path.join(ws, ".hollowgit", "venv") : null);
+    if (!pyBin || !vscode.extensions || typeof vscode.extensions.getExtension !== "function") {
+      return;
+    }
+    const wsUri = vscode.Uri.file(ws);
+
+    // 1. Modern VS Code Python Environments extension (ms-python.vscode-python-envs)
+    const applyPythonEnvs = async () => {
+      const envsExt = vscode.extensions.getExtension("ms-python.vscode-python-envs");
+      if (!envsExt) return true;
+      const envsApi = envsExt.isActive ? envsExt.exports : await envsExt.activate();
+      if (
+        !envsApi
+        || typeof envsApi.resolveEnvironment !== "function"
+        || typeof envsApi.setEnvironment !== "function"
+      ) {
+        return true;
       }
+      let resolved = null;
+      if (venvPath) {
+        resolved = await envsApi.resolveEnvironment(vscode.Uri.file(venvPath));
+      }
+      if (!resolved) {
+        resolved = await envsApi.resolveEnvironment(vscode.Uri.file(pyBin));
+      }
+      if (resolved) {
+        await envsApi.setEnvironment(wsUri, resolved);
+        return true;
+      }
+      return false;
+    };
+    try {
+      const ok = await applyPythonEnvs();
+      if (!ok) {
+        const retry = setTimeout(() => {
+          applyPythonEnvs().catch(() => {});
+        }, 1500);
+        if (typeof retry.unref === "function") retry.unref();
+      }
+    } catch {
+      // Non-fatal: fall through to legacy ms-python.python API and .vscode/settings.json.
+    }
+
+    // 2. Classic VS Code Python extension (ms-python.python)
+    try {
+      const pyExt = vscode.extensions.getExtension("ms-python.python");
+      if (pyExt) {
+        const api = pyExt.isActive ? pyExt.exports : await pyExt.activate();
+        if (api && api.environments && typeof api.environments.updateActiveEnvironmentPath === "function") {
+          await api.environments.updateActiveEnvironmentPath(pyBin, wsUri);
+        }
+      }
+    } catch {
+      // Non-fatal: workspace .vscode/settings.json already sets python.defaultInterpreterPath.
     }
   }
 

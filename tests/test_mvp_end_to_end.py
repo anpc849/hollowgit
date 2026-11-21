@@ -187,6 +187,7 @@ class CoreAndValidationTests(unittest.TestCase):
             self.assertEqual(cfg["editor.tabSize"], 4)
             self.assertIn(".hollowgit/venv/", cfg["python.defaultInterpreterPath"])
             self.assertTrue(cfg["python.terminal.activateEnvironment"])
+            self.assertIn(".hollowgit/venv", cfg["python-envs.workspaceSearchPaths"])
             self.assertEqual(cfg["github.copilot.enable"], {"*": False})
             self.assertFalse(cfg["github.copilot.editor.enableAutoCompletions"])
 

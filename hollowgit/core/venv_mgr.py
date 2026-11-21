@@ -69,6 +69,10 @@ def ensure_workspace_vscode_settings(
         rel_py = ".hollowgit/venv/Scripts/python.exe" if is_win_layout else ".hollowgit/venv/bin/python"
         updated["python.defaultInterpreterPath"] = f"${{workspaceFolder}}/{rel_py}"
         updated["python.terminal.activateEnvironment"] = True
+        search_paths = list(updated.get("python-envs.workspaceSearchPaths") or [".venv", "*/.venv"])
+        if ".hollowgit/venv" not in search_paths:
+            search_paths.insert(0, ".hollowgit/venv")
+        updated["python-envs.workspaceSearchPaths"] = search_paths
 
     # Disable Copilot inline autocompletions strictly inside this HollowGit practice workspace
     # so Copilot never conflicts with HollowGit's exact repo target suggestions.

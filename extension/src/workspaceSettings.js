@@ -52,6 +52,13 @@ function ensureWorkspaceVscodeSettings(workspaceDir, repoEnv = null) {
     const relPy = isWinLayout ? ".hollowgit/venv/Scripts/python.exe" : ".hollowgit/venv/bin/python";
     next["python.defaultInterpreterPath"] = `\${workspaceFolder}/${relPy}`;
     next["python.terminal.activateEnvironment"] = true;
+    const prevSearch = Array.isArray(next["python-envs.workspaceSearchPaths"])
+      ? [...next["python-envs.workspaceSearchPaths"]]
+      : [".venv", "*/.venv"];
+    if (!prevSearch.includes(".hollowgit/venv")) {
+      prevSearch.unshift(".hollowgit/venv");
+    }
+    next["python-envs.workspaceSearchPaths"] = prevSearch;
   }
 
   next["github.copilot.enable"] = { "*": false };

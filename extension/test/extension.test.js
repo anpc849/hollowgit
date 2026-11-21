@@ -468,26 +468,43 @@ test("Workspace settings isolate Python interpreter + Copilot, and empty file sh
     assert.equal(saved["editor.fontSize"], 14);
     assert.equal(saved["python.defaultInterpreterPath"], "${workspaceFolder}/.hollowgit/venv/bin/python");
     assert.equal(saved["python.terminal.activateEnvironment"], true);
+    assert.ok(saved["python-envs.workspaceSearchPaths"].includes(".hollowgit/venv"));
     assert.deepEqual(saved["github.copilot.enable"], { "*": false });
     assert.equal(saved["github.copilot.editor.enableAutoCompletions"], false);
 
-    // Controller activates ms-python.python environment API on refreshRoadmap
+    // Controller activates both ms-python.vscode-python-envs and ms-python.python on refreshRoadmap
     const activatedPyPaths = [];
+    const setEnvCalls = [];
     const vscode = makeMockVscode();
     vscode.workspace.workspaceFolders = [{ uri: { fsPath: ws } }];
     vscode.extensions = {
       getExtension(id) {
-        if (id !== "ms-python.python") return null;
-        return {
-          isActive: true,
-          exports: {
-            environments: {
-              async updateActiveEnvironmentPath(p) {
-                activatedPyPaths.push(p);
+        if (id === "ms-python.vscode-python-envs") {
+          return {
+            isActive: true,
+            exports: {
+              async resolveEnvironment(uri) {
+                return { environmentPath: uri, displayName: ".hollowgit/venv" };
+              },
+              async setEnvironment(scopeUri, envObj) {
+                setEnvCalls.push({ scope: scopeUri.fsPath, env: envObj.environmentPath.fsPath });
               },
             },
-          },
-        };
+          };
+        }
+        if (id === "ms-python.python") {
+          return {
+            isActive: true,
+            exports: {
+              environments: {
+                async updateActiveEnvironmentPath(p, resource) {
+                  activatedPyPaths.push({ path: p, resource: resource.fsPath });
+                },
+              },
+            },
+          };
+        }
+        return null;
       },
     };
 
@@ -526,7 +543,8 @@ test("Workspace settings isolate Python interpreter + Copilot, and empty file sh
       },
     });
     await ctrl.refreshRoadmap();
-    assert.deepEqual(activatedPyPaths, [fakePy]);
+    assert.deepEqual(setEnvCalls, [{ scope: ws, env: path.join(ws, ".hollowgit", "venv") }]);
+    assert.deepEqual(activatedPyPaths, [{ path: fakePy, resource: ws }]);
 
     // Newly opened empty file in "inline" mode immediately paints line 1 via overlayDecoration!
     const decorationsByType = new Map();
