@@ -105,6 +105,24 @@ class CoreAndValidationTests(unittest.TestCase):
         t3 = manifest._tooling({"package.json": pkg}, {"package.json"})
         self.assertEqual(t3["test_commands"][0]["command"], "npm test")
 
+    def test_python_ast_ignores_docstrings_but_checks_real_strings(self):
+        doc_a = (
+            b'"""Module doc."""\nclass S:\n    """Implements cursor """\n'
+            b'    def f(self):\n        """Run.\n        \n        Args: none\n        """\n'
+            b'        return "ok"\n'
+        )
+        doc_b = b'class S:\n    """Implements cursor"""\n    def f(self):\n        return "ok"\n'
+        doc_wrong_str = b'class S:\n    def f(self):\n        return "ok "\n'
+        self.assertTrue(parsers.ast_equal("python", doc_a, doc_b))
+        self.assertFalse(parsers.ast_equal("python", doc_a, doc_wrong_str))
+        # Docstring-only class/function body normalises to Pass
+        self.assertTrue(
+            parsers.ast_equal("python", b'class E(Exception):\n    """err"""\n', b'class E(Exception):\n    pass\n')
+        )
+        self.assertFalse(
+            parsers.ast_equal("python", b'class E(Exception):\n    """err"""\n', b'class E(Exception):\n    x = 1\n')
+        )
+
     def test_milestone_executor_gates_timeout_and_stream_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             m_noisy = {

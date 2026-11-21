@@ -113,11 +113,28 @@ def parse_ok(data: bytes, language: str, allow_container_closure: bool = False) 
     return False, {"reason": "parse_error"}
 
 
+def _strip_python_docstrings(node: ast.AST) -> None:
+    """Strip PEP 257 docstrings so Python AST matching ignores docstrings just like # comments."""
+    for current in ast.walk(node):
+        if isinstance(current, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = getattr(current, "body", None)
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                body.pop(0)
+                if not body and not isinstance(current, ast.Module):
+                    body.append(ast.Pass())
+
+
 def python_ast_dump(data: bytes) -> str | None:
     try:
         module = ast.parse(data.decode("utf-8-sig"))
     except (SyntaxError, UnicodeDecodeError):
         return None
+    _strip_python_docstrings(module)
     return ast.dump(module, include_attributes=False)
 
 
