@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-from hollowgit.core import gitio
+from hollowgit.core import gitio, venv_mgr
 from hollowgit.core.manifest import build_manifest, build_teaching_excerpts, sha256_hex
 from hollowgit.core.milestones import run_milestone
 from hollowgit.core.plan import hydrate_plan_from_clone
@@ -157,6 +157,7 @@ def init_session(
     teaching_mode: str = "auto",
     enable_milestones: bool = True,
     materialize_now: bool = True,
+    setup_venv: bool = True,
 ) -> dict:
     """Clone -> extract manifest -> request plan from server -> verify -> prepare learner workspace."""
     storage = storage_dir or default_storage_dir()
@@ -209,6 +210,19 @@ def init_session(
     workspace_abs = os.path.abspath(workspace_dir)
     os.makedirs(workspace_abs, exist_ok=True)
     provisioned = materialize_provisioning(workspace_abs, plan, final_clone) if materialize_now else []
+    repo_env = (
+        venv_mgr.ensure_repo_venv(workspace_abs, manifest=extraction.manifest)
+        if setup_venv
+        else {
+            "kind": "none",
+            "ready": False,
+            "path": None,
+            "python_bin": None,
+            "creator": None,
+            "dep_files": venv_mgr.detect_dependency_files(workspace_abs, extraction.manifest),
+            "deps_installed": False,
+        }
+    )
 
     session = {
         "version": "1",
@@ -222,6 +236,7 @@ def init_session(
         "cached_from_server": bool(response.get("cached", False)),
         "verification": response.get("verification", {}),
         "llm_stats": response.get("llm_stats", {}),
+        "repo_env": repo_env,
         "completed_task_ids": [],
         "code_passed_task_ids": [],
         "regressed_task_ids": [],
@@ -291,6 +306,7 @@ def get_roadmap_state(workspace_dir: str) -> dict:
             "cached_from_server": session.get("cached_from_server", False),
             "verification": session.get("verification", {}),
             "llm_stats": session.get("llm_stats", {}),
+            "repo_env": session.get("repo_env", {}),
             "provisioned_count": session.get("provisioned_count", 0),
         },
         "repo": plan["repo"],
@@ -540,6 +556,10 @@ def run_session_milestone(
     if milestone is None:
         raise ClientError("E_MILESTONE", f"milestone {mid} not found in plan")
 
+    repo_venv = (session.get("repo_env") or {}).get("path")
+    if not repo_venv and venv_mgr.venv_python(ws):
+        repo_venv = venv_mgr.venv_dir(ws)
+
     exec_res = run_milestone(
         milestone,
         ws,
@@ -547,6 +567,7 @@ def run_session_milestone(
         workspace_trust=workspace_trust,
         location="client",
         timeout_s=timeout_s,
+        venv_dir=repo_venv,
     )
     res_dict = exec_res.as_dict()
     session.setdefault("milestone_results", {})[mid] = res_dict
@@ -567,3 +588,35 @@ def run_session_milestone(
         "checks": code_checks,
         "roadmap": get_roadmap_state(ws),
     }
+
+
+def setup_session_env(workspace_dir: str) -> dict:
+    """Create or verify the isolated per-repo virtualenv inside the learner workspace."""
+    session, _plan, manifest = load_session_bundle(workspace_dir)
+    ws = session["workspace_dir"]
+    info = venv_mgr.ensure_repo_venv(ws, manifest=manifest, force_python=True)
+    session["repo_env"] = info
+    save_session_state(ws, session)
+    return {"ok": bool(info.get("ready")), "repo_env": info, "roadmap": get_roadmap_state(ws)}
+
+
+def install_session_deps(
+    workspace_dir: str,
+    *,
+    consent: bool,
+    workspace_trust: bool,
+    timeout_s: float = 300.0,
+) -> dict:
+    """Consent-gated install of repo dependencies strictly inside the isolated per-repo venv."""
+    session, _plan, manifest = load_session_bundle(workspace_dir)
+    ws = session["workspace_dir"]
+    res = venv_mgr.install_repo_deps(
+        ws, consent=consent, workspace_trust=workspace_trust, timeout_s=timeout_s,
+    )
+    if res.get("ok") and res.get("code") == "installed":
+        env_info = session.get("repo_env") or venv_mgr.ensure_repo_venv(ws, manifest=manifest)
+        env_info["deps_installed"] = True
+        session["repo_env"] = env_info
+        save_session_state(ws, session)
+    res["roadmap"] = get_roadmap_state(ws)
+    return res

@@ -1,0 +1,388 @@
+"use strict";
+
+function escapeHtml(text) {
+  if (text === null || text === undefined) return "";
+  return String(text)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+const STATUS_BADGE = {
+  passed: { icon: "✓", cls: "passed", label: "passed" },
+  unlocked: { icon: "▶", cls: "unlocked", label: "unlocked" },
+  milestone_pending: { icon: "⚑", cls: "milestone", label: "tests pending" },
+  regressed: { icon: "!", cls: "regressed", label: "regressed" },
+  locked: { icon: "·", cls: "locked", label: "locked" },
+};
+
+function renderEnvSection(preflight, repoEnv, envOpen) {
+  const ready = preflight ? preflight.ready : true;
+  const missing = preflight ? preflight.missingCount : 0;
+  const checks = (preflight && preflight.checks) || [];
+
+  const rows = checks.map((c) => {
+    const cls = c.ok ? "ok" : (c.required ? "fail" : "opt");
+    const mark = c.ok ? "✓" : (c.required ? "✗" : "○");
+    const reqTag = c.required ? "" : " <span class='muted'>(optional)</span>";
+    return `<div class="env-row ${cls}"><span class="env-mark">${mark}</span><div><b>${escapeHtml(c.label)}</b>${reqTag}<div class="muted">${escapeHtml(c.detail)}</div></div></div>`;
+  }).join("");
+
+  let venvCard = "";
+  if (repoEnv && repoEnv.kind === "python") {
+    const venvOk = Boolean(repoEnv.ready && repoEnv.path);
+    const deps = (repoEnv.dep_files || []).join(", ") || "none detected";
+    venvCard = `
+      <div class="subcard">
+        <div class="row-between">
+          <b>Isolated Repo Env</b>
+          <span class="pill ${venvOk ? "passed" : "regressed"}">${venvOk ? escapeHtml(repoEnv.creator || "venv") : "not ready"}</span>
+        </div>
+        <div class="muted" style="margin:4px 0;">Path: <code>.hollowgit/venv</code> · Deps: ${escapeHtml(deps)}</div>
+        <div class="btn-row">
+          <button class="btn secondary" data-msg="openIsolatedTerminal">Open Isolated Terminal</button>
+          <button class="btn secondary" data-msg="installRepoDeps">Install Deps in venv</button>
+        </div>
+      </div>`;
+  }
+
+  return `
+    <details class="card env-card" ${envOpen || !ready ? "open" : ""}>
+      <summary class="row-between">
+        <span><b>Environment &amp; Isolation</b></span>
+        <span class="pill ${ready ? "passed" : "regressed"}">${ready ? "Ready" : `${missing} missing`}</span>
+      </summary>
+      <div class="env-body">
+        ${rows || '<div class="muted">Click Re-check to inspect local tools.</div>'}
+        ${venvCard}
+        <div class="btn-row" style="margin-top:8px;">
+          <button class="btn secondary" data-msg="checkEnvironment">Re-check Tools</button>
+        </div>
+      </div>
+    </details>`;
+}
+
+function renderActiveTaskCard(detail, ghostMode) {
+  if (!detail || !detail.task) return "";
+  const task = detail.task;
+  const tf = task.target.files[0];
+  const ref = tf.source_ref;
+  const t = task.teaching || {};
+  const st = STATUS_BADGE[detail.status] || STATUS_BADGE.locked;
+
+  const checksHtml = (detail.last_checks || []).map((c) => (
+    `<div class="chk ${c.ok ? "ok" : "fail"}"><span><b>${escapeHtml(c.type)}</b>: ${escapeHtml(c.detail)}</span><span>${c.ok ? "PASS" : "FAIL"}</span></div>`
+  )).join("") || `<div class="muted">Save <code>${escapeHtml(tf.path)}</code> (Ctrl+S) to run AST+closure checks.</div>`;
+
+  const walkthroughHtml = (t.walkthrough && t.walkthrough.length)
+    ? `<div class="teach-item"><b>Walkthrough:</b><ul>${t.walkthrough.map((w) => `<li><code>L${w.start_line}-${w.end_line}</code> ${escapeHtml(w.text)}</li>`).join("")}</ul></div>`
+    : "";
+
+  const tradeoffsHtml = (t.senior_tradeoffs && t.senior_tradeoffs.length)
+    ? `<div class="teach-item"><b>Tradeoffs:</b><ul>${t.senior_tradeoffs.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul></div>`
+    : "";
+
+  let milestoneHtml = "";
+  if (detail.milestone) {
+    const m = detail.milestone;
+    const cmds = m.commands.map((c) => c.command).join(" && ");
+    const res = detail.milestone_result;
+    const resHtml = res
+      ? `<div class="mile-res ${res.ok ? "ok" : "fail"}">
+           <div><b>Last run:</b> ${escapeHtml(res.code)} (exit ${escapeHtml(res.exit_code)}, ${escapeHtml(res.duration_s)}s)</div>
+           ${res.output_tail ? `<pre class="mile-out">${escapeHtml(res.output_tail)}</pre>` : ""}
+         </div>`
+      : "";
+    const hintHtml = !["milestone_pending", "passed"].includes(detail.status)
+      ? `<div class="muted" style="margin-top:6px;">Complete and save <code>${escapeHtml(tf.path)}</code> first — AST checks must pass before tests run.</div>`
+      : "";
+    milestoneHtml = `
+      <div class="milestone-box">
+        <div class="row-between"><b>Milestone ${escapeHtml(m.id)}</b><span class="muted">isolated venv</span></div>
+        <div class="muted" style="margin:4px 0;"><code>${escapeHtml(cmds)}</code></div>
+        <button class="btn warn full" data-msg="runMilestone" data-task="${escapeHtml(task.id)}">Run Milestone Tests (Consent Required)</button>
+        ${hintHtml}
+        ${resHtml}
+      </div>`;
+  }
+
+  return `
+    <section class="card active-task">
+      <div class="row-between">
+        <span class="kicker">Task #${task.order} · ${escapeHtml(task.phase.name)} · ${escapeHtml(tf.mode)}</span>
+        <span class="pill ${st.cls}">${escapeHtml(st.label)}</span>
+      </div>
+      <h2 class="task-title">${escapeHtml(task.title)}</h2>
+      <div class="muted" style="margin-bottom:8px;"><code>${escapeHtml(tf.path)}</code> · lines ${ref.start_line}-${ref.end_line}</div>
+      <div class="btn-row" style="margin-bottom:10px;">
+        <button class="btn primary" data-msg="openTaskFile" data-task="${escapeHtml(task.id)}">Open in Editor</button>
+        <button class="btn secondary" data-msg="toggleGhostText">Ghost: ${escapeHtml(ghostMode)}</button>
+        <button class="btn secondary" data-msg="checkCurrentTask">Check</button>
+      </div>
+      <div class="teach-box">
+        <div class="teach-item"><b>Goal:</b> ${escapeHtml(t.goal)}</div>
+        <div class="teach-item"><b>Why here:</b> ${escapeHtml(t.why_here)}</div>
+        <div class="teach-item muted"><b>History:</b> ${escapeHtml(t.history_note)}</div>
+        ${walkthroughHtml}
+        ${tradeoffsHtml}
+      </div>
+      <div class="checks-box">
+        <div class="section-label">Checks (AST+closure)</div>
+        ${checksHtml}
+      </div>
+      ${milestoneHtml}
+    </section>`;
+}
+
+function renderRoadmapSection(roadmap, selectedTaskId) {
+  if (!roadmap) {
+    return `
+      <section class="card empty-card">
+        <h3>Start a HollowGit Session</h3>
+        <p class="muted">Reconstruct any public GitHub repo task by task with inline Ghost Code, AST+closure verification, and an isolated per-repo virtualenv.</p>
+        <button class="btn primary full" data-msg="openRepo">Open Repository</button>
+      </section>`;
+  }
+
+  const byPhase = new Map();
+  for (const task of roadmap.tasks || []) {
+    const pid = task.phase.id;
+    if (!byPhase.has(pid)) byPhase.set(pid, []);
+    byPhase.get(pid).push(task);
+  }
+
+  const phaseBlocks = (roadmap.phases || [])
+    .map((phase) => ({ phase, tasks: byPhase.get(phase.id) || [] }))
+    .filter((g) => g.tasks.length > 0)
+    .map((g, idx) => {
+      const doneInPhase = g.tasks.filter((t) => t.status === "passed").length;
+      const items = g.tasks.map((t) => {
+        const st = STATUS_BADGE[t.status] || STATUS_BADGE.locked;
+        const selected = t.id === selectedTaskId ? "selected" : "";
+        const mileTag = t.tier === "milestone" ? " <span class='tag'>TEST</span>" : "";
+        return `
+          <div class="task-row ${st.cls} ${selected}" data-select-task="${escapeHtml(t.id)}">
+            <span class="st-icon ${st.cls}">${st.icon}</span>
+            <div class="task-row-main">
+              <div class="task-row-title">${t.order}. ${escapeHtml(t.title)}${mileTag}</div>
+              <div class="task-row-sub">${escapeHtml(t.path)} · L${t.start_line}-${t.end_line}</div>
+            </div>
+            <button class="mini-btn" title="Open file in editor" data-open-file="${escapeHtml(t.id)}">↗</button>
+          </div>`;
+      }).join("");
+      return `
+        <details class="phase-block" open>
+          <summary class="phase-summary">
+            <span>${idx + 1}. ${escapeHtml(g.phase.name)}</span>
+            <span class="muted">${doneInPhase}/${g.tasks.length}</span>
+          </summary>
+          <div class="phase-list">${items}</div>
+        </details>`;
+    }).join("");
+
+  const provList = (roadmap.provisioning || []).map((p) => (
+    `<div class="prov-row"><code>${escapeHtml(p.path)}</code> <span class="muted">(${escapeHtml(p.reason)})</span></div>`
+  )).join("");
+
+  return `
+    <section class="card roadmap-card">
+      <div class="section-label">Roadmap (${roadmap.progress.passed}/${roadmap.progress.total})</div>
+      ${phaseBlocks}
+      ${provList ? `<details class="prov-details"><summary class="muted">Provisioned files (${roadmap.provisioning.length} not retyped)</summary><div class="prov-list">${provList}</div></details>` : ""}
+    </section>`;
+}
+
+function renderSidebarHtml({ roadmap, detail, preflight, ghostMode = "inline", envOpen = false } = {}) {
+  const headerHtml = roadmap
+    ? `
+      <header class="hdr">
+        <div class="row-between">
+          <div class="repo-name">${escapeHtml(roadmap.repo.owner)}/${escapeHtml(roadmap.repo.name)}</div>
+          <span class="muted">@${escapeHtml((roadmap.repo.head_sha || "").slice(0, 7))}</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${roadmap.progress.percent}%"></div></div>
+        <div class="row-between muted" style="margin-top:4px;">
+          <span>${roadmap.progress.passed}/${roadmap.progress.total} tasks (${roadmap.progress.percent}%)</span>
+          <span>${escapeHtml(roadmap.history_trust)} · ${escapeHtml(roadmap.teaching_status)}</span>
+        </div>
+      </header>`
+    : "";
+
+  const repoEnv = roadmap && roadmap.session ? roadmap.session.repo_env : null;
+  const selectedId = detail && detail.task ? detail.task.id : (roadmap && roadmap.progress ? roadmap.progress.active_task_id : null);
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 8px;
+    font-family: var(--vscode-font-family, system-ui, sans-serif);
+    font-size: 12.5px;
+    color: var(--vscode-foreground);
+    background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  }
+  code { font-family: var(--vscode-editor-font-family, monospace); font-size: 11.5px; }
+  .hdr { padding: 6px 2px 10px; border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.25)); margin-bottom: 8px; }
+  .repo-name { font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .progress-track { height: 5px; background: rgba(128,128,128,0.25); border-radius: 99px; overflow: hidden; margin-top: 6px; }
+  .progress-fill { height: 100%; background: var(--vscode-testing-iconPassed, #22c55e); transition: width 0.2s ease; }
+
+  .card {
+    background: var(--vscode-editor-background, rgba(0,0,0,0.12));
+    border: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.25));
+    border-radius: 6px; padding: 9px 10px; margin-bottom: 8px;
+  }
+  .subcard {
+    margin-top: 8px; padding: 7px 8px; border-radius: 5px;
+    background: rgba(128,128,128,0.08); border: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.2));
+  }
+  .row-between { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .muted { opacity: 0.72; font-size: 11.5px; }
+  .kicker { font-size: 11px; opacity: 0.75; }
+  .task-title { font-size: 14px; margin: 4px 0 3px; line-height: 1.3; }
+  .section-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.7; font-weight: 700; margin-bottom: 6px; }
+
+  .pill { font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 99px; border: 1px solid currentColor; white-space: nowrap; }
+  .pill.passed { color: var(--vscode-testing-iconPassed, #22c55e); }
+  .pill.unlocked { color: var(--vscode-textLink-foreground, #60a5fa); }
+  .pill.milestone { color: var(--vscode-editorWarning-foreground, #f59e0b); }
+  .pill.regressed { color: var(--vscode-errorForeground, #ef4444); }
+  .pill.locked { opacity: 0.55; }
+
+  .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn {
+    border: none; border-radius: 4px; padding: 5px 9px; cursor: pointer; font-size: 12px; font-weight: 500;
+    background: var(--vscode-button-background, #2563eb); color: var(--vscode-button-foreground, #fff);
+  }
+  .btn:hover { background: var(--vscode-button-hoverBackground, #1d4ed8); }
+  .btn.secondary {
+    background: var(--vscode-button-secondaryBackground, rgba(128,128,128,0.22));
+    color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  }
+  .btn.warn { background: #b45309; color: #fff; }
+  .btn.full { width: 100%; }
+
+  .teach-box { font-size: 12px; line-height: 1.42; margin-bottom: 8px; }
+  .teach-item { margin-bottom: 5px; }
+  .teach-item ul { margin: 3px 0 0 16px; padding: 0; }
+
+  .checks-box { padding-top: 6px; border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.2)); }
+  .chk { display: flex; justify-content: space-between; gap: 6px; font-size: 11.5px; padding: 3px 0; }
+  .chk.ok { color: var(--vscode-testing-iconPassed, #22c55e); }
+  .chk.fail { color: var(--vscode-errorForeground, #ef4444); }
+
+  .milestone-box {
+    margin-top: 8px; padding: 8px; border-radius: 5px;
+    border: 1px solid var(--vscode-editorWarning-foreground, #d97706);
+    background: rgba(245, 158, 11, 0.08);
+  }
+  .mile-res { margin-top: 7px; font-size: 11.5px; }
+  .mile-res.ok { color: var(--vscode-testing-iconPassed, #22c55e); }
+  .mile-res.fail { color: var(--vscode-errorForeground, #ef4444); }
+  .mile-out {
+    margin: 5px 0 0; padding: 6px; border-radius: 4px; background: rgba(0,0,0,0.3);
+    color: var(--vscode-foreground); max-height: 180px; overflow: auto; white-space: pre-wrap; font-size: 11px;
+  }
+
+  .env-card summary { cursor: pointer; list-style: none; }
+  .env-body { margin-top: 8px; }
+  .env-row { display: flex; gap: 7px; align-items: flex-start; padding: 3px 0; font-size: 11.5px; }
+  .env-mark { font-weight: 700; min-width: 12px; }
+  .env-row.ok .env-mark { color: var(--vscode-testing-iconPassed, #22c55e); }
+  .env-row.fail .env-mark { color: var(--vscode-errorForeground, #ef4444); }
+  .env-row.opt .env-mark { opacity: 0.6; }
+
+  .phase-block { margin-bottom: 6px; }
+  .phase-summary { cursor: pointer; display: flex; justify-content: space-between; font-weight: 600; padding: 4px 2px; font-size: 12px; }
+  .phase-list { display: flex; flex-direction: column; gap: 3px; margin-top: 3px; }
+  .task-row {
+    display: flex; align-items: center; gap: 7px; padding: 5px 6px; border-radius: 5px; cursor: pointer;
+    border: 1px solid transparent;
+  }
+  .task-row:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.14)); }
+  .task-row.selected {
+    background: var(--vscode-list-activeSelectionBackground, rgba(59,130,246,0.22));
+    border-color: var(--vscode-focusBorder, #3b82f6);
+  }
+  .task-row.locked { opacity: 0.55; }
+  .st-icon { font-weight: 700; min-width: 14px; text-align: center; }
+  .st-icon.passed { color: var(--vscode-testing-iconPassed, #22c55e); }
+  .st-icon.unlocked { color: var(--vscode-textLink-foreground, #60a5fa); }
+  .st-icon.milestone { color: var(--vscode-editorWarning-foreground, #f59e0b); }
+  .st-icon.regressed { color: var(--vscode-errorForeground, #ef4444); }
+  .task-row-main { flex: 1; min-width: 0; }
+  .task-row-title { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .task-row-sub { font-size: 10.5px; opacity: 0.68; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tag { font-size: 9.5px; padding: 1px 4px; border-radius: 3px; background: rgba(245,158,11,0.2); color: #f59e0b; font-weight: 700; }
+  .mini-btn {
+    border: none; background: transparent; color: var(--vscode-foreground); opacity: 0.65;
+    cursor: pointer; padding: 2px 5px; border-radius: 3px; font-size: 12px;
+  }
+  .mini-btn:hover { opacity: 1; background: rgba(128,128,128,0.25); }
+  .prov-details { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.2)); }
+  .prov-list { max-height: 120px; overflow-y: auto; margin-top: 4px; }
+  .prov-row { font-size: 11px; padding: 2px 0; }
+</style>
+</head>
+<body>
+  ${headerHtml}
+  ${renderEnvSection(preflight, repoEnv, envOpen)}
+  ${renderActiveTaskCard(detail, ghostMode)}
+  ${renderRoadmapSection(roadmap, selectedId)}
+
+  <script>
+    const vscode = acquireVsCodeApi();
+    document.addEventListener("click", (ev) => {
+      const openFileBtn = ev.target.closest("[data-open-file]");
+      if (openFileBtn) {
+        ev.stopPropagation();
+        vscode.postMessage({ type: "openTaskFile", taskId: openFileBtn.dataset.openFile });
+        return;
+      }
+      const actionBtn = ev.target.closest("[data-msg]");
+      if (actionBtn) {
+        ev.stopPropagation();
+        vscode.postMessage({ type: actionBtn.dataset.msg, taskId: actionBtn.dataset.task || null });
+        return;
+      }
+      const row = ev.target.closest("[data-select-task]");
+      if (row) {
+        vscode.postMessage({ type: "selectTask", taskId: row.dataset.selectTask });
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+class HollowGitSidebarProvider {
+  constructor(onMessage) {
+    this.onMessage = onMessage;
+    this.view = null;
+    this.state = { roadmap: null, detail: null, preflight: null, ghostMode: "inline", envOpen: false };
+  }
+
+  resolveWebviewView(webviewView) {
+    this.view = webviewView;
+    webviewView.webview.options = { enableScripts: true };
+    webviewView.webview.onDidReceiveMessage((msg) => {
+      if (this.onMessage) this.onMessage(msg);
+    });
+    this.render();
+  }
+
+  update(patch) {
+    this.state = { ...this.state, ...patch };
+    this.render();
+  }
+
+  render() {
+    if (!this.view) return;
+    this.view.webview.html = renderSidebarHtml(this.state);
+  }
+}
+
+module.exports = { HollowGitSidebarProvider, renderSidebarHtml };

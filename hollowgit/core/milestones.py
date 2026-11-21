@@ -60,14 +60,24 @@ def _inside(path: str, root: str) -> bool:
     return path == root or path.startswith(root + os.sep)
 
 
-def _minimal_env(workspace: str) -> dict[str, str]:
+def _minimal_env(workspace: str, venv_dir: str | None = None) -> dict[str, str]:
     bindir = os.path.dirname(sys.executable)
-    extra_paths = [bindir, "/usr/local/bin", "/usr/bin", "/bin"]
+    extra_paths: list[str] = []
+    if venv_dir:
+        for sub in ("bin", "Scripts"):
+            cand = os.path.join(venv_dir, sub)
+            if os.path.isdir(cand):
+                extra_paths.append(cand)
+                break
+    node_bin = os.path.join(workspace, "node_modules", ".bin")
+    if os.path.isdir(node_bin):
+        extra_paths.append(node_bin)
+    extra_paths.extend([bindir, "/usr/local/bin", "/usr/bin", "/bin"])
     # Preserve Node bin dir if present on PATH so npm/bun/node test commands work.
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         if entry and ("nvm" in entry or "node" in entry or "bun" in entry) and entry not in extra_paths:
             extra_paths.append(entry)
-    return {
+    env = {
         "PATH": os.pathsep.join(extra_paths),
         "HOME": workspace,
         "LANG": "C.UTF-8",
@@ -76,16 +86,35 @@ def _minimal_env(workspace: str) -> dict[str, str]:
         "PYTHONHASHSEED": "0",
         "CI": "1",
     }
+    if venv_dir:
+        env["VIRTUAL_ENV"] = venv_dir
+    return env
 
 
-def _run_one(command: str, cwd: str, timeout_s: float, workspace: str) -> ExecResult:
+def _venv_python_for(venv_dir: str | None) -> str | None:
+    if not venv_dir:
+        return None
+    for rel in (os.path.join("bin", "python"), os.path.join("Scripts", "python.exe")):
+        cand = os.path.join(venv_dir, rel)
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _run_one(
+    command: str,
+    cwd: str,
+    timeout_s: float,
+    workspace: str,
+    venv_dir: str | None = None,
+) -> ExecResult:
     argv = shlex.split(command)
     if not argv:
         return ExecResult(False, False, "empty_command", command=command, cwd=cwd)
-    # Use the active Python interpreter when the command starts with bare `python`.
-    if argv[0] == "python":
-        argv[0] = sys.executable
-    env = _minimal_env(workspace)
+    # Prefer the repo's isolated virtualenv interpreter when present; fall back to sys.executable.
+    if argv[0] in {"python", "python3"}:
+        argv[0] = _venv_python_for(venv_dir) or sys.executable
+    env = _minimal_env(workspace, venv_dir=venv_dir)
     started = time.monotonic()
     try:
         proc = subprocess.Popen(
@@ -169,6 +198,7 @@ def run_milestone(
     workspace_trust: bool = False,
     location: str = "client",
     timeout_s: float | None = None,
+    venv_dir: str | None = None,
 ) -> ExecResult:
     """Run a milestone only in the learner workspace with both gates enabled."""
     if location != "client":
@@ -199,6 +229,7 @@ def run_milestone(
             command.get("command", ""), cwd,
             float(timeout_s if timeout_s is not None else command.get("timeout_s", 600)),
             workspace,
+            venv_dir=venv_dir,
         )
         results.append(result)
         if not result.ok:

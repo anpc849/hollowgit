@@ -23,7 +23,7 @@ from hollowgit.client.session import (
     save_and_check_file,
 )
 from hollowgit.client.url_check import resolve_source, validate_github_url
-from hollowgit.core import manifest, milestones, parsers, sample, validate
+from hollowgit.core import manifest, milestones, parsers, sample, validate, venv_mgr
 from hollowgit.server.app import ServerConfig, create_http_server
 from hollowgit.workbench.app import create_workbench_server
 
@@ -144,6 +144,34 @@ class CoreAndValidationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_github_url(bad)
         self.assertEqual(resolve_source("sample:good").kind, "sample")
+
+    def test_preflight_and_isolated_repo_venv(self):
+        env_report = venv_mgr.detect_environment()
+        self.assertTrue(env_report["ready"], f"preflight failed: {env_report}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            info = venv_mgr.ensure_repo_venv(tmp, force_python=True)
+            self.assertTrue(info["ready"], f"venv creation failed: {info}")
+            self.assertTrue(os.path.isfile(info["python_bin"]))
+            # Verify milestone execution actually uses the isolated repo venv interpreter.
+            m = {
+                "id": "m_venv",
+                "commands": [{
+                    "kind": "test",
+                    "command": "python -c \"import os, sys; print(os.path.realpath(sys.prefix))\"",
+                    "cwd": ".",
+                    "timeout_s": 15,
+                }],
+            }
+            res = milestones.run_milestone(
+                m, tmp, consent=True, workspace_trust=True, venv_dir=info["path"],
+            )
+            self.assertTrue(res.ok, f"venv milestone failed: {res}")
+            self.assertIn(os.path.realpath(info["path"]), res.output_tail)
+
+            # Dependency install refuses without explicit consent & workspace trust.
+            self.assertEqual(venv_mgr.install_repo_deps(tmp, consent=False, workspace_trust=True)["code"], "consent_required")
+            self.assertEqual(venv_mgr.install_repo_deps(tmp, consent=True, workspace_trust=False)["code"], "workspace_trust_required")
 
 
 class ServerMockIntegrationsTests(unittest.TestCase):

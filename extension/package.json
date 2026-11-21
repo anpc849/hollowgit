@@ -1,7 +1,7 @@
 {
   "name": "hollowgit",
   "displayName": "HollowGit",
-  "description": "Reconstruct public repositories task by task with AST+closure matching and consent-gated milestones.",
+  "description": "Reconstruct public repositories task by task with inline Ghost Code, AST+closure matching, isolated per-repo virtualenvs, and consent-gated milestones.",
   "version": "0.1.0",
   "publisher": "hollowgit",
   "engines": {
@@ -20,8 +20,9 @@
     "package": "vsce package --allow-missing-repository"
   },
   "activationEvents": [
-    "onView:hollowgit.roadmap",
+    "onView:hollowgit.panel",
     "onCommand:hollowgit.openRepo",
+    "onCommand:hollowgit.checkEnvironment",
     "workspaceContains:.hollowgit/session.json"
   ],
   "contributes": {
@@ -37,23 +38,44 @@
     "views": {
       "hollowgit": [
         {
-          "id": "hollowgit.roadmap",
-          "name": "Roadmap"
+          "type": "webview",
+          "id": "hollowgit.panel",
+          "name": "HollowGit"
         }
       ]
     },
     "commands": [
       {
         "command": "hollowgit.openRepo",
-        "title": "HollowGit: Open Repository"
+        "title": "HollowGit: Open Repository",
+        "icon": "$(repo-clone)"
       },
       {
         "command": "hollowgit.refreshRoadmap",
-        "title": "HollowGit: Refresh Roadmap"
+        "title": "HollowGit: Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "hollowgit.checkEnvironment",
+        "title": "HollowGit: Check Environment",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "hollowgit.openIsolatedTerminal",
+        "title": "HollowGit: Open Isolated Repo Terminal",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "hollowgit.installRepoDeps",
+        "title": "HollowGit: Install Repo Dependencies (in Isolated Venv)"
+      },
+      {
+        "command": "hollowgit.focusPanel",
+        "title": "HollowGit: Focus Panel"
       },
       {
         "command": "hollowgit.showTask",
-        "title": "HollowGit: Show Task"
+        "title": "HollowGit: Select Task"
       },
       {
         "command": "hollowgit.openTaskFile",
@@ -80,13 +102,23 @@
       "view/title": [
         {
           "command": "hollowgit.openRepo",
-          "when": "view == hollowgit.roadmap",
-          "group": "navigation"
+          "when": "view == hollowgit.panel",
+          "group": "navigation@1"
+        },
+        {
+          "command": "hollowgit.checkEnvironment",
+          "when": "view == hollowgit.panel",
+          "group": "navigation@2"
+        },
+        {
+          "command": "hollowgit.openIsolatedTerminal",
+          "when": "view == hollowgit.panel",
+          "group": "navigation@3"
         },
         {
           "command": "hollowgit.refreshRoadmap",
-          "when": "view == hollowgit.roadmap",
-          "group": "navigation"
+          "when": "view == hollowgit.panel",
+          "group": "navigation@4"
         }
       ]
     },
@@ -132,8 +164,5 @@
         }
       }
     }
-  },
-  "devDependencies": {
-    "@vscode/vsce": "^4.1.1"
   }
 }

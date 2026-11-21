@@ -82,6 +82,18 @@ class ClientBridge {
     if (timeout !== undefined) args.push("--timeout", String(timeout));
     return this.run(args);
   }
+
+  setupEnv(workspace) {
+    return this.run(["setup-env", "--workspace", workspace]);
+  }
+
+  installDeps(workspace, { consent, workspaceTrust, timeout }) {
+    const args = ["install-deps", "--workspace", workspace];
+    if (consent) args.push("--consent");
+    if (workspaceTrust) args.push("--workspace-trust");
+    if (timeout !== undefined) args.push("--timeout", String(timeout));
+    return this.run(args);
+  }
 }
 
 module.exports = { ClientBridge };

@@ -5,14 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 
+from hollowgit.core import venv_mgr
+
 from .session import (
     ClientError,
     get_roadmap_state,
     get_task_detail,
     init_session,
+    install_session_deps,
     materialize_provisioning,
     run_session_milestone,
     save_and_check_file,
+    setup_session_env,
 )
 from .storage import load_session_bundle
 from .url_check import resolve_source
@@ -56,6 +60,17 @@ def main(argv: list[str] | None = None) -> int:
     p_mile.add_argument("--workspace-trust", action="store_true")
     p_mile.add_argument("--timeout", type=float)
 
+    sub.add_parser("preflight")
+
+    p_env = sub.add_parser("setup-env")
+    p_env.add_argument("--workspace", required=True)
+
+    p_deps = sub.add_parser("install-deps")
+    p_deps.add_argument("--workspace", required=True)
+    p_deps.add_argument("--consent", action="store_true")
+    p_deps.add_argument("--workspace-trust", action="store_true")
+    p_deps.add_argument("--timeout", type=float, default=300.0)
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "validate-url":
@@ -87,6 +102,17 @@ def main(argv: list[str] | None = None) -> int:
             out = run_session_milestone(
                 args.workspace,
                 args.task_id,
+                consent=args.consent,
+                workspace_trust=args.workspace_trust,
+                timeout_s=args.timeout,
+            )
+        elif args.cmd == "preflight":
+            out = {"ok": True, **venv_mgr.detect_environment()}
+        elif args.cmd == "setup-env":
+            out = setup_session_env(args.workspace)
+        elif args.cmd == "install-deps":
+            out = install_session_deps(
+                args.workspace,
                 consent=args.consent,
                 workspace_trust=args.workspace_trust,
                 timeout_s=args.timeout,

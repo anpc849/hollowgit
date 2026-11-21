@@ -1,0 +1,123 @@
+"use strict";
+
+const path = require("path");
+
+function parseErrorLine(detail, fallbackLine = 0) {
+  const match = String(detail || "").match(/line\s+(\d+)/i);
+  if (match) {
+    return Math.max(0, Number(match[1]) - 1);
+  }
+  return Math.max(0, fallbackLine);
+}
+
+/**
+ * Native VS Code CodeLens bar at line 0 of the active task file so learners
+ * can see task status, toggle ghost mode, check code, or run milestones
+ * without leaving the editor.
+ */
+class HollowGitCodeLensProvider {
+  constructor(vscode, getState) {
+    this.vscode = vscode;
+    this.getState = getState;
+    this._onDidChangeCodeLenses = new vscode.EventEmitter();
+    this.onDidChangeCodeLenses = this._onDidChangeCodeLenses.event;
+  }
+
+  refresh() {
+    this._onDidChangeCodeLenses.fire();
+  }
+
+  provideCodeLenses(document) {
+    const { workspaceRoot, activeDetail, ghostMode } = this.getState();
+    if (!workspaceRoot || !activeDetail || !activeDetail.task || !document || !document.uri) {
+      return [];
+    }
+    const tf = activeDetail.task.target && activeDetail.task.target.files && activeDetail.task.target.files[0];
+    if (!tf) return [];
+    const expectedPath = path.join(workspaceRoot, ...tf.path.split("/"));
+    if (path.resolve(document.uri.fsPath) !== path.resolve(expectedPath)) {
+      return [];
+    }
+
+    const topRange = new this.vscode.Range(
+      new this.vscode.Position(0, 0),
+      new this.vscode.Position(0, 0),
+    );
+    const task = activeDetail.task;
+    const lenses = [
+      new this.vscode.CodeLens(topRange, {
+        title: `$(book) HollowGit #${task.order}: ${task.title} [${activeDetail.status}]`,
+        command: "hollowgit.focusPanel",
+      }),
+      new this.vscode.CodeLens(topRange, {
+        title: `$(sparkle) Ghost: ${ghostMode}`,
+        command: "hollowgit.toggleGhostText",
+      }),
+      new this.vscode.CodeLens(topRange, {
+        title: "$(check) Check Now",
+        command: "hollowgit.checkCurrentTask",
+      }),
+    ];
+    if (activeDetail.milestone) {
+      lenses.push(new this.vscode.CodeLens(topRange, {
+        title: `$(beaker) Run Milestone ${activeDetail.milestone.id}`,
+        command: "hollowgit.runMilestone",
+        arguments: [task.id],
+      }));
+    }
+    return lenses;
+  }
+}
+
+/**
+ * Native VS Code Diagnostics (squiggly underlines + Problems panel) for failed AST/directive/text checks.
+ */
+class HollowGitDiagnostics {
+  constructor(vscode) {
+    this.vscode = vscode;
+    this.collection = vscode.languages && vscode.languages.createDiagnosticCollection
+      ? vscode.languages.createDiagnosticCollection("hollowgit")
+      : { set() {}, delete() {}, clear() {}, dispose() {} };
+  }
+
+  updateForFile(workspaceRoot, relPath, checks, directives = []) {
+    if (!workspaceRoot || !relPath) return;
+    const fullPath = path.join(workspaceRoot, ...relPath.split("/"));
+    const uri = this.vscode.Uri.file(fullPath);
+    const failed = (checks || []).filter((c) => !c.ok && c.type !== "exec");
+    if (!failed.length) {
+      this.collection.delete(uri);
+      return;
+    }
+    const diagList = failed.map((chk) => {
+      let line = parseErrorLine(chk.detail, 0);
+      if (chk.type === "directive_match" && directives && directives.length) {
+        line = Math.max(0, (directives[0].line || 1) - 1);
+      }
+      const range = new this.vscode.Range(
+        new this.vscode.Position(line, 0),
+        new this.vscode.Position(line, 120),
+      );
+      const sev = this.vscode.DiagnosticSeverity ? this.vscode.DiagnosticSeverity.Error : 0;
+      const diag = new this.vscode.Diagnostic(
+        range,
+        `HollowGit [${chk.type}]: ${chk.detail}`,
+        sev,
+      );
+      diag.source = "HollowGit";
+      if (chk.code) diag.code = chk.code;
+      return diag;
+    });
+    this.collection.set(uri, diagList);
+  }
+
+  clear() {
+    this.collection.clear();
+  }
+
+  dispose() {
+    this.collection.dispose();
+  }
+}
+
+module.exports = { HollowGitCodeLensProvider, HollowGitDiagnostics, parseErrorLine };
