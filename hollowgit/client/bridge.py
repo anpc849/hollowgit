@@ -1,0 +1,107 @@
+"""JSON CLI bridge invoked off the main thread by the VS Code extension."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from .session import (
+    ClientError,
+    get_roadmap_state,
+    get_task_detail,
+    init_session,
+    materialize_provisioning,
+    run_session_milestone,
+    save_and_check_file,
+)
+from .storage import load_session_bundle
+from .url_check import resolve_source
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="hollowgit.client.bridge")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_url = sub.add_parser("validate-url")
+    p_url.add_argument("--source", required=True)
+    p_url.add_argument("--no-local", action="store_true")
+
+    p_init = sub.add_parser("init")
+    p_init.add_argument("--source", required=True)
+    p_init.add_argument("--workspace", required=True)
+    p_init.add_argument("--server-url", required=True)
+    p_init.add_argument("--storage-dir")
+    p_init.add_argument("--teaching-mode", default="auto")
+    p_init.add_argument("--no-excerpts", action="store_true")
+
+    p_road = sub.add_parser("roadmap")
+    p_road.add_argument("--workspace", required=True)
+
+    p_detail = sub.add_parser("task-detail")
+    p_detail.add_argument("--workspace", required=True)
+    p_detail.add_argument("--task-id")
+
+    p_save = sub.add_parser("on-save")
+    p_save.add_argument("--workspace", required=True)
+    p_save.add_argument("--path", required=True)
+    p_save.add_argument("--task-id")
+
+    p_mat = sub.add_parser("materialize")
+    p_mat.add_argument("--workspace", required=True)
+
+    p_mile = sub.add_parser("run-milestone")
+    p_mile.add_argument("--workspace", required=True)
+    p_mile.add_argument("--task-id", required=True)
+    p_mile.add_argument("--consent", action="store_true")
+    p_mile.add_argument("--workspace-trust", action="store_true")
+    p_mile.add_argument("--timeout", type=float)
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "validate-url":
+            spec = resolve_source(args.source, allow_local=not args.no_local)
+            out = {"ok": True, "source": spec.repo_meta(), "kind": spec.kind, "raw": spec.raw}
+        elif args.cmd == "init":
+            out = {
+                "ok": True,
+                "roadmap": init_session(
+                    args.source,
+                    args.workspace,
+                    args.server_url,
+                    storage_dir=args.storage_dir,
+                    include_excerpts=not args.no_excerpts,
+                    teaching_mode=args.teaching_mode,
+                ),
+            }
+        elif args.cmd == "roadmap":
+            out = {"ok": True, "roadmap": get_roadmap_state(args.workspace)}
+        elif args.cmd == "task-detail":
+            out = {"ok": True, "detail": get_task_detail(args.workspace, args.task_id)}
+        elif args.cmd == "on-save":
+            out = save_and_check_file(args.workspace, args.path, task_id=args.task_id)
+        elif args.cmd == "materialize":
+            session, plan, _ = load_session_bundle(args.workspace)
+            written = materialize_provisioning(session["workspace_dir"], plan, session["clone_dir"])
+            out = {"ok": True, "written": len(written), "files": written}
+        elif args.cmd == "run-milestone":
+            out = run_session_milestone(
+                args.workspace,
+                args.task_id,
+                consent=args.consent,
+                workspace_trust=args.workspace_trust,
+                timeout_s=args.timeout,
+            )
+        else:
+            out = {"ok": False, "error": "E_CMD", "message": f"unknown command {args.cmd}"}
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    except (ClientError, ValueError, FileNotFoundError) as exc:
+        code = getattr(exc, "code", type(exc).__name__)
+        msg = getattr(exc, "message", str(exc))
+        print(json.dumps({"ok": False, "error": code, "message": msg}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

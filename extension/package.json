@@ -1,0 +1,107 @@
+{
+  "name": "hollowgit",
+  "displayName": "HollowGit",
+  "description": "Reconstruct public repositories task by task with AST+closure matching and consent-gated milestones.",
+  "version": "0.1.0",
+  "publisher": "hollowgit",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Education",
+    "Other"
+  ],
+  "main": "./src/extension.js",
+  "scripts": {
+    "test": "node --test test/extension.test.js"
+  },
+  "activationEvents": [
+    "onView:hollowgit.roadmap",
+    "onCommand:hollowgit.openRepo",
+    "workspaceContains:.hollowgit/session.json"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "hollowgit",
+          "title": "HollowGit",
+          "icon": "$(book)"
+        }
+      ]
+    },
+    "views": {
+      "hollowgit": [
+        {
+          "id": "hollowgit.roadmap",
+          "name": "Roadmap"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "hollowgit.openRepo",
+        "title": "HollowGit: Open Repository"
+      },
+      {
+        "command": "hollowgit.refreshRoadmap",
+        "title": "HollowGit: Refresh Roadmap"
+      },
+      {
+        "command": "hollowgit.showTask",
+        "title": "HollowGit: Show Task"
+      },
+      {
+        "command": "hollowgit.checkCurrentTask",
+        "title": "HollowGit: Check Current Task"
+      },
+      {
+        "command": "hollowgit.runMilestone",
+        "title": "HollowGit: Run Milestone Tests"
+      },
+      {
+        "command": "hollowgit.materializeProvisioning",
+        "title": "HollowGit: Materialize Non-Authorable Files"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "hollowgit.openRepo",
+          "when": "view == hollowgit.roadmap",
+          "group": "navigation"
+        },
+        {
+          "command": "hollowgit.refreshRoadmap",
+          "when": "view == hollowgit.roadmap",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "HollowGit",
+      "properties": {
+        "hollowgit.serverUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8787",
+          "description": "Base URL of the HollowGit aicore planning server."
+        },
+        "hollowgit.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Python interpreter with HollowGit and tree-sitter installed."
+        },
+        "hollowgit.projectRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the HollowGit repository root (added to PYTHONPATH)."
+        },
+        "hollowgit.uploadExcerpts": {
+          "type": "boolean",
+          "default": true,
+          "description": "Upload bounded source excerpts for server-side LLM teaching when enabled on the server."
+        }
+      }
+    }
+  }
+}

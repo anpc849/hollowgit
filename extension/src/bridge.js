@@ -1,0 +1,87 @@
+"use strict";
+
+const { spawn } = require("child_process");
+const path = require("path");
+
+class ClientBridge {
+  constructor(options = {}) {
+    this.pythonPath = options.pythonPath || "python3";
+    this.projectRoot = options.projectRoot || path.resolve(__dirname, "..", "..");
+    this.storageDir = options.storageDir || "";
+  }
+
+  run(args) {
+    return new Promise((resolve, reject) => {
+      const env = { ...process.env };
+      if (this.projectRoot) {
+        env.PYTHONPATH = env.PYTHONPATH
+          ? `${this.projectRoot}${path.delimiter}${env.PYTHONPATH}`
+          : this.projectRoot;
+      }
+      if (this.storageDir) {
+        env.HOLLOWGIT_STORAGE_DIR = this.storageDir;
+      }
+      const child = spawn(this.pythonPath, ["-m", "hollowgit.client.bridge", ...args], {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
+      child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
+      child.on("error", (err) => reject(err));
+      child.on("close", () => {
+        try {
+          const parsed = JSON.parse(stdout.trim() || "{}");
+          if (parsed.ok === false) {
+            const error = new Error(parsed.message || parsed.error || "bridge command failed");
+            error.code = parsed.error || "E_BRIDGE";
+            error.payload = parsed;
+            reject(error);
+            return;
+          }
+          resolve(parsed);
+        } catch (err) {
+          reject(new Error(`Invalid bridge JSON output (${err.message}): ${stderr || stdout}`));
+        }
+      });
+    });
+  }
+
+  initSession({ source, workspace, serverUrl, uploadExcerpts = true }) {
+    const args = ["init", "--source", source, "--workspace", workspace, "--server-url", serverUrl];
+    if (this.storageDir) args.push("--storage-dir", this.storageDir);
+    if (!uploadExcerpts) args.push("--no-excerpts");
+    return this.run(args);
+  }
+
+  getRoadmap(workspace) {
+    return this.run(["roadmap", "--workspace", workspace]);
+  }
+
+  getTaskDetail(workspace, taskId) {
+    const args = ["task-detail", "--workspace", workspace];
+    if (taskId) args.push("--task-id", taskId);
+    return this.run(args);
+  }
+
+  onSave(workspace, relPath, taskId) {
+    const args = ["on-save", "--workspace", workspace, "--path", relPath];
+    if (taskId) args.push("--task-id", taskId);
+    return this.run(args);
+  }
+
+  materialize(workspace) {
+    return this.run(["materialize", "--workspace", workspace]);
+  }
+
+  runMilestone(workspace, taskId, { consent, workspaceTrust, timeout }) {
+    const args = ["run-milestone", "--workspace", workspace, "--task-id", taskId];
+    if (consent) args.push("--consent");
+    if (workspaceTrust) args.push("--workspace-trust");
+    if (timeout !== undefined) args.push("--timeout", String(timeout));
+    return this.run(args);
+  }
+}
+
+module.exports = { ClientBridge };

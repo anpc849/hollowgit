@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HollowGit MVP Workbench</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">HG</span>
+      <div>
+        <div class="brand-title">HollowGit MVP</div>
+        <div class="brand-sub" id="repoMeta">No repository loaded</div>
+      </div>
+    </div>
+    <div class="topbar-badges" id="statusBadges"></div>
+    <div class="topbar-actions">
+      <div class="progress-wrap" id="progressWrap" hidden>
+        <div class="progress-text" id="progressText">0 / 0</div>
+        <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+      </div>
+      <span class="server-pill" id="serverHealth">Checking server...</span>
+      <button class="btn primary" id="openNewModalBtn">+ Open Repo</button>
+    </div>
+  </header>
+
+  <main class="layout" id="mainLayout">
+    <aside class="sidebar">
+      <div class="sidebar-tabs">
+        <button class="tab active" data-tab="roadmap">Roadmap</button>
+        <button class="tab" data-tab="provisioning">Provisioned (<span id="provCount">0</span>)</button>
+      </div>
+      <div id="roadmapPane" class="pane-scroll"></div>
+      <div id="provisioningPane" class="pane-scroll" hidden></div>
+    </aside>
+
+    <section class="center-pane">
+      <div id="emptyState" class="empty-state">
+        <h2>Reconstruct any public repo, task by task</h2>
+        <p>Start a session from a public GitHub URL or choose one of the built-in offline repositories to test AST+closure matching, directive checks, provisioning, and consent-gated milestones.</p>
+        <button class="btn primary large" id="emptyStartBtn">Start Learning Session</button>
+      </div>
+
+      <div id="taskView" class="task-view" hidden>
+        <div class="task-header">
+          <div>
+            <div class="task-kicker" id="taskKicker"></div>
+            <h1 id="taskTitle"></h1>
+          </div>
+          <span class="status-pill" id="taskStatusPill"></span>
+        </div>
+
+        <div class="card teaching-card">
+          <div class="card-title">Teaching &amp; Context</div>
+          <div id="teachingBody"></div>
+        </div>
+
+        <div class="card checks-card">
+          <div class="card-title">Pass Checks (AST+closure · no token mode)</div>
+          <div id="checksBody"></div>
+        </div>
+
+        <div class="card target-card">
+          <div class="card-header-row">
+            <span class="card-title">Original Target Reference (from local clone blob)</span>
+            <span class="muted" id="targetRangeMeta"></span>
+          </div>
+          <pre class="code-view" id="targetCode"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="editor-pane">
+      <div class="editor-header">
+        <div>
+          <div class="editor-title" id="editorFilePath">Learner Workspace Editor</div>
+          <div class="muted" id="workspacePathHint">Workspace not initialised</div>
+        </div>
+        <div class="editor-actions">
+          <button class="btn" id="reloadDiskBtn" disabled>Reload from Disk</button>
+          <button class="btn" id="fillTargetBtn" title="Convenience helper for testing: fills the expected prefix into the editor" disabled>Fill Target (Test Helper)</button>
+          <button class="btn primary" id="saveCheckBtn" disabled>Save &amp; Check (Ctrl+S)</button>
+        </div>
+      </div>
+
+      <div id="milestoneBar" class="milestone-bar" hidden>
+        <div>
+          <strong id="milestoneBarTitle">Milestone Gate</strong>
+          <div class="muted" id="milestoneBarCmd"></div>
+        </div>
+        <button class="btn warn" id="openMilestoneModalBtn">Run Milestone Tests...</button>
+      </div>
+
+      <textarea id="codeEditor" class="code-editor" spellcheck="false" placeholder="Start a session and select an unlocked task to edit the learner workspace file here..."></textarea>
+
+      <div id="feedbackBar" class="feedback-bar" hidden></div>
+    </section>
+  </main>
+
+  <div id="newSessionModal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Start Learning Session</h3>
+        <button class="icon-btn" id="closeNewModalBtn">&times;</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="sourceInput">Public GitHub URL or Local Repo Path</label>
+        <input id="sourceInput" class="text-input" placeholder="https://github.com/owner/repo or sample:good">
+        <div class="quick-grid" id="quickSources"></div>
+
+        <div class="form-row">
+          <label class="checkbox-label">
+            <input type="checkbox" id="excerptsCheck" checked>
+            Upload bounded excerpts if server has OpenRouter LLM enabled
+          </label>
+        </div>
+
+        <div id="initError" class="error-box" hidden></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="cancelNewModalBtn">Cancel</button>
+        <button class="btn primary" id="confirmInitBtn">Clone &amp; Build Plan</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="milestoneModal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Milestone Test Execution Consent</h3>
+        <button class="icon-btn" id="closeMilestoneModalBtn">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="warn-note">
+          <strong>Not a sandbox:</strong> Running repository tests executes code locally in your learner workspace with a minimal environment and timeout, never on the server.
+        </p>
+        <div class="kv"><span>Command:</span><code id="modalMileCmd"></code></div>
+        <div class="kv"><span>Working dir:</span><code id="modalMileCwd"></code></div>
+        <div class="form-row">
+          <label class="checkbox-label">
+            <input type="checkbox" id="consentCheck">
+            I explicitly consent to run this test command locally
+          </label>
+        </div>
+        <div class="form-row">
+          <label class="checkbox-label">
+            <input type="checkbox" id="trustCheck">
+            I trust this learner workspace (Workspace Trust equivalent)
+          </label>
+        </div>
+        <pre id="milestoneOutput" class="milestone-output" hidden></pre>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="cancelMilestoneBtn">Close</button>
+        <button class="btn warn" id="confirmMilestoneBtn">Run Tests Locally</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
