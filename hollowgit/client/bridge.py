@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 
 from hollowgit.core import venv_mgr
 
 from .session import (
+    PREGEN_WINDOW,
     ClientError,
+    enrich_next_session_window,
     get_roadmap_state,
     get_task_detail,
     init_session,
@@ -35,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init = sub.add_parser("init")
     p_init.add_argument("--source", required=True)
     p_init.add_argument("--workspace", required=True)
-    p_init.add_argument("--server-url", required=True)
+    p_init.add_argument("--server-url", default="local")
     p_init.add_argument("--storage-dir")
     p_init.add_argument("--teaching-mode", default="auto")
     p_init.add_argument("--language-llm", default="en")
@@ -45,8 +48,17 @@ def main(argv: list[str] | None = None) -> int:
     p_lang.add_argument("--workspace", required=True)
     p_lang.add_argument("--language-llm", required=True)
     p_lang.add_argument("--server-url")
+    p_lang.add_argument("--storage-dir")
     p_lang.add_argument("--no-excerpts", action="store_true")
     p_lang.add_argument("--force-refresh", action="store_true")
+
+    p_enrich = sub.add_parser("enrich-next")
+    p_enrich.add_argument("--workspace", required=True)
+    p_enrich.add_argument("--start-task-id")
+    p_enrich.add_argument("--window-size", type=int, default=PREGEN_WINDOW)
+    p_enrich.add_argument("--server-url")
+    p_enrich.add_argument("--storage-dir")
+    p_enrich.add_argument("--force-refresh", action="store_true")
 
     p_road = sub.add_parser("roadmap")
     p_road.add_argument("--workspace", required=True)
@@ -88,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mode.add_argument("--mode", required=True, choices=["free-edit", "strict", "reset"])
 
     args = parser.parse_args(argv)
+    default_env_storage = os.environ.get("HOLLOWGIT_STORAGE_DIR") or None
     try:
         if args.cmd == "validate-url":
             spec = resolve_source(args.source, allow_local=not args.no_local)
@@ -99,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.source,
                     args.workspace,
                     args.server_url,
-                    storage_dir=args.storage_dir,
+                    storage_dir=args.storage_dir or default_env_storage,
                     include_excerpts=not args.no_excerpts,
                     teaching_mode=args.teaching_mode,
                     language_llm=args.language_llm,
@@ -112,10 +125,20 @@ def main(argv: list[str] | None = None) -> int:
                     args.workspace,
                     args.language_llm,
                     server_url=args.server_url,
+                    storage_dir=args.storage_dir or default_env_storage,
                     include_excerpts=not args.no_excerpts,
                     force_refresh=args.force_refresh,
                 ),
             }
+        elif args.cmd == "enrich-next":
+            out = enrich_next_session_window(
+                args.workspace,
+                start_task_id=args.start_task_id,
+                window_size=args.window_size,
+                server_url=args.server_url,
+                storage_dir=args.storage_dir or default_env_storage,
+                force_refresh=args.force_refresh,
+            )
         elif args.cmd == "roadmap":
             out = {"ok": True, "roadmap": get_roadmap_state(args.workspace)}
         elif args.cmd == "task-detail":

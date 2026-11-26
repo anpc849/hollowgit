@@ -13,9 +13,10 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 from hollowgit.client.session import (
+    enrich_next_session_window,
     get_roadmap_state,
     get_task_detail,
     init_session,
@@ -27,7 +28,12 @@ from hollowgit.client.session import (
 from hollowgit.client.url_check import resolve_source, validate_github_url
 from hollowgit.core import manifest, milestones, parsers, sample, validate, venv_mgr
 from hollowgit.server.app import ServerConfig, create_http_server
-from hollowgit.server.llm_teaching import extract_readme_context_deterministic, extract_task_slice_excerpt
+from hollowgit.server.llm_teaching import (
+    LLMConfig,
+    extract_readme_context_deterministic,
+    extract_task_slice_excerpt,
+    resolve_llm_config_from_env,
+)
 from hollowgit.workbench.app import create_workbench_server
 
 
@@ -807,6 +813,288 @@ class FullClientServerAndWorkbenchTests(unittest.TestCase):
                 service.close()
                 llm_srv.shutdown()
                 llm_srv.server_close()
+
+    def test_rolling_pregen_10_task_window_and_incremental_cache_merge(self):
+        """Verify 10-task initial concurrent window, on-demand enrich-batch, and SQLite cache merge."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a 14-module local git repo (> PREGEN_WINDOW=10 tasks).
+            repo_dir = os.path.join(tmp, "bigrepo")
+            os.makedirs(os.path.join(repo_dir, "pkg"), exist_ok=True)
+            with open(os.path.join(repo_dir, "README.md"), "w", encoding="utf-8") as fh:
+                fh.write("# BigRepo\n\nA 14-module Python package for testing rolling pre-generation.\n")
+            with open(os.path.join(repo_dir, "pkg", "__init__.py"), "w", encoding="utf-8") as fh:
+                fh.write('"""Package init."""\n')
+            for i in range(1, 15):
+                with open(os.path.join(repo_dir, "pkg", f"mod_{i:02d}.py"), "w", encoding="utf-8") as fh:
+                    fh.write(f"VALUE_{i} = {i}\n\ndef compute_{i}(x):\n    return x + VALUE_{i}\n")
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Tester",
+                "GIT_AUTHOR_EMAIL": "tester@example.com",
+                "GIT_COMMITTER_NAME": "Tester",
+                "GIT_COMMITTER_EMAIL": "tester@example.com",
+            }
+            subprocess.run(["git", "init", "-b", "main", repo_dir], check=True, capture_output=True)
+            subprocess.run(["git", "-C", repo_dir, "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", repo_dir, "commit", "-m", "init 14 modules"], check=True, capture_output=True, env=env)
+
+            lock = threading.Lock()
+            seen_task_excerpts: dict[str, str] = {}
+            call_count = {"n": 0}
+
+            class MockRollingLLM(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    user_msg = json.loads(req_body["messages"][1]["content"])
+                    with lock:
+                        call_count["n"] += 1
+
+                    if "readme_content" in user_msg:
+                        content = json.dumps({
+                            "readme_context": {
+                                "summary": "14-module rolling test repo.",
+                                "architecture_notes": ["Flat modular pkg."],
+                                "prerequisites": [],
+                                "python_version": None,
+                                "setup_commands": [],
+                                "run_commands": [],
+                                "test_commands": [],
+                            }
+                        })
+                    elif "phases" in user_msg:
+                        content = json.dumps({
+                            "phases": [
+                                {"id": p["id"], "name": p["default_name"] + " (AI)", "summary": "AI phase"}
+                                for p in user_msg["phases"]
+                            ]
+                        })
+                    else:
+                        items = user_msg.get("tasks", [])
+                        with lock:
+                            for t in items:
+                                seen_task_excerpts[t["id"]] = t.get("excerpt", "")
+                        content = json.dumps({
+                            "tasks": [
+                                {
+                                    "id": t["id"],
+                                    "title": f"[AI] {t['path']}",
+                                    "goal": f"Implement {t['path']}",
+                                    "why_here": "Fits dependency order.",
+                                    "walkthrough": [],
+                                    "senior_tradeoffs": ["Keep functions small."],
+                                }
+                                for t in items
+                            ]
+                        })
+                    reply = json.dumps({
+                        "choices": [{"message": {"content": content}}],
+                        "usage": {"prompt_tokens": 80, "completion_tokens": 40},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+
+            llm_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockRollingLLM)
+            threading.Thread(target=llm_srv.serve_forever, daemon=True).start()
+            llm_url = f"http://127.0.0.1:{llm_srv.server_address[1]}/v1/chat/completions"
+
+            cfg = ServerConfig(
+                host="127.0.0.1",
+                port=0,
+                cache_path=os.path.join(tmp, "rolling.sqlite3"),
+                openrouter_api_key="test-rolling-key",
+                openrouter_url=llm_url,
+            )
+            httpd, service = create_http_server(cfg)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            srv_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+            try:
+                ws = os.path.join(tmp, "ws-rolling")
+                storage = os.path.join(tmp, "storage-rolling")
+                roadmap = init_session(
+                    repo_dir, ws, srv_url, storage_dir=storage, language_llm="vi", setup_venv=False,
+                )
+                total = roadmap["progress"]["total"]
+                self.assertEqual(total, 15)  # pkg/__init__.py + 14 modules
+                roll = roadmap["rolling_enrichment"]
+                self.assertEqual(roll["enriched_count"], 10)
+                self.assertEqual(roll["pending_count"], 5)
+                self.assertFalse(roll["needs_prefetch"])  # 10 ahead >= threshold 4
+                for idx, t in enumerate(roadmap["tasks"]):
+                    if idx < 10:
+                        self.assertTrue(t["teaching_enriched"])
+                        self.assertTrue(t["title"].startswith("[AI] "))
+                    else:
+                        self.assertFalse(t["teaching_enriched"])
+
+                # Trigger on-demand rolling enrichment for tasks 11..15
+                task_11 = roadmap["tasks"][10]
+                batch_res = enrich_next_session_window(ws, start_task_id=task_11["id"], window_size=10)
+                self.assertTrue(batch_res["ok"])
+                self.assertEqual(batch_res["enriched_count"], 5)
+                self.assertFalse(batch_res["cached"])
+                roll_after = batch_res["roadmap"]["rolling_enrichment"]
+                self.assertEqual(roll_after["enriched_count"], 15)
+                self.assertEqual(roll_after["pending_count"], 0)
+                # Verify every single late task received its own full source excerpt!
+                for t in batch_res["roadmap"]["tasks"][10:]:
+                    self.assertTrue(t["teaching_enriched"])
+                    self.assertTrue(t["title"].startswith("[AI] "))
+                    self.assertTrue(seen_task_excerpts.get(t["id"], ""), f"missing excerpt for {t['path']}")
+
+                # Re-opening the same repo in a fresh workspace hits the merged SQLite cache at 0 LLM calls!
+                calls_before_reopen = call_count["n"]
+                ws2 = os.path.join(tmp, "ws-rolling-2")
+                roadmap2 = init_session(
+                    repo_dir, ws2, srv_url, storage_dir=storage, language_llm="vi", setup_venv=False,
+                )
+                self.assertTrue(roadmap2["session"]["cached_from_server"])
+                self.assertEqual(roadmap2["rolling_enrichment"]["enriched_count"], 15)
+                self.assertEqual(call_count["n"], calls_before_reopen)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                service.close()
+                llm_srv.shutdown()
+                llm_srv.server_close()
+
+    def test_local_first_zero_server_mode_and_ollama_without_api_key(self):
+        """Verify direct in-process Local-First planning + Ollama local LLM without API key."""
+        # 1. Verify env resolution for Ollama, LM Studio, OpenAI, Gemini, Off
+        ollama_env = resolve_llm_config_from_env({"HOLLOWGIT_LLM_PROVIDER": "ollama"})
+        self.assertTrue(ollama_env.configured)
+        self.assertFalse(ollama_env.requires_api_key)
+        self.assertEqual(ollama_env.endpoint_url, "http://127.0.0.1:11434/v1/chat/completions")
+
+        off_env = resolve_llm_config_from_env({"HOLLOWGIT_LLM_PROVIDER": "off", "OPENROUTER_API_KEY": "ignored"})
+        self.assertFalse(off_env.configured)
+
+        openai_env = resolve_llm_config_from_env({"OPENAI_API_KEY": "sk-test"})
+        self.assertTrue(openai_env.configured)
+        self.assertEqual(openai_env.provider, "openai")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_headers: list[str | None] = []
+            ollama_calls = {"n": 0}
+
+            class MockOllama(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    return
+
+                def do_POST(self):
+                    auth_headers.append(self.headers.get("Authorization"))
+                    ollama_calls["n"] += 1
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    user_msg = json.loads(req_body["messages"][1]["content"])
+                    if "readme_content" in user_msg:
+                        content = json.dumps({
+                            "readme_context": {
+                                "summary": "Local Ollama overview.",
+                                "architecture_notes": [],
+                                "prerequisites": [],
+                                "python_version": None,
+                                "setup_commands": [],
+                                "run_commands": [],
+                                "test_commands": [],
+                            }
+                        })
+                    elif "phases" in user_msg:
+                        content = json.dumps({
+                            "phases": [
+                                {"id": p["id"], "name": f"[Ollama] {p['default_name']}", "summary": "Local"}
+                                for p in user_msg["phases"]
+                            ]
+                        })
+                    else:
+                        content = json.dumps({
+                            "tasks": [
+                                {
+                                    "id": t["id"],
+                                    "title": f"[Ollama] {t['path']}",
+                                    "goal": "Generated locally by Ollama.",
+                                    "why_here": "Dependency order.",
+                                    "walkthrough": [],
+                                    "senior_tradeoffs": [],
+                                }
+                                for t in user_msg.get("tasks", [])
+                            ]
+                        })
+                    reply = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+
+            ollama_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockOllama)
+            threading.Thread(target=ollama_srv.serve_forever, daemon=True).start()
+            ollama_endpoint = f"http://127.0.0.1:{ollama_srv.server_address[1]}/v1/chat/completions"
+
+            try:
+                ws = os.path.join(tmp, "ws-local")
+                storage = os.path.join(tmp, "storage-local")
+                ollama_cfg = LLMConfig(
+                    provider="ollama",
+                    endpoint_url=ollama_endpoint,
+                    api_key="",
+                    model="qwen2.5-coder:7b",
+                    requires_api_key=False,
+                )
+                # Zero HollowGit HTTP server — server_url="local"!
+                road = init_session(
+                    "sample:good",
+                    ws,
+                    server_url="local",
+                    storage_dir=storage,
+                    language_llm="vi",
+                    setup_venv=False,
+                    llm_config=ollama_cfg,
+                )
+                self.assertEqual(road["session"]["server_url"], "local")
+                self.assertEqual(road["teaching_status"], "enriched")
+                self.assertTrue(road["tasks"][0]["title"].startswith("[Ollama] "))
+                self.assertTrue(os.path.isfile(os.path.join(storage, "local-cache.sqlite3")))
+                # Ollama calls must NOT send an Authorization header when api_key is empty!
+                self.assertTrue(auth_headers)
+                self.assertTrue(all(h is None for h in auth_headers))
+
+                # Second init in a fresh workspace hits the local SQLite cache at 0 Ollama calls!
+                calls_before = ollama_calls["n"]
+                ws2 = os.path.join(tmp, "ws-local-2")
+                road2 = init_session(
+                    "sample:good",
+                    ws2,
+                    server_url="local",
+                    storage_dir=storage,
+                    language_llm="vi",
+                    setup_venv=False,
+                    llm_config=ollama_cfg,
+                )
+                self.assertTrue(road2["session"]["cached_from_server"])
+                self.assertEqual(ollama_calls["n"], calls_before)
+
+                # Bridge CLI also works in zero-server local mode without any running server
+                ws_cli = os.path.join(tmp, "ws-cli-local")
+                env = {**os.environ, "HOLLOWGIT_LLM_PROVIDER": "off", "HOLLOWGIT_STORAGE_DIR": storage}
+                proc = subprocess.run(
+                    [sys.executable, "-m", "hollowgit.client.bridge", "init", "--source", "sample:good", "--workspace", ws_cli],
+                    capture_output=True, text=True, check=True, env=env,
+                )
+                cli_out = json.loads(proc.stdout)
+                self.assertTrue(cli_out["ok"])
+                self.assertEqual(cli_out["roadmap"]["session"]["server_url"], "local")
+                self.assertEqual(cli_out["roadmap"]["progress"]["total"], 7)
+            finally:
+                ollama_srv.shutdown()
+                ollama_srv.server_close()
 
 
 if __name__ == "__main__":

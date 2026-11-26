@@ -11,9 +11,9 @@ import urllib.request
 from datetime import datetime, timezone
 
 from hollowgit.core import gitio, venv_mgr
+from hollowgit.core.hydrate import hydrate_plan_from_clone
 from hollowgit.core.manifest import build_manifest, build_teaching_excerpts, find_readme_path, sha256_hex
 from hollowgit.core.milestones import run_milestone
-from hollowgit.core.plan import hydrate_plan_from_clone
 from hollowgit.core.sample import build_sample_repo
 from hollowgit.core.validate import run_checks, validate_plan
 
@@ -25,6 +25,17 @@ from .storage import (
     save_session_state,
 )
 from .url_check import resolve_source
+
+PREGEN_WINDOW = 10
+PREFETCH_THRESHOLD = 4
+
+
+def is_local_server_url(server_url: str | None) -> bool:
+    """Return True when HollowGit should run the planning engine directly in-process (zero-server)."""
+    if server_url is None:
+        return True
+    cleaned = str(server_url).strip().lower()
+    return cleaned in {"", "local", "direct", "in-process"}
 
 
 class ClientError(RuntimeError):
@@ -48,19 +59,7 @@ def _safe_join(workspace: str, rel_path: str) -> str:
     return full
 
 
-def upload_plan_request(
-    server_url: str,
-    manifest: dict,
-    *,
-    excerpts: dict[str, str] | None = None,
-    options: dict | None = None,
-    timeout_s: float = 130.0,
-) -> dict:
-    """Send gzipped POST /v1/plans to the aicore server."""
-    url = server_url.rstrip("/") + "/v1/plans"
-    body_obj: dict = {"manifest": manifest, "options": options or {}}
-    if excerpts:
-        body_obj["excerpts"] = excerpts
+def _post_gzip_json(url: str, body_obj: dict, *, timeout_s: float = 130.0) -> dict:
     raw = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     compressed = gzip.compress(raw)
     req = urllib.request.Request(
@@ -89,6 +88,102 @@ def upload_plan_request(
         ) from err
     except (urllib.error.URLError, TimeoutError, OSError) as err:
         raise ClientError("E_SERVER_UNREACHABLE", f"Cannot reach aicore server at {url}: {err}") from err
+
+
+def upload_plan_request(
+    server_url: str,
+    manifest: dict,
+    *,
+    excerpts: dict[str, str] | None = None,
+    options: dict | None = None,
+    timeout_s: float = 130.0,
+) -> dict:
+    """Send gzipped POST /v1/plans to the aicore server."""
+    url = server_url.rstrip("/") + "/v1/plans"
+    body_obj: dict = {"manifest": manifest, "options": options or {}}
+    if excerpts:
+        body_obj["excerpts"] = excerpts
+    return _post_gzip_json(url, body_obj, timeout_s=timeout_s)
+
+
+def upload_enrich_batch_request(
+    server_url: str,
+    payload: dict,
+    *,
+    timeout_s: float = 90.0,
+) -> dict:
+    """Send gzipped POST /v1/plans/enrich-batch to the aicore server."""
+    url = server_url.rstrip("/") + "/v1/plans/enrich-batch"
+    return _post_gzip_json(url, payload, timeout_s=timeout_s)
+
+
+def _open_local_aicore_service(storage_dir: str | None = None, *, llm_config=None):
+    """Instantiate an in-process ``AicoreService`` backed by a local SQLite cache."""
+    from hollowgit.server.app import AicoreService, ServerConfig
+    from hollowgit.server.llm_teaching import resolve_llm_config_from_env
+
+    storage = storage_dir or default_storage_dir()
+    cache_path = os.path.join(storage, "local-cache.sqlite3")
+    resolved_llm = llm_config if llm_config is not None else resolve_llm_config_from_env()
+    cfg = ServerConfig(
+        cache_path=cache_path,
+        verify_github=False,
+        llm_config=resolved_llm,
+    )
+    return AicoreService(cfg)
+
+
+def _request_plan(
+    server_url: str | None,
+    manifest: dict,
+    *,
+    excerpts: dict[str, str] | None = None,
+    options: dict | None = None,
+    storage_dir: str | None = None,
+    llm_config=None,
+) -> dict:
+    """Request a plan via direct local in-process planning or remote HTTP server."""
+    if is_local_server_url(server_url):
+        service = _open_local_aicore_service(storage_dir=storage_dir, llm_config=llm_config)
+        try:
+            body_obj: dict = {"manifest": manifest, "options": options or {}}
+            if excerpts:
+                body_obj["excerpts"] = excerpts
+            status, result = service.create_plan(body_obj)
+            if status != 200:
+                raise ClientError(
+                    result.get("error", f"LOCAL_{status}"),
+                    result.get("message", f"local planner returned status {status}"),
+                    result,
+                )
+            return result
+        finally:
+            service.close()
+    return upload_plan_request(server_url or "", manifest, excerpts=excerpts, options=options)
+
+
+def _request_enrich_batch(
+    server_url: str | None,
+    payload: dict,
+    *,
+    storage_dir: str | None = None,
+    llm_config=None,
+) -> dict:
+    """Enrich a rolling batch of tasks locally in-process or via HTTP server."""
+    if is_local_server_url(server_url):
+        service = _open_local_aicore_service(storage_dir=storage_dir, llm_config=llm_config)
+        try:
+            status, result = service.enrich_batch(payload)
+            if status != 200:
+                raise ClientError(
+                    result.get("error", f"LOCAL_{status}"),
+                    result.get("message", f"local batch enrichment returned status {status}"),
+                    result,
+                )
+            return result
+        finally:
+            service.close()
+    return upload_enrich_batch_request(server_url or "", payload)
 
 
 def materialize_provisioning(workspace_dir: str, plan: dict, clone_dir: str) -> list[dict]:
@@ -149,7 +244,7 @@ def _load_target_blobs(plan: dict, clone_dir: str, target_paths: set[str] | None
 def init_session(
     source: str,
     workspace_dir: str,
-    server_url: str,
+    server_url: str = "local",
     *,
     storage_dir: str | None = None,
     allow_local: bool = True,
@@ -159,9 +254,12 @@ def init_session(
     enable_milestones: bool = True,
     materialize_now: bool = True,
     setup_venv: bool = True,
+    initial_window: int | None = None,
+    llm_config=None,
 ) -> dict:
-    """Clone -> extract manifest -> request plan from server -> verify -> prepare learner workspace."""
+    """Clone -> extract manifest -> plan (local-first or HTTP server) -> verify -> prepare learner workspace."""
     storage = storage_dir or default_storage_dir()
+    normalized_server = "local" if is_local_server_url(server_url) else server_url
     spec = resolve_source(source, allow_local=allow_local)
 
     clone_source_url = spec.clone_url
@@ -187,15 +285,20 @@ def init_session(
         clone_info={"mode": clone_res.mode, "filter_used": clone_res.filter_used},
     )
     excerpts = build_teaching_excerpts(extraction) if include_excerpts else None
-    response = upload_plan_request(
-        server_url,
+    plan_options: dict = {
+        "teaching_mode": teaching_mode,
+        "language_llm": language_llm,
+        "enable_milestones": enable_milestones,
+    }
+    if initial_window is not None:
+        plan_options["initial_window"] = int(initial_window)
+    response = _request_plan(
+        normalized_server,
         extraction.manifest,
         excerpts=excerpts,
-        options={
-            "teaching_mode": teaching_mode,
-            "language_llm": language_llm,
-            "enable_milestones": enable_milestones,
-        },
+        options=plan_options,
+        storage_dir=storage,
+        llm_config=llm_config,
     )
     plan = response["plan"]
 
@@ -246,7 +349,8 @@ def init_session(
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": spec.raw,
         "source_kind": spec.kind,
-        "server_url": server_url,
+        "server_url": normalized_server,
+        "storage_dir": storage,
         "clone_dir": final_clone,
         "workspace_dir": workspace_abs,
         "plan_id": plan["plan_id"],
@@ -286,6 +390,11 @@ def _compute_task_statuses(session: dict, plan: dict) -> list[dict]:
         else:
             status = "locked"
         tf = task["target"]["files"][0]
+        teaching_enriched = (
+            bool(task["teaching_enriched"])
+            if "teaching_enriched" in task
+            else float((task.get("confidence") or {}).get("teaching") or 0) > 0
+        )
         out.append({
             "id": tid,
             "order": task["order"],
@@ -303,6 +412,7 @@ def _compute_task_statuses(session: dict, plan: dict) -> list[dict]:
             "status": status,
             "has_directives": any(c["type"] == "directive_match" for c in task["pass"]["checks"]),
             "confidence": task.get("confidence", {}),
+            "teaching_enriched": teaching_enriched,
         })
     return out
 
@@ -337,6 +447,28 @@ def get_roadmap_state(workspace_dir: str) -> dict:
     passed_count = sum(1 for t in tasks if t["status"] == "passed")
     graduated = bool(session.get("graduated", False))
     complete = (passed_count == len(tasks) and len(tasks) > 0) or graduated
+    enriched_count = sum(1 for t in tasks if t.get("teaching_enriched"))
+    pending_count = max(0, len(tasks) - enriched_count)
+    active_idx = next((idx for idx, t in enumerate(tasks) if t["id"] == active), 0)
+    ahead_enriched = 0
+    for t in tasks[active_idx:]:
+        if t.get("teaching_enriched"):
+            ahead_enriched += 1
+        else:
+            break
+    llm_active = bool(
+        plan.get("teaching_status") in {"enriched", "degraded"}
+        or (session.get("llm_stats") or {}).get("enabled")
+    )
+    rolling_enrichment = {
+        "window_size": int((plan.get("rolling_enrichment") or {}).get("window_size", PREGEN_WINDOW)),
+        "enriched_count": enriched_count,
+        "total_tasks": len(tasks),
+        "pending_count": pending_count,
+        "ahead_enriched": ahead_enriched,
+        "prefetch_threshold": PREFETCH_THRESHOLD,
+        "needs_prefetch": bool(llm_active and pending_count > 0 and ahead_enriched < PREFETCH_THRESHOLD),
+    }
     return {
         "session": {
             "workspace_dir": session["workspace_dir"],
@@ -356,6 +488,7 @@ def get_roadmap_state(workspace_dir: str) -> dict:
         "history_trust": plan.get("history_trust", "unverified"),
         "teaching_status": plan.get("teaching_status", "deterministic"),
         "teaching_language": plan.get("teaching_language", session.get("language_llm", "en")),
+        "rolling_enrichment": rolling_enrichment,
         "readme_context": plan.get("readme_context"),
         "phases": plan["phases"],
         "tasks": tasks,
@@ -663,13 +796,18 @@ def refresh_session_language(
     language_llm: str,
     *,
     server_url: str | None = None,
+    storage_dir: str | None = None,
     include_excerpts: bool = True,
     force_refresh: bool = False,
+    initial_window: int | None = None,
+    llm_config=None,
 ) -> dict:
     """Re-fetch teaching prose for the current session in another language while preserving progress."""
     session, old_plan, manifest = load_session_bundle(workspace_dir)
     ws = session["workspace_dir"]
-    target_server = server_url or session["server_url"]
+    raw_server = server_url if server_url is not None else session.get("server_url", "local")
+    target_server = "local" if is_local_server_url(raw_server) else raw_server
+    storage = storage_dir or session.get("storage_dir") or default_storage_dir()
 
     excerpts: dict[str, str] | None = None
     if include_excerpts:
@@ -699,16 +837,21 @@ def refresh_session_language(
             excerpts[rel_path] = snippet.decode("utf-8", "replace")
             used += len(snippet)
 
-    response = upload_plan_request(
+    plan_options: dict = {
+        "teaching_mode": "auto",
+        "language_llm": language_llm,
+        "enable_milestones": True,
+        "force_refresh": force_refresh,
+    }
+    if initial_window is not None:
+        plan_options["initial_window"] = int(initial_window)
+    response = _request_plan(
         target_server,
         manifest,
         excerpts=excerpts,
-        options={
-            "teaching_mode": "auto",
-            "language_llm": language_llm,
-            "enable_milestones": True,
-            "force_refresh": force_refresh,
-        },
+        options=plan_options,
+        storage_dir=storage,
+        llm_config=llm_config,
     )
     new_plan = response["plan"]
     hydrated_blobs = hydrate_plan_from_clone(new_plan, session["clone_dir"], manifest)
@@ -721,6 +864,7 @@ def refresh_session_language(
         )
 
     session["server_url"] = target_server
+    session["storage_dir"] = storage
     session["plan_id"] = new_plan["plan_id"]
     session["language_llm"] = new_plan.get("teaching_language", language_llm)
     session["cached_from_server"] = bool(response.get("cached", False))
@@ -728,6 +872,106 @@ def refresh_session_language(
     session["llm_stats"] = response.get("llm_stats", {})
     save_session_bundle(ws, session, new_plan, manifest)
     return get_roadmap_state(ws)
+
+
+def enrich_next_session_window(
+    workspace_dir: str,
+    *,
+    start_task_id: str | None = None,
+    window_size: int = PREGEN_WINDOW,
+    server_url: str | None = None,
+    storage_dir: str | None = None,
+    llm_config=None,
+    force_refresh: bool = False,
+) -> dict:
+    """Enrich the next rolling window (up to 10 unenriched tasks) with full per-batch excerpts.
+
+    Works seamlessly in both Local-First zero-server mode and HTTP server mode, merging
+    newly enriched prose into local ``.hollowgit/plan.json`` (and server/local SQLite cache)
+    without altering task order, cuts, dependencies, or learner progress.
+    """
+    from hollowgit.server.llm_teaching import MAX_BATCH_WINDOW, apply_task_enrichment_updates
+
+    session, plan, manifest = load_session_bundle(workspace_dir)
+    ws = session["workspace_dir"]
+    raw_server = server_url if server_url is not None else session.get("server_url", "local")
+    target_server = "local" if is_local_server_url(raw_server) else raw_server
+    storage = storage_dir or session.get("storage_dir") or default_storage_dir()
+
+    tasks = plan.get("tasks") or []
+    limit = max(1, min(MAX_BATCH_WINDOW, int(window_size or PREGEN_WINDOW)))
+
+    def _is_enriched(t: dict) -> bool:
+        if "teaching_enriched" in t:
+            return bool(t["teaching_enriched"])
+        return float((t.get("confidence") or {}).get("teaching") or 0) > 0
+
+    anchor_id = start_task_id
+    if anchor_id is None:
+        statuses = _compute_task_statuses(session, plan)
+        anchor_id = next(
+            (t["id"] for t in statuses if t["status"] in {"regressed", "milestone_pending", "unlocked"}),
+            tasks[0]["id"] if tasks else None,
+        )
+    start_idx = next((idx for idx, t in enumerate(tasks) if t["id"] == anchor_id), 0)
+
+    # Pick up to `limit` unenriched tasks at or after `start_idx` (wrapping to earlier unenriched if none ahead).
+    candidates = [t for t in tasks[start_idx:] if force_refresh or not _is_enriched(t)]
+    if not candidates:
+        candidates = [t for t in tasks[:start_idx] if force_refresh or not _is_enriched(t)]
+    batch_tasks = candidates[:limit]
+
+    if not batch_tasks:
+        return {
+            "ok": True,
+            "enriched_count": 0,
+            "enriched_task_ids": [],
+            "skipped": True,
+            "roadmap": get_roadmap_state(ws),
+        }
+
+    # Extract full per-file excerpts (up to 32 KB/file) strictly for files in this rolling batch.
+    batch_paths = {t["target"]["files"][0]["path"] for t in batch_tasks}
+    blobs = _load_target_blobs(plan, session["clone_dir"], batch_paths)
+    batch_excerpts: dict[str, str] = {}
+    for rel_path in sorted(batch_paths):
+        raw = blobs.get(rel_path)
+        if raw is not None:
+            batch_excerpts[rel_path] = raw[:32_000].decode("utf-8", "replace")
+
+    dep_paths_by_id = {t["id"]: t["target"]["files"][0]["path"] for t in tasks}
+    language_llm = session.get("language_llm") or plan.get("teaching_language") or "en"
+    payload = {
+        "plan_id": plan["plan_id"],
+        "repo": plan["repo"],
+        "manifest_hash": plan.get("manifest_hash"),
+        "language_llm": language_llm,
+        "readme_context": plan.get("readme_context"),
+        "tasks": batch_tasks,
+        "excerpts": batch_excerpts,
+        "dep_paths_by_id": dep_paths_by_id,
+        "force_refresh": force_refresh,
+    }
+    response = _request_enrich_batch(
+        target_server,
+        payload,
+        storage_dir=storage,
+        llm_config=llm_config,
+    )
+    updates = response.get("updates") or {}
+    applied_ids = apply_task_enrichment_updates(plan, updates)
+    if applied_ids:
+        session["llm_stats"] = response.get("llm_stats", session.get("llm_stats", {}))
+        save_session_bundle(ws, session, plan, manifest)
+
+    return {
+        "ok": True,
+        "enriched_count": len(applied_ids),
+        "enriched_task_ids": applied_ids,
+        "cached": bool(response.get("cached", False)),
+        "llm_stats": response.get("llm_stats", {}),
+        "roadmap": get_roadmap_state(ws),
+    }
 
 
 def _load_config_blobs_from_clone(clone_dir: str, manifest: dict) -> dict[str, bytes]:

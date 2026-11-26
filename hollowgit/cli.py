@@ -8,7 +8,9 @@ import sys
 import threading
 
 from hollowgit.client.session import (
+    PREGEN_WINDOW,
     ClientError,
+    enrich_next_session_window,
     get_roadmap_state,
     get_task_detail,
     init_session,
@@ -17,6 +19,7 @@ from hollowgit.client.session import (
 )
 from hollowgit.client.storage import default_storage_dir
 from hollowgit.server.app import ServerConfig, create_http_server, serve_forever
+from hollowgit.server.llm_teaching import resolve_llm_config_from_env
 from hollowgit.workbench.app import create_workbench_server
 
 
@@ -38,20 +41,16 @@ def _load_env_file(path: str | None) -> None:
                     os.environ[key] = val.strip().strip('"').strip("'")
 
 
-def _openrouter_key() -> str | None:
-    return os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENROUTER_KEY")
-
-
 def _server_config_from_args(args) -> ServerConfig:
     _load_env_file(getattr(args, "env_file", None))
+    llm_cfg = resolve_llm_config_from_env()
     return ServerConfig(
         host=args.host,
         port=args.port,
         cache_path=args.cache_path,
         verify_github=args.verify_github,
         github_token=os.environ.get("GITHUB_TOKEN"),
-        openrouter_api_key=_openrouter_key(),
-        openrouter_model=os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-flash"),
+        llm_config=llm_cfg,
     )
 
 
@@ -67,14 +66,14 @@ def _cmd_workbench(args) -> int:
     server_url = args.server_url
 
     if args.auto_start_server:
+        llm_cfg = resolve_llm_config_from_env()
         cfg = ServerConfig(
             host=args.host,
             port=args.server_port,
             cache_path=args.cache_path,
             verify_github=args.verify_github,
             github_token=os.environ.get("GITHUB_TOKEN"),
-            openrouter_api_key=_openrouter_key(),
-            openrouter_model=os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-flash"),
+            llm_config=llm_cfg,
         )
         api_server, api_service = create_http_server(cfg)
         s_host, s_port = api_server.server_address
@@ -82,7 +81,12 @@ def _cmd_workbench(args) -> int:
         thread = threading.Thread(target=api_server.serve_forever, daemon=True)
         thread.start()
         print(f"HollowGit aicore server:  {server_url}")
-        print(f"  LLM teaching:           {'OpenRouter (' + cfg.openrouter_model + ')' if api_service.enricher.configured else 'deterministic (set OPENROUTER_API_KEY to enable)'}")
+        llm_desc = (
+            f"{api_service.enricher.provider} ({api_service.enricher.model})"
+            if api_service.enricher.configured
+            else "deterministic (set HOLLOWGIT_LLM_PROVIDER=ollama or OPENROUTER_API_KEY to enable)"
+        )
+        print(f"  LLM teaching:           {llm_desc}")
 
     wb_httpd, _state = create_workbench_server(
         host=args.host,
@@ -110,6 +114,7 @@ def _cmd_workbench(args) -> int:
 
 
 def _cmd_start(args) -> int:
+    _load_env_file(getattr(args, "env_file", None))
     roadmap = init_session(
         args.source,
         args.workspace,
@@ -117,15 +122,32 @@ def _cmd_start(args) -> int:
         storage_dir=args.storage_dir,
         include_excerpts=not args.no_excerpts,
         teaching_mode=args.teaching_mode,
+        language_llm=args.language_llm,
         enable_milestones=not args.no_milestones,
     )
     p = roadmap["progress"]
     r = roadmap["repo"]
+    roll = roadmap.get("rolling_enrichment") or {}
     print(f"Session ready: {r['owner']}/{r['name']} @ {r['head_sha'][:7]}")
     print(f"  Workspace:   {roadmap['session']['workspace_dir']}")
-    print(f"  Tasks:       {p['total']} (provisioned: {len(roadmap['provisioning'])}, milestones: {len(roadmap['milestones'])})")
+    print(f"  Mode:        {roadmap['session']['server_url']}")
+    print(f"  Tasks:       {p['total']} (enriched: {roll.get('enriched_count', 0)}/{p['total']}, provisioned: {len(roadmap['provisioning'])}, milestones: {len(roadmap['milestones'])})")
     print(f"  Cache hit:   {roadmap['session']['cached_from_server']} | history_trust: {roadmap['history_trust']} | teaching: {roadmap['teaching_status']}")
     print(f"  Next task:   {p['active_task_id']}")
+    return 0
+
+
+def _cmd_enrich(args) -> int:
+    _load_env_file(getattr(args, "env_file", None))
+    res = enrich_next_session_window(
+        args.workspace,
+        start_task_id=args.start_task_id,
+        window_size=args.window_size,
+        server_url=args.server_url,
+        force_refresh=args.force_refresh,
+    )
+    roll = (res.get("roadmap") or {}).get("rolling_enrichment") or {}
+    print(f"Enriched {res.get('enriched_count', 0)} task(s) (total enriched: {roll.get('enriched_count', 0)}/{roll.get('total_tasks', 0)}).")
     return 0
 
 
@@ -220,12 +242,23 @@ def main(argv: list[str] | None = None) -> int:
     p_start = sub.add_parser("start", help="Initialise a learner workspace from a GitHub URL or local repo")
     p_start.add_argument("source", help="Public GitHub URL, sample:good|notests|failing|hanging, or local repo path")
     p_start.add_argument("--workspace", required=True)
-    p_start.add_argument("--server-url", default="http://127.0.0.1:8787")
+    p_start.add_argument("--server-url", default="local", help="'local' (default, zero-server) or HTTP aicore server URL")
     p_start.add_argument("--storage-dir")
     p_start.add_argument("--teaching-mode", default="auto", choices=["auto", "deterministic"])
+    p_start.add_argument("--language-llm", default="en")
+    p_start.add_argument("--env-file", help="Optional KEY=VALUE env file to load for BYOK LLM")
     p_start.add_argument("--no-excerpts", action="store_true")
     p_start.add_argument("--no-milestones", action="store_true")
     p_start.set_defaults(func=_cmd_start)
+
+    p_enr = sub.add_parser("enrich", help="Enrich the next rolling window of unenriched tasks")
+    p_enr.add_argument("--workspace", required=True)
+    p_enr.add_argument("--start-task-id")
+    p_enr.add_argument("--window-size", type=int, default=PREGEN_WINDOW)
+    p_enr.add_argument("--server-url")
+    p_enr.add_argument("--env-file", help="Optional KEY=VALUE env file to load for BYOK LLM")
+    p_enr.add_argument("--force-refresh", action="store_true")
+    p_enr.set_defaults(func=_cmd_enrich)
 
     p_st = sub.add_parser("status", help="Show roadmap progress for a learner workspace")
     p_st.add_argument("--workspace", required=True)

@@ -1,4 +1,10 @@
-"""HollowGit aicore HTTP server (POST /v1/plans, GET /v1/plans/<id>, GET /health).
+"""HollowGit aicore HTTP server & in-process service.
+
+Routes:
+- ``GET  /health``
+- ``POST /v1/plans``             (initial plan + first PREGEN_WINDOW=10 tasks)
+- ``POST /v1/plans/enrich-batch`` (on-demand rolling 10-task enrichment + cache merge)
+- ``GET  /v1/plans/<id>``
 
 The server NEVER clones a repository and NEVER runs a git binary on user input.
 """
@@ -20,10 +26,16 @@ from hollowgit.core.validate import validate_manifest, validate_plan
 from .cache import PlanCache
 from .github_verify import GitHubVerifier
 from .llm_teaching import (
+    MAX_BATCH_WINDOW,
+    PREGEN_WINDOW,
     SUPPORTED_LANGUAGES,
-    OpenRouterEnricher,
+    LLMConfig,
+    OpenAICompatibleEnricher,
+    apply_task_enrichment_updates,
+    compute_rolling_summary,
     extract_readme_context_deterministic,
     normalize_language,
+    resolve_llm_config,
 )
 
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MB
@@ -37,13 +49,21 @@ class ServerConfig:
     verify_github: bool = False
     github_token: str | None = None
     github_api_base: str = "https://api.github.com"
+    # Legacy OpenRouter fields (kept for full backward compatibility)
     openrouter_api_key: str | None = None
     openrouter_model: str = "google/gemini-2.5-flash"
     openrouter_url: str = "https://openrouter.ai/api/v1/chat/completions"
+    # Provider-agnostic OpenAI-compatible LLM fields (Ollama, LM Studio, OpenAI, Gemini, OpenRouter, Custom)
+    llm_provider: str | None = None
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str | None = None
+    llm_config: LLMConfig | None = None
+    initial_enrichment_window: int = PREGEN_WINDOW
 
 
 class AicoreService:
-    """Core request processor, usable directly in tests or behind ThreadingHTTPServer."""
+    """Core request processor, usable directly in-process (Local-First) or behind ThreadingHTTPServer."""
 
     def __init__(self, config: ServerConfig):
         self.config = config
@@ -53,11 +73,23 @@ class AicoreService:
             token=config.github_token,
             api_base=config.github_api_base,
         )
-        self.enricher = OpenRouterEnricher(
-            api_key=config.openrouter_api_key,
-            model=config.openrouter_model,
-            endpoint_url=config.openrouter_url,
-        )
+        if config.llm_config is not None:
+            self.enricher = OpenAICompatibleEnricher.from_config(config.llm_config)
+        elif config.llm_provider or config.llm_base_url or config.llm_api_key:
+            resolved = resolve_llm_config(
+                provider=config.llm_provider,
+                base_url=config.llm_base_url,
+                api_key=config.llm_api_key or config.openrouter_api_key,
+                model=config.llm_model or config.openrouter_model,
+            )
+            self.enricher = OpenAICompatibleEnricher.from_config(resolved)
+        else:
+            self.enricher = OpenAICompatibleEnricher(
+                provider="openrouter",
+                api_key=config.openrouter_api_key,
+                model=config.openrouter_model,
+                endpoint_url=config.openrouter_url,
+            )
 
     def health(self) -> dict:
         return {
@@ -68,6 +100,9 @@ class AicoreService:
             "compare_mode": "ast",
             "github_verify_enabled": self.verifier.enabled,
             "llm_enabled": self.enricher.configured,
+            "llm_provider": self.enricher.provider if self.enricher.configured else "off",
+            "llm_model": self.enricher.model if self.enricher.configured else "",
+            "rolling_pregen_window": self.config.initial_enrichment_window,
             "supported_languages": SUPPORTED_LANGUAGES,
             "cached_plans": self.cache.count(),
         }
@@ -115,6 +150,12 @@ class AicoreService:
         include_docs = set(include_docs_raw) if include_docs_raw else None
         enable_milestones = bool(options.get("enable_milestones", True))
         force_refresh = bool(options.get("force_refresh", False))
+        initial_window = options.get("initial_window", self.config.initial_enrichment_window)
+        if initial_window is not None:
+            try:
+                initial_window = max(0, int(initial_window))
+            except (TypeError, ValueError):
+                initial_window = self.config.initial_enrichment_window
 
         if not force_refresh and not include_docs and enable_milestones:
             cached_plan = self.cache.get_by_key(
@@ -145,6 +186,11 @@ class AicoreService:
             return 422, {"error": exc.code, "message": exc.message}
 
         det_plan["teaching_language"] = "en"
+        for task in det_plan["tasks"]:
+            task["teaching_enriched"] = False
+        det_plan["rolling_enrichment"] = compute_rolling_summary(
+            det_plan, window_size=self.config.initial_enrichment_window,
+        )
         if isinstance(excerpts, dict):
             readme_path = find_readme_path(excerpts.keys())
             if readme_path and isinstance(excerpts.get(readme_path), str):
@@ -152,12 +198,15 @@ class AicoreService:
                     readme_path, excerpts[readme_path][:12_000],
                 )
 
-        # 5. Optional OpenRouter LLM teaching enrichment
+        # 5. Optional LLM teaching enrichment (initial rolling window)
         final_plan = det_plan
         llm_stats_dict: dict = {"enabled": False, "status": "deterministic", "calls": 0, "language": "en"}
         if use_llm:
             enriched_plan, llm_stats = self.enricher.enrich_plan(
-                det_plan, excerpts=excerpts, language=language_llm,
+                det_plan,
+                excerpts=excerpts,
+                language=language_llm,
+                initial_window=initial_window,
             )
             p_issues = validate_plan(enriched_plan, manifest, blobs=None)
             if p_issues:
@@ -190,6 +239,117 @@ class AicoreService:
             "cached": False,
             "verification": verification.as_dict(),
             "llm_stats": llm_stats_dict,
+        }
+
+    def enrich_batch(self, payload: dict) -> tuple[int, dict]:
+        """Enrich an on-demand batch of up to MAX_BATCH_WINDOW tasks and merge into SQLite cache."""
+        if not isinstance(payload, dict):
+            return 400, {"error": "E_SCHEMA", "message": "request body must be a JSON object"}
+
+        plan_id = payload.get("plan_id")
+        if not isinstance(plan_id, str) or not plan_id.strip():
+            return 400, {"error": "E_SCHEMA", "message": "plan_id must be a non-empty string"}
+
+        raw_tasks = payload.get("tasks")
+        if not isinstance(raw_tasks, list) or not raw_tasks:
+            return 400, {"error": "E_SCHEMA", "message": "tasks must be a non-empty list"}
+        if len(raw_tasks) > MAX_BATCH_WINDOW:
+            return 422, {
+                "error": "E_BATCH_TOO_LARGE",
+                "message": f"at most {MAX_BATCH_WINDOW} tasks may be enriched per batch request",
+            }
+        for item in raw_tasks:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("id"), str)
+                or not isinstance((item.get("target") or {}).get("files"), list)
+                or not item["target"]["files"]
+            ):
+                return 400, {"error": "E_SCHEMA", "message": "each task must include id and target.files"}
+
+        language_llm = normalize_language(payload.get("language_llm"))
+        cache_mode = f"llm:{language_llm}"
+        force_refresh = bool(payload.get("force_refresh", False))
+        excerpts = payload.get("excerpts") if isinstance(payload.get("excerpts"), dict) else {}
+        readme_context = payload.get("readme_context") if isinstance(payload.get("readme_context"), dict) else None
+        dep_paths = payload.get("dep_paths_by_id") if isinstance(payload.get("dep_paths_by_id"), dict) else None
+
+        # 1. Serve any already-enriched tasks directly from cache!
+        cached_entry = self.cache.get_by_id_and_mode(plan_id, cache_mode)
+        cached_updates: dict[str, dict] = {}
+        pending_tasks: list[dict] = []
+        if cached_entry is not None and not force_refresh:
+            cached_plan, _cached_repo_id = cached_entry
+            if readme_context is None and isinstance(cached_plan.get("readme_context"), dict):
+                readme_context = cached_plan["readme_context"]
+            cached_by_id = {t["id"]: t for t in cached_plan.get("tasks") or []}
+            for req_t in raw_tasks:
+                ct = cached_by_id.get(req_t["id"])
+                if ct and ct.get("teaching_enriched") is True:
+                    cached_updates[req_t["id"]] = {
+                        "title": ct.get("title", ""),
+                        "teaching": ct.get("teaching", {}),
+                        "confidence": ct.get("confidence", {}),
+                        "teaching_enriched": True,
+                    }
+                else:
+                    pending_tasks.append(req_t)
+        else:
+            pending_tasks = list(raw_tasks)
+
+        if not pending_tasks:
+            return 200, {
+                "ok": True,
+                "plan_id": plan_id,
+                "language_llm": language_llm,
+                "cached": True,
+                "updates": cached_updates,
+                "llm_stats": {
+                    "enabled": self.enricher.configured,
+                    "status": "cache_hit",
+                    "calls": 0,
+                    "language": language_llm,
+                },
+            }
+
+        if not self.enricher.configured:
+            return 200, {
+                "ok": True,
+                "plan_id": plan_id,
+                "language_llm": language_llm,
+                "cached": bool(cached_updates),
+                "updates": cached_updates,
+                "llm_stats": {
+                    "enabled": False,
+                    "status": "deterministic",
+                    "calls": 0,
+                    "language": language_llm,
+                },
+            }
+
+        # 2. Call provider-agnostic LLM enricher for the unenriched tasks in this batch
+        fresh_updates, llm_stats = self.enricher.enrich_task_batch(
+            pending_tasks,
+            language=language_llm,
+            readme_context=readme_context,
+            excerpts=excerpts,
+            dep_paths_by_id=dep_paths,
+        )
+
+        # 3. Incrementally merge newly enriched tasks back into SQLite PlanCache
+        if fresh_updates and cached_entry is not None:
+            cached_plan, cached_repo_id = cached_entry
+            apply_task_enrichment_updates(cached_plan, fresh_updates)
+            self.cache.put(cached_plan, cached_repo_id, teaching_mode=cache_mode)
+
+        merged_updates = {**cached_updates, **fresh_updates}
+        return 200, {
+            "ok": True,
+            "plan_id": plan_id,
+            "language_llm": language_llm,
+            "cached": False,
+            "updates": merged_updates,
+            "llm_stats": llm_stats.as_dict(),
         }
 
     def get_plan(self, plan_id: str) -> dict | None:
@@ -236,7 +396,7 @@ def _make_handler(service: AicoreService):
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path != "/v1/plans":
+            if parsed.path not in {"/v1/plans", "/v1/plans/enrich-batch"}:
                 self._send_json(404, {"error": "E_NOT_FOUND", "message": f"unknown route {parsed.path}"})
                 return
             try:
@@ -262,7 +422,10 @@ def _make_handler(service: AicoreService):
             except (UnicodeDecodeError, ValueError) as exc:
                 self._send_json(400, {"error": "E_BAD_JSON", "message": str(exc)})
                 return
-            status, result = service.create_plan(payload)
+            if parsed.path == "/v1/plans/enrich-batch":
+                status, result = service.enrich_batch(payload)
+            else:
+                status, result = service.create_plan(payload)
             self._send_json(status, result)
 
     return Handler
@@ -278,10 +441,15 @@ def serve_forever(config: ServerConfig) -> None:
     httpd, service = create_http_server(config)
     host, port = httpd.server_address
     print(f"HollowGit aicore server listening on http://{host}:{port}")
-    print(f"  planner: {PLANNER_VERSION} | compare_mode: ast")
+    print(f"  planner: {PLANNER_VERSION} | compare_mode: ast | rolling_window: {config.initial_enrichment_window}")
     print(f"  cache:   {os.path.abspath(config.cache_path)}")
     print(f"  github:  {'enabled' if service.verifier.enabled else 'disabled (local/offline mode)'}")
-    print(f"  llm:     {'OpenRouter (' + config.openrouter_model + ')' if service.enricher.configured else 'disabled (deterministic mode)'}")
+    llm_desc = (
+        f"{service.enricher.provider} ({service.enricher.model})"
+        if service.enricher.configured
+        else "disabled (deterministic mode)"
+    )
+    print(f"  llm:     {llm_desc}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

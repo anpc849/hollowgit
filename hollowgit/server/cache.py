@@ -103,6 +103,17 @@ class PlanCache:
             return None
         return json.loads(row[0])
 
+    def get_by_id_and_mode(self, plan_id: str, teaching_mode: str) -> tuple[dict, str] | None:
+        """Return ``(plan, repo_id)`` for a specific ``(plan_id, teaching_mode)`` entry."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT plan_json, repo_id FROM plans WHERE plan_id = ? AND teaching_mode = ? LIMIT 1",
+                (plan_id, teaching_mode),
+            ).fetchone()
+        if not row:
+            return None
+        return json.loads(row[0]), str(row[1])
+
     def put(
         self,
         plan: dict,
