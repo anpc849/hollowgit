@@ -1,8 +1,7 @@
 """Tree-sitter parsing, symbol/import extraction and pass checks.
 
-The prototype runs on a Python repository, so Python gets the full extractor.
-The other MVP grammars are loaded for code matching and symbol extraction;
-their coverage is marked in parser provenance.
+Python provides the full extractor; other supported grammars are loaded for
+code matching and symbol extraction, with coverage marked in parser provenance.
 """
 
 from __future__ import annotations

@@ -47,12 +47,11 @@ Today, users must manually start a local HTTP server (`hollowgit server --port 8
 
 ---
 
-## 3. Repository Cleanup & Public GitHub Release Preparation
+## 3. Public GitHub Release Preparation & Fresh Documentation
 
 ### Tasks
-- [ ] **3.1 Remove historical `prototype/` files & migrate local dev virtualenv**:
-  - Confirm with maintainers and remove historical `prototype/` source scripts (`git rm -r prototype/`) while migrating the local development virtualenv to a standard `.venv/` at repository root.
-  - Update remaining docstrings referencing `prototype/` (`hollowgit/core/parsers.py`, `tests/live_verify.py`).
+- [ ] **3.1 Fresh public documentation (`docs/`)**:
+  - Write clean, up-to-date public docs prior to release: architecture overview (AST+closure verification, dependency-first + git-history ordering, multi-slice prefix matching, isolated `.hollowgit/venv`), BYOK / Ollama configuration guide, and troubleshooting FAQ.
 - [ ] **3.2 Community health files & GitHub Actions CI**:
   - Add `CONTRIBUTING.md` (how to run tests, code style, adding new language parsers, opening PRs).
   - Add `.github/workflows/ci.yml` running `ruff check hollowgit tests`, `pytest -v`, and `npm --prefix extension test` on every PR and push.

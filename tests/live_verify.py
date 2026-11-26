@@ -3,7 +3,7 @@
 
 Never prints or logs any API key or credential.
 Run with:
-    prototype/.venv-hollowgit-proto/bin/python tests/live_verify.py
+    .venv/bin/python tests/live_verify.py
 """
 
 from __future__ import annotations

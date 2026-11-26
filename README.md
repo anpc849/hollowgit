@@ -145,7 +145,7 @@ python tests/live_verify.py
 
 ## Acknowledgments & Reference Codebases
 
-HollowGit's architecture was designed after an empirical study of four open-source (MIT-licensed) repository-analysis and tutorial-generation projects (documented in [docs/aicore_approaches.md](docs/aicore_approaches.md) and [docs/aicore_spec.md](docs/aicore_spec.md)). We are grateful to their authors for sharing their work openly with the community:
+HollowGit's architecture was designed after an empirical study of four open-source (MIT-licensed) repository-analysis and tutorial-generation projects. We are grateful to their authors for sharing their work openly with the community:
 
 1. [**PocketFlow-Tutorial-Codebase-Knowledge**](https://github.com/The-Pocket/PocketFlow-Tutorial-Codebase-Knowledge) (MIT — Zachary Huang / The-Pocket)
    - Inspired HollowGit's staged pedagogical presentation (high-level phases → architectural relationships → step-by-step task walkthroughs), while empirically demonstrating why whole-repo LLM prompts without AST/import graphs or token budgets break down on larger repositories.

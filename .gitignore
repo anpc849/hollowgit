@@ -14,7 +14,5 @@ AGENTS.*.md
 PROJECT_PROFILE.md
 PROJECT_PROFILE.*.md
 repo_reference/
-prototype/.venv-*/
-prototype/out/
 extension/node_modules/
 extension/*.vsix
