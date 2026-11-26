@@ -128,6 +128,9 @@ function createController(vscode, context, overrides = {}) {
     } catch (err) {
       vscode.window.showErrorMessage(`HollowGit: ${err && err.message ? err.message : String(err)}`);
     }
+  }, {
+    extensionUri: context && context.extensionUri ? context.extensionUri : null,
+    vscode,
   });
 
   function currentLanguageLlm() {

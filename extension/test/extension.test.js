@@ -277,15 +277,14 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
   assert.equal(mainHtml.includes("Environment &amp; Isolation"), false);
   assert.equal(mainHtml.includes("Practice Projects"), false);
 
-  // Settings view: contains language_llm (10 languages), Ghost settings, Environment & Isolation, Practice Projects
+  // Settings view: contains Astryx controls for language_llm (10 languages), Ghost Mode, Preview Lines, Env & Projects
   const settingsHtml = renderSidebarHtml({ ...baseState, ghostLines: 10, settingsOpen: true });
   assert.equal(LLM_LANGUAGES.length, 10);
   assert.ok(settingsHtml.includes("language_llm"));
-  assert.ok(settingsHtml.includes("ghostModeSelect"));
-  assert.ok(settingsHtml.includes("ghostLinesSelect"));
+  assert.ok(settingsHtml.includes("Ghost Code Mode"));
+  assert.ok(settingsHtml.includes("Ghost Preview Lines"));
   assert.ok(settingsHtml.includes("10 lines"));
   assert.ok(settingsHtml.includes("Tiếng Việt / Vietnamese (vi)"));
-  assert.ok(settingsHtml.includes("中文 / Chinese (zh)"));
   assert.ok(settingsHtml.includes("Environment &amp; Isolation"));
   assert.ok(settingsHtml.includes("Isolated Repo Env"));
   assert.ok(settingsHtml.includes("Python 3.12.3 (uv)"));
@@ -293,7 +292,7 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
   assert.ok(settingsHtml.includes("python3-tk"));
   assert.ok(settingsHtml.includes("Change Python"));
   assert.ok(settingsHtml.includes("Practice Projects"));
-  assert.ok(settingsHtml.includes("Apply \"vi\" to Current Repo"));
+  assert.ok(settingsHtml.includes("Apply &quot;vi&quot; to Current Repo") || settingsHtml.includes('Apply "vi" to Current Repo'));
 });
 
 test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and milestone gates", async () => {

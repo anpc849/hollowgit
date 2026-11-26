@@ -15,4 +15,5 @@ PROJECT_PROFILE.md
 PROJECT_PROFILE.*.md
 repo_reference/
 extension/node_modules/
+extension/media/
 extension/*.vsix

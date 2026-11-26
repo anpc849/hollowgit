@@ -1,0 +1,829 @@
+import React, { useMemo, useState } from "react";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Code } from "@astryxdesign/core/Code";
+import { Collapsible } from "@astryxdesign/core/Collapsible";
+import { Divider } from "@astryxdesign/core/Divider";
+import { HStack } from "@astryxdesign/core/HStack";
+import { ProgressBar } from "@astryxdesign/core/ProgressBar";
+import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
+import { Selector } from "@astryxdesign/core/Selector";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
+import { Switch } from "@astryxdesign/core/Switch";
+import { Text } from "@astryxdesign/core/Text";
+import { VStack } from "@astryxdesign/core/VStack";
+import { Theme } from "@astryxdesign/core/theme";
+import { neutralTheme } from "@astryxdesign/theme-neutral/built";
+
+export const LLM_LANGUAGES = [
+  { code: "en", label: "English (en)" },
+  { code: "vi", label: "Tiếng Việt / Vietnamese (vi)" },
+  { code: "zh", label: "中文 / Chinese (zh)" },
+  { code: "ja", label: "日本語 / Japanese (ja)" },
+  { code: "ko", label: "한국어 / Korean (ko)" },
+  { code: "es", label: "Español / Spanish (es)" },
+  { code: "fr", label: "Français / French (fr)" },
+  { code: "de", label: "Deutsch / German (de)" },
+  { code: "pt", label: "Português / Portuguese (pt)" },
+  { code: "hi", label: "हिन्दी / Hindi (hi)" },
+];
+
+export const LLM_PROVIDERS = [
+  { id: "auto", label: "Auto (API key / env, else offline)", defaultModel: "", defaultBaseUrl: "", needsKey: true },
+  { id: "ollama", label: "Ollama (Local, Free)", defaultModel: "qwen2.5-coder:7b", defaultBaseUrl: "http://127.0.0.1:11434/v1", needsKey: false },
+  { id: "lmstudio", label: "LM Studio (Local, Free)", defaultModel: "local-model", defaultBaseUrl: "http://127.0.0.1:1234/v1", needsKey: false },
+  { id: "openrouter", label: "OpenRouter (BYOK)", defaultModel: "google/gemini-2.5-flash", defaultBaseUrl: "https://openrouter.ai/api/v1", needsKey: true },
+  { id: "openai", label: "OpenAI (BYOK)", defaultModel: "gpt-4o-mini", defaultBaseUrl: "https://api.openai.com/v1", needsKey: true },
+  { id: "gemini", label: "Google Gemini (BYOK)", defaultModel: "gemini-2.5-flash", defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", needsKey: true },
+  { id: "custom", label: "Custom OpenAI-Compatible", defaultModel: "gpt-4o-mini", defaultBaseUrl: "", needsKey: false },
+  { id: "off", label: "Off (100% Deterministic Offline)", defaultModel: "", defaultBaseUrl: "", needsKey: false },
+];
+
+const STATUS_META = {
+  passed: { badge: "success", dot: "success", label: "passed" },
+  unlocked: { badge: "info", dot: "accent", label: "unlocked" },
+  milestone_pending: { badge: "warning", dot: "warning", label: "tests pending" },
+  regressed: { badge: "error", dot: "error", label: "regressed" },
+  locked: { badge: "neutral", dot: "neutral", label: "locked" },
+};
+
+function statusFor(key) {
+  return STATUS_META[key] || STATUS_META.locked;
+}
+
+function RepoHeader({ roadmap, prefetching }) {
+  if (!roadmap) return null;
+  const teachingLang = roadmap.teaching_language || (roadmap.session && roadmap.session.language_llm) || "";
+  const roll = roadmap.rolling_enrichment || null;
+  const pct = Number(roadmap.progress && roadmap.progress.percent) || 0;
+  const passed = Number(roadmap.progress && roadmap.progress.passed) || 0;
+  const total = Number(roadmap.progress && roadmap.progress.total) || 0;
+  const showRollingCount = Boolean(roll && roll.pending_count > 0 && roadmap.teaching_status !== "deterministic");
+
+  return (
+    <header className="hg-header">
+      <div className="hg-row-between">
+        <div className="hg-truncate">
+          <Text as="div" size="base" weight="semibold">
+            {roadmap.repo.owner}/{roadmap.repo.name}
+          </Text>
+        </div>
+        <Code size="inherit">@{(roadmap.repo.head_sha || "").slice(0, 7)}</Code>
+      </div>
+
+      <ProgressBar
+        label="Repository completion progress"
+        value={pct}
+        max={100}
+        variant={pct >= 100 ? "success" : "accent"}
+        isLabelHidden
+      />
+
+      <div className="hg-row-between">
+        <Text size="xsm" color="secondary" hasTabularNumbers>
+          {passed}/{total} tasks ({pct}%)
+        </Text>
+        <div className="hg-row">
+          {prefetching ? (
+            <>
+              <StatusDot variant="accent" label="Enriching next tasks" isPulsing />
+              <Text size="xsm" color="accent">enriching next…</Text>
+            </>
+          ) : (
+            <Text size="xsm" color="secondary">
+              {roadmap.history_trust} · {roadmap.teaching_status}
+              {teachingLang ? ` · ${teachingLang}` : ""}
+              {showRollingCount ? ` · ${roll.enriched_count}/${roll.total_tasks} AI` : ""}
+            </Text>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}
+
+function ActiveTaskCard({ detail, onAction }) {
+  if (!detail || !detail.task) return null;
+  const task = detail.task;
+  const tf = task.target.files[0];
+  const ref = tf.source_ref;
+  const teaching = task.teaching || {};
+  const st = statusFor(detail.status);
+  const checks = detail.last_checks || [];
+  const milestone = detail.milestone || null;
+  const milestoneRes = detail.milestone_result || null;
+
+  return (
+    <Card padding={3} elevation="low">
+      <VStack gap={2}>
+        <div className="hg-row-between">
+          <Text size="xsm" color="secondary" weight="medium">
+            Task #{task.order} · {task.phase.name} · {tf.mode}
+          </Text>
+          <Badge variant={st.badge} label={st.label} />
+        </div>
+
+        <VStack gap={0.5}>
+          <Text as="h2" size="base" weight="semibold">
+            {task.title}
+          </Text>
+          <div className="hg-row">
+            <Code size="inherit">{tf.path}</Code>
+            <Text size="xsm" color="secondary" hasTabularNumbers>
+              · lines {ref.start_line}–{ref.end_line}
+            </Text>
+          </div>
+        </VStack>
+
+        <Button
+          variant="primary"
+          size="sm"
+          width="100%"
+          label="Open in Editor"
+          onClick={() => onAction({ type: "openTaskFile", taskId: task.id })}
+        />
+
+        <Divider variant="subtle" />
+
+        <VStack gap={1.5}>
+          {teaching.goal ? (
+            <Text as="div" size="sm">
+              <Text weight="semibold">Goal: </Text>
+              {teaching.goal}
+            </Text>
+          ) : null}
+
+          {teaching.why_here ? (
+            <Text as="div" size="sm">
+              <Text weight="semibold">Why here: </Text>
+              {teaching.why_here}
+            </Text>
+          ) : null}
+
+          {teaching.history_note ? (
+            <Text as="div" size="xsm" color="secondary">
+              <Text weight="semibold" color="secondary">History: </Text>
+              {teaching.history_note}
+            </Text>
+          ) : null}
+
+          {Array.isArray(teaching.walkthrough) && teaching.walkthrough.length > 0 ? (
+            <div>
+              <Text as="div" size="sm" weight="semibold">Walkthrough:</Text>
+              <ul className="hg-teach-list">
+                {teaching.walkthrough.map((w, idx) => (
+                  <li key={`${w.start_line}-${w.end_line}-${idx}`}>
+                    <Text size="sm">
+                      <Code size="inherit">L{w.start_line}-{w.end_line}</Code> {w.text}
+                    </Text>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {Array.isArray(teaching.senior_tradeoffs) && teaching.senior_tradeoffs.length > 0 ? (
+            <div>
+              <Text as="div" size="sm" weight="semibold">Tradeoffs:</Text>
+              <ul className="hg-teach-list">
+                {teaching.senior_tradeoffs.map((note, idx) => (
+                  <li key={idx}>
+                    <Text size="sm">{note}</Text>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </VStack>
+
+        <Divider variant="subtle" />
+
+        <VStack gap={1}>
+          <span className="hg-kicker">Checks (AST+closure)</span>
+          {checks.length > 0 ? (
+            checks.map((c, idx) => (
+              <div className="hg-check-row" key={`${c.type}-${idx}`}>
+                <div className="hg-row" style={{ flex: 1 }}>
+                  <StatusDot variant={c.ok ? "success" : "error"} label={c.ok ? "Passed" : "Failed"} />
+                  <Text size="xsm">
+                    <Text weight="semibold" size="xsm">{c.type}</Text>: {c.detail}
+                  </Text>
+                </div>
+                <Badge variant={c.ok ? "success" : "error"} label={c.ok ? "PASS" : "FAIL"} />
+              </div>
+            ))
+          ) : (
+            <Text size="xsm" color="secondary">
+              Save <Code size="inherit">{tf.path}</Code> (Ctrl+S) to run AST+closure checks.
+            </Text>
+          )}
+        </VStack>
+
+        {milestone ? (
+          <div className="hg-subcard">
+            <div className="hg-row-between">
+              <Text size="sm" weight="semibold">Milestone {milestone.id}</Text>
+              <Badge variant="warning" label="isolated venv" />
+            </div>
+            <Code size="inherit">{(milestone.commands || []).map((c) => c.command).join(" && ")}</Code>
+            <Button
+              variant="secondary"
+              size="sm"
+              width="100%"
+              label="Run Milestone Tests (Consent Required)"
+              onClick={() => onAction({ type: "runMilestone", taskId: task.id })}
+            />
+            {!["milestone_pending", "passed"].includes(detail.status) ? (
+              <Text size="xsm" color="secondary">
+                Complete and save <Code size="inherit">{tf.path}</Code> first — AST checks must pass before tests run.
+              </Text>
+            ) : null}
+            {milestoneRes ? (
+              <VStack gap={1}>
+                <div className="hg-row-between">
+                  <Text size="xsm" weight="semibold">
+                    Last run: {milestoneRes.code}
+                  </Text>
+                  <Badge
+                    variant={milestoneRes.ok ? "success" : "error"}
+                    label={`exit ${milestoneRes.exit_code}, ${milestoneRes.duration_s}s`}
+                  />
+                </div>
+                {milestoneRes.output_tail ? (
+                  <pre className="hg-milestone-pre">{milestoneRes.output_tail}</pre>
+                ) : null}
+              </VStack>
+            ) : null}
+          </div>
+        ) : null}
+      </VStack>
+    </Card>
+  );
+}
+
+function RoadmapCard({ roadmap, selectedTaskId, projectsCount, onAction }) {
+  const [filter, setFilter] = useState("all");
+
+  const phaseGroups = useMemo(() => {
+    if (!roadmap) return [];
+    const byPhase = new Map();
+    for (const task of roadmap.tasks || []) {
+      const match =
+        filter === "all"
+        || (filter === "todo" && task.status !== "passed")
+        || (filter === "done" && task.status === "passed");
+      if (!match) continue;
+      const pid = task.phase.id;
+      if (!byPhase.has(pid)) byPhase.set(pid, []);
+      byPhase.get(pid).push(task);
+    }
+    return (roadmap.phases || [])
+      .map((phase) => ({ phase, tasks: byPhase.get(phase.id) || [] }))
+      .filter((g) => g.tasks.length > 0);
+  }, [roadmap, filter]);
+
+  if (!roadmap) {
+    return (
+      <Card padding={4} elevation="low">
+        <VStack gap={2}>
+          <Text as="h3" size="lg" weight="semibold">
+            Start a HollowGit Session
+          </Text>
+          <Text size="sm" color="secondary">
+            Reconstruct any public GitHub repo task by task with inline Ghost Code, AST+closure verification, and an isolated per-repo virtualenv.
+          </Text>
+          <Button
+            variant="primary"
+            size="md"
+            width="100%"
+            label="Open Repository"
+            onClick={() => onAction({ type: "openRepo" })}
+          />
+          {projectsCount > 0 ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              width="100%"
+              label={`Open Practice Projects (${projectsCount}) in Settings`}
+              onClick={() => onAction({ type: "openSettings" })}
+            />
+          ) : null}
+        </VStack>
+      </Card>
+    );
+  }
+
+  const provFiles = roadmap.provisioning || [];
+
+  return (
+    <Card padding={3} elevation="low">
+      <VStack gap={2}>
+        <div className="hg-row-between">
+          <span className="hg-kicker">
+            Roadmap ({roadmap.progress.passed}/{roadmap.progress.total})
+          </span>
+        </div>
+
+        {(roadmap.tasks || []).length > 6 ? (
+          <SegmentedControl
+            value={filter}
+            onChange={(val) => setFilter(val)}
+            label="Filter roadmap tasks"
+            size="sm"
+            layout="fill"
+          >
+            <SegmentedControlItem value="all" label="All" />
+            <SegmentedControlItem value="todo" label="Pending" />
+            <SegmentedControlItem value="done" label="Passed" />
+          </SegmentedControl>
+        ) : null}
+
+        {phaseGroups.map((group, idx) => {
+          const doneInPhase = group.tasks.filter((t) => t.status === "passed").length;
+          return (
+            <Collapsible
+              key={group.phase.id}
+              defaultIsOpen={true}
+              trigger={(
+                <div className="hg-phase-trigger">
+                  <div className="hg-truncate">
+                    <Text size="sm" weight="semibold">
+                      {idx + 1}. {group.phase.name}
+                    </Text>
+                  </div>
+                  <Badge
+                    variant={doneInPhase === group.tasks.length ? "success" : "neutral"}
+                    label={`${doneInPhase}/${group.tasks.length}`}
+                  />
+                </div>
+              )}
+            >
+              <VStack gap={0.5} paddingBlockStart={1}>
+                {group.tasks.map((t) => {
+                  const st = statusFor(t.status);
+                  const isSelected = t.id === selectedTaskId;
+                  const rowCls = [
+                    "hg-task-row",
+                    isSelected ? "is-selected" : "",
+                    t.status === "locked" ? "is-locked" : "",
+                  ].filter(Boolean).join(" ");
+                  return (
+                    <div
+                      key={t.id}
+                      role="button"
+                      tabIndex={0}
+                      className={rowCls}
+                      onClick={() => onAction({ type: "selectTask", taskId: t.id })}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onAction({ type: "selectTask", taskId: t.id });
+                        }
+                      }}
+                    >
+                      <StatusDot variant={st.dot} label={st.label} />
+                      <div className="hg-task-main">
+                        <div className="hg-row">
+                          <div className="hg-truncate" style={{ flex: 1 }}>
+                            <Text size="sm" weight={isSelected ? "semibold" : "normal"}>
+                              {t.order}. {t.title}
+                            </Text>
+                          </div>
+                          {t.tier === "milestone" ? <Badge variant="warning" label="TEST" /> : null}
+                        </div>
+                        <div className="hg-truncate">
+                          <Text size="xsm" color="secondary" hasTabularNumbers>
+                            {t.path} · L{t.start_line}-{t.end_line}
+                          </Text>
+                        </div>
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        label="Open file in editor"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onAction({ type: "openTaskFile", taskId: t.id });
+                        }}
+                      >
+                        ↗
+                      </Button>
+                    </div>
+                  );
+                })}
+              </VStack>
+            </Collapsible>
+          );
+        })}
+
+        {provFiles.length > 0 ? (
+          <>
+            <Divider variant="subtle" />
+            <Collapsible
+              defaultIsOpen={false}
+              trigger={(
+                <Text size="xsm" color="secondary">
+                  Provisioned files ({provFiles.length} not retyped)
+                </Text>
+              )}
+            >
+              <div className="hg-prov-scroll">
+                {provFiles.map((p) => (
+                  <div key={p.path} className="hg-row-between">
+                    <Code size="inherit">{p.path}</Code>
+                    <Text size="xsm" color="secondary">({p.reason})</Text>
+                  </div>
+                ))}
+              </div>
+            </Collapsible>
+          </>
+        ) : null}
+      </VStack>
+    </Card>
+  );
+}
+
+function EnvironmentCard({ preflight, repoEnv, readmeContext, onAction }) {
+  const ready = preflight ? Boolean(preflight.ready) : true;
+  const missing = preflight ? Number(preflight.missingCount || 0) : 0;
+  const checks = (preflight && preflight.checks) || [];
+
+  return (
+    <Card padding={3} elevation="low">
+      <VStack gap={2}>
+        <div className="hg-row-between">
+          <span className="hg-kicker">Environment &amp; Isolation</span>
+          <Badge variant={ready ? "success" : "error"} label={ready ? "Ready" : `${missing} missing`} />
+        </div>
+
+        <VStack gap={1}>
+          {checks.length > 0 ? (
+            checks.map((c) => (
+              <div className="hg-env-row" key={c.id}>
+                <div className="hg-env-dot">
+                  <StatusDot
+                    variant={c.ok ? "success" : (c.required ? "error" : "neutral")}
+                    label={c.ok ? "OK" : (c.required ? "Missing" : "Optional")}
+                  />
+                </div>
+                <VStack gap={0.5} style={{ flex: 1, minWidth: 0 }}>
+                  <Text size="sm" weight="medium">
+                    {c.label}
+                    {!c.required ? <Text size="xsm" color="secondary"> (optional)</Text> : null}
+                  </Text>
+                  <Text size="xsm" color="secondary">{c.detail}</Text>
+                </VStack>
+              </div>
+            ))
+          ) : (
+            <Text size="xsm" color="secondary">Click Re-check Tools to inspect local tools.</Text>
+          )}
+        </VStack>
+
+        {repoEnv && repoEnv.kind === "python" ? (
+          <div className="hg-subcard">
+            <div className="hg-row-between">
+              <Text size="sm" weight="semibold">Isolated Repo Env</Text>
+              <Badge
+                variant={repoEnv.ready && repoEnv.path ? (repoEnv.version_match === false ? "warning" : "success") : "error"}
+                label={repoEnv.ready && repoEnv.path
+                  ? `${repoEnv.python_version ? `Python ${repoEnv.python_version}` : "Python"} (${repoEnv.creator || "venv"})`
+                  : "not ready"}
+              />
+            </div>
+            <Text size="xsm" color="secondary">
+              Path: <Code size="inherit">.hollowgit/venv</Code>
+              {repoEnv.required_python ? (
+                <> · Required: <Code size="inherit">{repoEnv.required_python}</Code> ({repoEnv.required_source || "repo"})</>
+              ) : null}
+              {" · "}Deps: {(repoEnv.dep_files || []).join(", ") || "none detected"}
+            </Text>
+            {readmeContext && Array.isArray(readmeContext.prerequisites) && readmeContext.prerequisites.length > 0 ? (
+              <Text size="xsm" color="secondary">
+                <Text weight="semibold" size="xsm">README prerequisites: </Text>
+                {readmeContext.prerequisites.join("; ")}
+              </Text>
+            ) : null}
+            {repoEnv.required_python && repoEnv.version_match === false ? (
+              <Banner
+                status="warning"
+                title="Python version mismatch"
+                description={`Click Change Python (with uv installed) to recreate venv with ${repoEnv.required_python}.`}
+              />
+            ) : null}
+            <div className="hg-wrap">
+              <Button variant="secondary" size="sm" label="Open Isolated Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
+              <Button variant="secondary" size="sm" label="Install Deps in venv" onClick={() => onAction({ type: "installRepoDeps" })} />
+              <Button variant="secondary" size="sm" label="Change Python" onClick={() => onAction({ type: "changePythonVersion" })} />
+            </div>
+          </div>
+        ) : null}
+
+        <HStack gap={1.5}>
+          <Button variant="secondary" size="sm" label="Re-check Tools" onClick={() => onAction({ type: "checkEnvironment" })} />
+        </HStack>
+      </VStack>
+    </Card>
+  );
+}
+
+function SettingsView(props) {
+  const {
+    roadmap,
+    preflight,
+    projects = [],
+    ghostMode = "inline",
+    ghostLines = 6,
+    autoOpenNextTask = true,
+    showTaskNotifications = true,
+    languageLlm = "en",
+    llmProvider = "auto",
+    llmModel = "",
+    llmBaseUrl = "",
+    hasApiKey = false,
+    serverUrl = "local",
+    onAction,
+  } = props;
+
+  const repoEnv = roadmap && roadmap.session ? roadmap.session.repo_env : null;
+  const currentRepoLang = roadmap
+    ? (roadmap.teaching_language || (roadmap.session && roadmap.session.language_llm) || "en")
+    : null;
+
+  const activeProviderMeta = LLM_PROVIDERS.find((p) => p.id === llmProvider) || LLM_PROVIDERS[0];
+  const effectiveModel = llmModel || activeProviderMeta.defaultModel || "provider default";
+  const effectiveBaseUrl = llmBaseUrl || activeProviderMeta.defaultBaseUrl || "default";
+  const isLocalMode = !serverUrl || ["local", "direct", "in-process"].includes(String(serverUrl).trim().toLowerCase());
+
+  const keyBadgeProps = llmProvider === "off"
+    ? { variant: "neutral", label: "disabled" }
+    : (!activeProviderMeta.needsKey
+      ? { variant: "success", label: hasApiKey ? "optional (set)" : "no key needed" }
+      : { variant: hasApiKey ? "success" : "warning", label: hasApiKey ? "stored in SecretStorage" : "not set (uses env or offline)" });
+
+  const ghostLineChoices = [1, 3, 6, 10, 15, 20];
+  if (!ghostLineChoices.includes(Number(ghostLines))) {
+    ghostLineChoices.push(Number(ghostLines));
+    ghostLineChoices.sort((a, b) => a - b);
+  }
+
+  return (
+    <VStack gap={2.5}>
+      <header className="hg-header">
+        <div className="hg-row-between">
+          <Text size="base" weight="semibold">Settings</Text>
+          <Button variant="secondary" size="sm" label="← Back" onClick={() => onAction({ type: "closeSettings" })} />
+        </div>
+      </header>
+
+      <Card padding={3} elevation="low">
+        <VStack gap={2}>
+          <span className="hg-kicker">AI Provider (BYOK / Local LLM)</span>
+
+          <Selector
+            label="LLM Provider"
+            size="sm"
+            value={llmProvider}
+            options={LLM_PROVIDERS.map((p) => ({ value: p.id, label: p.label }))}
+            onChange={(val) => val && onAction({ type: "setLlmProvider", value: val })}
+          />
+
+          <div className="hg-subcard">
+            <div className="hg-row-between">
+              <Text size="sm" weight="semibold">API Key</Text>
+              <Badge variant={keyBadgeProps.variant} label={keyBadgeProps.label} />
+            </div>
+            <Text size="xsm" color="secondary">
+              Model: <Code size="inherit">{effectiveModel}</Code> · Endpoint: <Code size="inherit">{effectiveBaseUrl}</Code>
+            </Text>
+            <div className="hg-wrap">
+              <Button variant="secondary" size="sm" label={hasApiKey ? "Update API Key" : "Set API Key"} onClick={() => onAction({ type: "setLlmApiKey" })} />
+              {hasApiKey ? (
+                <Button variant="ghost" size="sm" label="Clear Key" onClick={() => onAction({ type: "clearLlmApiKey" })} />
+              ) : null}
+              <Button variant="secondary" size="sm" label="Model" onClick={() => onAction({ type: "editLlmModel" })} />
+              <Button variant="secondary" size="sm" label="Base URL" onClick={() => onAction({ type: "editLlmBaseUrl" })} />
+            </div>
+          </div>
+
+          <div className="hg-subcard">
+            <div className="hg-row-between">
+              <Text size="sm" weight="semibold">Planning Mode</Text>
+              <Badge
+                variant={isLocalMode ? "success" : "info"}
+                label={isLocalMode ? "Local-First (Zero Server)" : "Self-Hosted Server"}
+              />
+            </div>
+            <Text size="xsm" color="secondary">
+              Target: <Code size="inherit">{isLocalMode ? "local (in-process)" : serverUrl}</Code>
+            </Text>
+            <div className="hg-wrap">
+              <Button variant="secondary" size="sm" label="Change Server Mode" onClick={() => onAction({ type: "editServerUrl" })} />
+            </div>
+          </div>
+        </VStack>
+      </Card>
+
+      <Card padding={3} elevation="low">
+        <VStack gap={2}>
+          <span className="hg-kicker">LLM &amp; Ghost Code</span>
+
+          <Selector
+            label="LLM Teaching Language (language_llm)"
+            description="Language used by the LLM to write phase labels, goals, walkthroughs, and senior tradeoffs."
+            size="sm"
+            value={languageLlm}
+            options={LLM_LANGUAGES.map((l) => ({ value: l.code, label: l.label }))}
+            onChange={(val) => val && onAction({ type: "setLanguageLlm", value: val })}
+          />
+
+          {roadmap ? (
+            <Button
+              variant="primary"
+              size="sm"
+              width="100%"
+              label={`Apply "${languageLlm}" to Current Repo${currentRepoLang && currentRepoLang !== languageLlm ? ` (now: ${currentRepoLang})` : ""}`}
+              onClick={() => onAction({ type: "applyLanguageToRepo" })}
+            />
+          ) : null}
+
+          <Divider variant="subtle" />
+
+          <VStack gap={1}>
+            <Text size="sm" weight="medium">Ghost Code Mode</Text>
+            <SegmentedControl
+              value={ghostMode}
+              onChange={(val) => onAction({ type: "setGhostTextMode", value: val })}
+              label="Ghost Code Mode"
+              size="sm"
+              layout="fill"
+            >
+              <SegmentedControlItem value="inline" label="Inline" />
+              <SegmentedControlItem value="overlay" label="Overlay" />
+              <SegmentedControlItem value="off" label="Off" />
+            </SegmentedControl>
+          </VStack>
+
+          <Selector
+            label="Ghost Preview Lines"
+            size="sm"
+            value={String(ghostLines)}
+            options={ghostLineChoices.map((n) => ({
+              value: String(n),
+              label: `${n} line${n === 1 ? "" : "s"}`,
+            }))}
+            onChange={(val) => val && onAction({ type: "setGhostTextLines", value: Number(val) })}
+          />
+
+          <Switch
+            size="sm"
+            label="Auto-open next task file"
+            description="Automatically open the next task's file in the editor when you pass a task."
+            value={Boolean(autoOpenNextTask)}
+            onChange={(checked) => onAction({ type: "setAutoOpenNextTask", value: checked })}
+          />
+
+          <Switch
+            size="sm"
+            label="Task pass notifications"
+            description="Show VS Code notifications when tasks pass or milestones complete."
+            value={Boolean(showTaskNotifications)}
+            onChange={(checked) => onAction({ type: "setShowTaskNotifications", value: checked })}
+          />
+        </VStack>
+      </Card>
+
+      {roadmap ? (
+        <Card padding={3} elevation="low">
+          <VStack gap={2}>
+            <div className="hg-row-between">
+              <span className="hg-kicker">Session Mode</span>
+              <Badge
+                variant={roadmap.progress && roadmap.progress.graduated ? "success" : "info"}
+                label={roadmap.progress && roadmap.progress.graduated ? "Free-Edit" : "Guided"}
+              />
+            </div>
+            <Text size="xsm" color="secondary">
+              {roadmap.progress && roadmap.progress.graduated
+                ? "Repo is graduated: custom edits never regress progress, AST checks & Ghost Code are paused, and Copilot is re-enabled."
+                : "AST checks verify each file on save. Once all tasks pass, Free-Edit Mode unlocks automatically."}
+            </Text>
+            <div className="hg-wrap">
+              {roadmap.progress && roadmap.progress.graduated ? (
+                <Button variant="secondary" size="sm" label="Resume Strict AST Checks" onClick={() => onAction({ type: "resumeStrictMode" })} />
+              ) : null}
+              <Button variant="secondary" size="sm" label="Reset Progress" onClick={() => onAction({ type: "resetRepoProgress" })} />
+            </div>
+          </VStack>
+        </Card>
+      ) : null}
+
+      <EnvironmentCard
+        preflight={preflight}
+        repoEnv={repoEnv}
+        readmeContext={roadmap ? roadmap.readme_context : null}
+        onAction={onAction}
+      />
+
+      <Card padding={3} elevation="low">
+        <VStack gap={2}>
+          <div className="hg-row-between">
+            <span className="hg-kicker">Practice Projects</span>
+            <Text size="xsm" color="secondary">{projects.length} folder(s)</Text>
+          </div>
+          {projects.length > 0 ? (
+            <VStack gap={1}>
+              {projects.map((p) => (
+                <div
+                  key={p.dir}
+                  role="button"
+                  tabIndex={0}
+                  className={`hg-task-row ${p.isCurrent ? "is-selected" : ""}`}
+                  onClick={() => onAction({ type: "switchProjectDir", dir: p.dir })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onAction({ type: "switchProjectDir", dir: p.dir });
+                    }
+                  }}
+                >
+                  <div className="hg-task-main">
+                    <Text size="sm" weight="medium">{p.folderName}</Text>
+                    <Text size="xsm" color="secondary">{p.repoLabel} · {p.passed}/{p.total} tasks</Text>
+                  </div>
+                  {p.isCurrent ? <Badge variant="success" label="current" /> : <Text size="xsm" color="secondary">open ↗</Text>}
+                </div>
+              ))}
+            </VStack>
+          ) : (
+            <Text size="xsm" color="secondary">
+              No HollowGit project subfolders found in this practice directory yet.
+            </Text>
+          )}
+          <Button variant="secondary" size="sm" label="Open New Repository" onClick={() => onAction({ type: "openRepo" })} />
+        </VStack>
+      </Card>
+    </VStack>
+  );
+}
+
+export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {} }) {
+  const {
+    roadmap = null,
+    detail = null,
+    preflight = null,
+    projects = [],
+    prefetching = false,
+    settingsOpen = false,
+  } = state;
+
+  const selectedTaskId =
+    (detail && detail.task ? detail.task.id : null)
+    || (roadmap && roadmap.progress ? roadmap.progress.active_task_id : null);
+
+  return (
+    <Theme theme={neutralTheme} mode={colorMode}>
+      <div className="hg-root">
+        <div className="hg-shell">
+          {settingsOpen ? (
+            <SettingsView {...state} onAction={onAction} />
+          ) : (
+            <>
+              <RepoHeader roadmap={roadmap} prefetching={prefetching} />
+
+              {preflight && !preflight.ready ? (
+                <Banner
+                  status="warning"
+                  title="Setup needed"
+                  description={`${preflight.missingCount} required tool(s) missing.`}
+                  endContent={(
+                    <Button variant="secondary" size="sm" label="Settings" onClick={() => onAction({ type: "openSettings" })} />
+                  )}
+                />
+              ) : null}
+
+              {roadmap && roadmap.progress && roadmap.progress.graduated ? (
+                <Banner
+                  status="success"
+                  title="Completed — Free-Edit Mode"
+                  description="All tasks passed! Feel free to customize, refactor, or build on top of this repo — AST checks & Ghost Code are paused and Copilot is re-enabled."
+                />
+              ) : null}
+
+              <ActiveTaskCard detail={detail} onAction={onAction} />
+
+              <RoadmapCard
+                roadmap={roadmap}
+                selectedTaskId={selectedTaskId}
+                projectsCount={(projects || []).length}
+                onAction={onAction}
+              />
+            </>
+          )}
+        </div>
+      </div>
+    </Theme>
+  );
+}

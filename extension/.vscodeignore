@@ -1,4 +1,7 @@
 node_modules/**
+webview/**
 test/**
+build-webview.mjs
+media/sidebar-ssr.cjs
 *.vsix
-package-lock.json
+.gitignore

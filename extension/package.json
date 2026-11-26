@@ -17,8 +17,10 @@
   ],
   "main": "./src/extension.js",
   "scripts": {
-    "test": "node --test test/extension.test.js",
-    "package": "vsce package --allow-missing-repository"
+    "build": "node build-webview.mjs",
+    "test": "npm run build && node --test test/extension.test.js",
+    "package": "npm run build && vsce package --allow-missing-repository",
+    "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs"
   },
   "activationEvents": [
     "onView:hollowgit.panel",
@@ -254,5 +256,15 @@
         }
       }
     }
+  },
+  "devDependencies": {
+    "@astryxdesign/cli": "^0.7.17",
+    "@astryxdesign/core": "^0.7.17",
+    "@astryxdesign/theme-neutral": "^0.7.17",
+    "@stylexjs/stylex": "^0.19.2",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }
