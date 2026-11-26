@@ -1,12 +1,10 @@
 # aicore technical spec: core pipeline and extension/server contract
 
-Status: draft for implementation, 2026-11-13.
-Scope: the `aicore` core and the contract between the VS Code extension and the server.
+Status: core architecture specification (originally drafted 2026-11-13; updated for open-source release).
+Scope: the `aicore` core pipeline and the contract between the VS Code extension and the planning engine/server.
 Companion investigation: [`docs/aicore_approaches.md`](aicore_approaches.md).
 
-This document turns the decisions already made (see `PROJECT_PROFILE.md`, section
-"Shared") into an implementable design. It does not re-open those decisions. Where a
-detail was not decided, it says so and gives a recommendation.
+> **Note (Open-Source Community Edition):** HollowGit is licensed under **GNU AGPL v3.0 (`AGPL-3.0-only`)** and designed as a local-first community learning tool. While this spec uses "extension" and "server" to describe the logical separation between client-side git/AST execution and the stateless `aicore` planner, both run locally on the learner's machine (or on an optional self-hosted server for classrooms/teams). Any historical references to internal local notes (`PROJECT_PROFILE.md`) or earlier commercial-product drafts reflect early design history only.
 
 **Verification legend used throughout**
 
