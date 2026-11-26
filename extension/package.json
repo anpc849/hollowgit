@@ -138,8 +138,43 @@
       "properties": {
         "hollowgit.serverUrl": {
           "type": "string",
-          "default": "http://127.0.0.1:8787",
-          "description": "Base URL of the HollowGit aicore planning server."
+          "default": "local",
+          "description": "Planning mode: 'local' (default, built-in zero-server mode) or an optional self-hosted HTTP server URL such as http://127.0.0.1:8787."
+        },
+        "hollowgit.llmProvider": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "ollama",
+            "lmstudio",
+            "openrouter",
+            "openai",
+            "gemini",
+            "custom",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Auto (use stored API key or environment variables, else deterministic offline)",
+            "Ollama (Local, Free — http://127.0.0.1:11434/v1, no API key required)",
+            "LM Studio (Local, Free — http://127.0.0.1:1234/v1, no API key required)",
+            "OpenRouter (BYOK)",
+            "OpenAI (BYOK)",
+            "Google Gemini OpenAI-compatible (BYOK)",
+            "Custom OpenAI-compatible endpoint",
+            "Off (100% deterministic offline mode)"
+          ],
+          "default": "auto",
+          "description": "LLM provider for optional multi-language architecture and task walkthroughs."
+        },
+        "hollowgit.llmModel": {
+          "type": "string",
+          "default": "",
+          "description": "Optional model override for the chosen LLM provider (leave empty to use the provider default)."
+        },
+        "hollowgit.llmBaseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional OpenAI-compatible base URL override (e.g. http://127.0.0.1:11434/v1 for Ollama)."
         },
         "hollowgit.pythonPath": {
           "type": "string",

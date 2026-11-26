@@ -15,7 +15,8 @@ const {
   resolvePracticeRoot,
   resolveProjectTarget,
 } = require("../src/projects");
-const { LLM_LANGUAGES, renderSidebarHtml } = require("../src/sidebarView");
+const { LLM_LANGUAGES, LLM_PROVIDERS, renderSidebarHtml } = require("../src/sidebarView");
+const { isLocalServerUrl, probeServer } = require("../src/preflight");
 const { ensureWorkspaceVscodeSettings } = require("../src/workspaceSettings");
 
 function makeMockVscode({ isTrusted = true, modalChoice = "Approve & Run Tests", ghostTextMode = "inline" } = {}) {
@@ -817,4 +818,121 @@ test("Graduated / Free-Edit Mode pauses AST checks, clears Ghost/CodeLens, and r
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blocking rolling prefetch", async () => {
+  // 1. Local-First serverUrl passes preflight immediately without an HTTP server!
+  assert.equal(isLocalServerUrl("local"), true);
+  assert.equal(isLocalServerUrl(""), true);
+  assert.equal(isLocalServerUrl("http://127.0.0.1:8787"), false);
+  const localProbe = await probeServer("local");
+  assert.equal(localProbe.ok, true);
+  assert.ok(localProbe.detail.includes("Local-First"));
+
+  // 2. Settings view renders AI Provider (BYOK / Ollama) + Local-First status
+  assert.ok(LLM_PROVIDERS.some((p) => p.id === "ollama"));
+  const settingsHtml = renderSidebarHtml({
+    settingsOpen: true,
+    llmProvider: "ollama",
+    hasApiKey: false,
+    serverUrl: "local",
+  });
+  assert.ok(settingsHtml.includes("AI Provider (BYOK / Local LLM)"));
+  assert.ok(settingsHtml.includes("Ollama (Local, Free)"));
+  assert.ok(settingsHtml.includes("Local-First (Zero Server)"));
+  assert.ok(settingsHtml.includes("no key needed"));
+
+  // 3. SecretStorage stores API key out of workspace settings & injects env into bridge
+  const secretMap = new Map();
+  const mockContext = {
+    secrets: {
+      get: async (k) => secretMap.get(k),
+      store: async (k, v) => secretMap.set(k, v),
+      delete: async (k) => secretMap.delete(k),
+    },
+  };
+  const vscode = makeMockVscode();
+  vscode.window.showInputBox = async () => "sk-secret-test-key";
+
+  const enrichCalls = [];
+  const tasks12 = Array.from({ length: 12 }, (_, i) => ({
+    id: `t_${i + 1}`,
+    order: i + 1,
+    title: i < 10 ? `[AI] Task ${i + 1}` : `Fallback ${i + 1}`,
+    path: `m_${i + 1}.py`,
+    start_line: 1,
+    end_line: 10,
+    status: i < 7 ? "passed" : (i === 7 ? "unlocked" : "locked"),
+    tier: "standard",
+    phase: { id: "p0", name: "Core" },
+    teaching_enriched: i < 10,
+  }));
+  const roadmapInitial = {
+    repo: { owner: "acme", name: "big", head_sha: "1234567" },
+    history_trust: "unverified",
+    teaching_status: "enriched",
+    teaching_language: "vi",
+    rolling_enrichment: { enriched_count: 10, total_tasks: 12, pending_count: 2 },
+    session: { server_url: "local", llm_stats: { enabled: true }, repo_env: { kind: "none", ready: true } },
+    phases: [{ id: "p0", order: 1, name: "Core", summary: "" }],
+    tasks: tasks12,
+    provisioning: [],
+    progress: { passed: 7, total: 12, percent: 58.3, active_task_id: "t_8", complete: false },
+  };
+  const roadmapAfterEnrich = {
+    ...roadmapInitial,
+    rolling_enrichment: { enriched_count: 12, total_tasks: 12, pending_count: 0 },
+    tasks: tasks12.map((t) => ({ ...t, title: `[AI] Task ${t.order}`, teaching_enriched: true })),
+  };
+
+  const ctrl = createController(vscode, mockContext, {
+    preflightRunner: readyPreflight,
+    bridge: {
+      async getRoadmap() { return { ok: true, roadmap: roadmapInitial }; },
+      async getTaskDetail(_ws, tid) {
+        return {
+          ok: true,
+          detail: {
+            task: { id: tid || "t_8", order: 8, title: "[AI] Task 8", phase: { id: "p0", name: "Core" }, target: { files: [{ path: "m_8.py", mode: "create", source_ref: { start_line: 1, end_line: 10 } }] }, teaching: { goal: "", why_here: "", history_note: "" }, pass: { tier: "standard", checks: [] } },
+            status: "unlocked", expected_prefix: "x = 1\n", directives: [], last_checks: [],
+          },
+        };
+      },
+      async enrichNext(opts) {
+        enrichCalls.push(opts);
+        return {
+          ok: true,
+          enriched_count: 2,
+          enriched_task_ids: ["t_11", "t_12"],
+          roadmap: roadmapAfterEnrich,
+        };
+      },
+    },
+  });
+
+  await ctrl.setLlmProvider("openrouter");
+  await ctrl.setLlmApiKey();
+  const env = await ctrl.buildLlmEnv();
+  assert.equal(env.HOLLOWGIT_LLM_PROVIDER, "openrouter");
+  assert.equal(env.HOLLOWGIT_LLM_API_KEY, "sk-secret-test-key");
+  assert.equal("llmApiKey" in vscode.configStore, false);
+
+  await ctrl.clearLlmApiKey();
+  const envCleared = await ctrl.buildLlmEnv();
+  assert.equal(envCleared.HOLLOWGIT_LLM_API_KEY, undefined);
+
+  // Active task is #8 -> only 3 enriched tasks remain ahead (#8, #9, #10 < threshold 4) -> triggers prefetch!
+  const prefetchPromise = ctrl.maybePrefetchNextWindow("/tmp/learner-ws", roadmapInitial, "t_8");
+  assert.ok(prefetchPromise, "expected background prefetch to trigger when <4 enriched tasks remain ahead");
+  await prefetchPromise;
+  assert.equal(enrichCalls.length, 1);
+  assert.equal(enrichCalls[0].startTaskId, "t_8");
+  assert.equal(enrichCalls[0].windowSize, 10);
+  assert.equal(enrichCalls[0].serverUrl, "local");
+
+  // Once all 12 tasks are enriched -> does NOT trigger again!
+  assert.equal(ctrl.maybePrefetchNextWindow("/tmp/learner-ws", roadmapAfterEnrich, "t_8"), null);
+  assert.equal(enrichCalls.length, 1);
+
+  ctrl.ghostController.dispose();
 });

@@ -16,13 +16,47 @@ const { HollowGitSidebarProvider } = require("./sidebarView");
 const { validateSourceInput } = require("./urlValidator");
 const { ensureWorkspaceVscodeSettings } = require("./workspaceSettings");
 
+const SECRET_API_KEY = "hollowgit.llmApiKey";
+const PREFETCH_THRESHOLD = 4;
+const PREGEN_WINDOW = 10;
+
 function createController(vscode, context, overrides = {}) {
   const cfg = vscode.workspace.getConfiguration("hollowgit");
   const storageDir = context && context.globalStorageUri ? context.globalStorageUri.fsPath : "";
   const pythonPath = cfg.get("pythonPath", "python3");
   const projectRoot = cfg.get("projectRoot", "") || path.resolve(__dirname, "..", "..");
 
-  const bridge = overrides.bridge || new ClientBridge({ pythonPath, projectRoot, storageDir });
+  const memorySecrets = new Map();
+  const secrets = (context && context.secrets) || {
+    get: async (k) => (memorySecrets.has(k) ? memorySecrets.get(k) : undefined),
+    store: async (k, v) => { memorySecrets.set(k, v); },
+    delete: async (k) => { memorySecrets.delete(k); },
+  };
+
+  let hasApiKey = false;
+  let prefetchInFlight = null;
+
+  async function buildLlmEnv() {
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const env = {};
+    const provider = (conf.get("llmProvider", "auto") || "auto").trim();
+    const model = (conf.get("llmModel", "") || "").trim();
+    const baseUrl = (conf.get("llmBaseUrl", "") || "").trim();
+    const apiKey = (await secrets.get(SECRET_API_KEY)) || "";
+    hasApiKey = Boolean(apiKey);
+    if (provider && provider !== "auto") env.HOLLOWGIT_LLM_PROVIDER = provider;
+    if (model) env.HOLLOWGIT_LLM_MODEL = model;
+    if (baseUrl) env.HOLLOWGIT_LLM_BASE_URL = baseUrl;
+    if (apiKey) env.HOLLOWGIT_LLM_API_KEY = apiKey;
+    return env;
+  }
+
+  const bridge = overrides.bridge || new ClientBridge({
+    pythonPath,
+    projectRoot,
+    storageDir,
+    getExtraEnv: buildLlmEnv,
+  });
   const preflightRunner = overrides.preflightRunner || runPreflightChecks;
 
   function workspaceRoot() {
@@ -78,6 +112,12 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "openSettings") await toggleSettings(true);
       else if (msg.type === "closeSettings") await toggleSettings(false);
       else if (msg.type === "setLanguageLlm") await setLanguageLlm(msg.value);
+      else if (msg.type === "setLlmProvider") await setLlmProvider(msg.value);
+      else if (msg.type === "setLlmApiKey") await setLlmApiKey();
+      else if (msg.type === "clearLlmApiKey") await clearLlmApiKey();
+      else if (msg.type === "editLlmModel") await editLlmModel();
+      else if (msg.type === "editLlmBaseUrl") await editLlmBaseUrl();
+      else if (msg.type === "editServerUrl") await editServerUrl();
       else if (msg.type === "setGhostTextMode") await setGhostTextMode(msg.value);
       else if (msg.type === "setGhostTextLines") await setGhostTextLines(msg.value);
       else if (msg.type === "setAutoOpenNextTask") await setAutoOpenNextTask(msg.value);
@@ -124,6 +164,12 @@ function createController(vscode, context, overrides = {}) {
       autoOpenNextTask: conf.get("autoOpenNextTask", true),
       showTaskNotifications: conf.get("showTaskNotifications", true),
       languageLlm: currentLanguageLlm(),
+      llmProvider: conf.get("llmProvider", "auto") || "auto",
+      llmModel: conf.get("llmModel", "") || "",
+      llmBaseUrl: conf.get("llmBaseUrl", "") || "",
+      hasApiKey,
+      serverUrl: conf.get("serverUrl", "local") || "local",
+      prefetching: Boolean(prefetchInFlight),
       settingsOpen,
       ...extra,
     });
@@ -133,11 +179,168 @@ function createController(vscode, context, overrides = {}) {
 
   async function toggleSettings(forceState) {
     settingsOpen = typeof forceState === "boolean" ? forceState : !settingsOpen;
+    hasApiKey = Boolean(await secrets.get(SECRET_API_KEY));
     if (settingsOpen && !lastPreflight) {
       await checkEnvironment(false);
     }
     syncSidebar();
     return settingsOpen;
+  }
+
+  async function setLlmProvider(provider) {
+    const allowed = new Set(["auto", "ollama", "lmstudio", "openrouter", "openai", "gemini", "custom", "off"]);
+    const next = allowed.has(provider) ? provider : "auto";
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    if (typeof conf.update === "function") {
+      await conf.update("llmProvider", next, true);
+    }
+    syncSidebar();
+    return next;
+  }
+
+  async function setLlmApiKey() {
+    if (!vscode.window.showInputBox) return false;
+    const entered = await vscode.window.showInputBox({
+      prompt: "Enter your LLM API key (stored securely in VS Code SecretStorage, never in workspace files)",
+      placeHolder: "sk-or-v1-... or sk-...",
+      password: true,
+    });
+    if (entered === undefined) return false;
+    const trimmed = entered.trim();
+    if (!trimmed) {
+      await clearLlmApiKey();
+      return false;
+    }
+    await secrets.store(SECRET_API_KEY, trimmed);
+    hasApiKey = true;
+    syncSidebar();
+    vscode.window.showInformationMessage("HollowGit: API key saved securely in VS Code SecretStorage.");
+    return true;
+  }
+
+  async function clearLlmApiKey() {
+    await secrets.delete(SECRET_API_KEY);
+    hasApiKey = false;
+    syncSidebar();
+    vscode.window.showInformationMessage("HollowGit: stored API key cleared.");
+    return true;
+  }
+
+  async function editLlmModel() {
+    if (!vscode.window.showInputBox) return null;
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const current = conf.get("llmModel", "") || "";
+    const entered = await vscode.window.showInputBox({
+      prompt: "Enter model name (leave blank to use the selected provider's default model)",
+      value: current,
+      placeHolder: "e.g. qwen2.5-coder:7b, google/gemini-2.5-flash, gpt-4o-mini",
+    });
+    if (entered === undefined) return null;
+    const next = entered.trim();
+    if (typeof conf.update === "function") {
+      await conf.update("llmModel", next, true);
+    }
+    syncSidebar();
+    return next;
+  }
+
+  async function editLlmBaseUrl() {
+    if (!vscode.window.showInputBox) return null;
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const current = conf.get("llmBaseUrl", "") || "";
+    const entered = await vscode.window.showInputBox({
+      prompt: "Enter OpenAI-compatible API base URL (leave blank to use provider default)",
+      value: current,
+      placeHolder: "e.g. http://127.0.0.1:11434/v1",
+    });
+    if (entered === undefined) return null;
+    const next = entered.trim();
+    if (typeof conf.update === "function") {
+      await conf.update("llmBaseUrl", next, true);
+    }
+    syncSidebar();
+    return next;
+  }
+
+  async function editServerUrl() {
+    if (!vscode.window.showInputBox) return null;
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const current = conf.get("serverUrl", "local") || "local";
+    const entered = await vscode.window.showInputBox({
+      prompt: "Enter 'local' for built-in zero-server mode, or a self-hosted HTTP server URL",
+      value: current,
+      placeHolder: "local or http://127.0.0.1:8787",
+    });
+    if (entered === undefined) return null;
+    const next = entered.trim() || "local";
+    if (typeof conf.update === "function") {
+      await conf.update("serverUrl", next, true);
+    }
+    await checkEnvironment(false);
+    syncSidebar();
+    return next;
+  }
+
+  function maybePrefetchNextWindow(ws, roadmap, anchorTaskId = null) {
+    if (!ws || !roadmap || typeof bridge.enrichNext !== "function") return null;
+    if (prefetchInFlight) return prefetchInFlight;
+    const tasks = roadmap.tasks || [];
+    if (!tasks.length) return null;
+
+    const llmActive = Boolean(
+      (roadmap.teaching_status && roadmap.teaching_status !== "deterministic")
+      || (roadmap.session && roadmap.session.llm_stats && roadmap.session.llm_stats.enabled),
+    );
+    if (!llmActive) return null;
+
+    const anchorId = anchorTaskId || (roadmap.progress && roadmap.progress.active_task_id) || tasks[0].id;
+    const startIdx = Math.max(0, tasks.findIndex((t) => t.id === anchorId));
+    let aheadEnriched = 0;
+    let hasPendingAhead = false;
+    for (let i = startIdx; i < tasks.length; i += 1) {
+      const t = tasks[i];
+      const enriched = typeof t.teaching_enriched === "boolean"
+        ? t.teaching_enriched
+        : Boolean(t.confidence && Number(t.confidence.teaching) > 0);
+      if (enriched) {
+        if (!hasPendingAhead) aheadEnriched += 1;
+      } else {
+        hasPendingAhead = true;
+      }
+    }
+    if (!hasPendingAhead || aheadEnriched >= PREFETCH_THRESHOLD) return null;
+
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const serverUrl = conf.get("serverUrl", "local") || "local";
+    prefetchInFlight = (async () => {
+      syncSidebar();
+      try {
+        const res = await bridge.enrichNext({
+          workspace: ws,
+          startTaskId: anchorId,
+          windowSize: PREGEN_WINDOW,
+          serverUrl,
+        });
+        if (res && res.roadmap) {
+          lastRoadmap = res.roadmap;
+        }
+        const enrichedIds = (res && res.enriched_task_ids) || [];
+        if (currentTaskId && enrichedIds.includes(currentTaskId) && typeof bridge.getTaskDetail === "function") {
+          const detailRes = await bridge.getTaskDetail(ws, currentTaskId);
+          if (detailRes && detailRes.detail) {
+            activeDetail = detailRes.detail;
+          }
+        }
+        return res;
+      } catch (err) {
+        outputChannel.appendLine(`[HollowGit prefetch] skipped: ${err && err.message ? err.message : String(err)}`);
+        return null;
+      } finally {
+        prefetchInFlight = null;
+        syncSidebar();
+      }
+    })();
+    return prefetchInFlight;
   }
 
   async function setLanguageLlm(language) {
@@ -197,7 +400,7 @@ function createController(vscode, context, overrides = {}) {
     if (!ws || !lastRoadmap) return null;
     const conf = vscode.workspace.getConfiguration("hollowgit");
     const languageLlm = currentLanguageLlm();
-    const serverUrl = conf.get("serverUrl", "http://127.0.0.1:8787");
+    const serverUrl = conf.get("serverUrl", "local") || "local";
     const uploadExcerpts = conf.get("uploadExcerpts", true);
     const taskFn = () => bridge.refreshLanguage({
       workspace: ws,
@@ -228,7 +431,7 @@ function createController(vscode, context, overrides = {}) {
     lastPreflight = await preflightRunner({
       pythonPath: conf.get("pythonPath", "python3"),
       projectRoot: conf.get("projectRoot", "") || path.resolve(__dirname, "..", ".."),
-      serverUrl: conf.get("serverUrl", "http://127.0.0.1:8787"),
+      serverUrl: conf.get("serverUrl", "local") || "local",
     });
     if (showNotification) {
       settingsOpen = true;
@@ -255,6 +458,9 @@ function createController(vscode, context, overrides = {}) {
     currentTaskId = activeDetail.task.id;
     ghostController.setTaskTarget(activeDetail);
     syncSidebar();
+    if (lastRoadmap) {
+      maybePrefetchNextWindow(ws, lastRoadmap, currentTaskId);
+    }
     if (openFile) {
       await openTaskFile(currentTaskId);
     }
@@ -357,6 +563,7 @@ function createController(vscode, context, overrides = {}) {
       }
       syncSidebar();
       await ensureAutoIsolatedTerminal();
+      maybePrefetchNextWindow(ws, lastRoadmap, currentTaskId);
       return lastRoadmap;
     } catch {
       syncSidebar();
@@ -499,7 +706,7 @@ function createController(vscode, context, overrides = {}) {
     }
 
     const conf = vscode.workspace.getConfiguration("hollowgit");
-    const serverUrl = conf.get("serverUrl", "http://127.0.0.1:8787");
+    const serverUrl = conf.get("serverUrl", "local") || "local";
     const uploadExcerpts = conf.get("uploadExcerpts", true);
     const languageLlm = currentLanguageLlm();
     const initTask = () => bridge.initSession({
@@ -739,6 +946,7 @@ function createController(vscode, context, overrides = {}) {
     }
 
     currentTaskId = nextTask.id;
+    maybePrefetchNextWindow(workspaceRoot(), roadmap, nextTask.id);
     const autoOpen = conf.get("autoOpenNextTask", true);
     const sameFile = Boolean(passedPath && nextTask.path === passedPath);
 
@@ -974,6 +1182,14 @@ function createController(vscode, context, overrides = {}) {
     refreshRoadmap,
     toggleSettings,
     setLanguageLlm,
+    setLlmProvider,
+    setLlmApiKey,
+    clearLlmApiKey,
+    editLlmModel,
+    editLlmBaseUrl,
+    editServerUrl,
+    buildLlmEnv,
+    maybePrefetchNextWindow,
     setGhostTextMode,
     setGhostTextLines,
     setAutoOpenNextTask,

@@ -29,6 +29,17 @@ const LLM_LANGUAGES = [
   { code: "hi", label: "हिन्दी / Hindi (hi)" },
 ];
 
+const LLM_PROVIDERS = [
+  { id: "auto", label: "Auto (API key / env, else offline)", defaultModel: "", defaultBaseUrl: "", needsKey: true },
+  { id: "ollama", label: "Ollama (Local, Free)", defaultModel: "qwen2.5-coder:7b", defaultBaseUrl: "http://127.0.0.1:11434/v1", needsKey: false },
+  { id: "lmstudio", label: "LM Studio (Local, Free)", defaultModel: "local-model", defaultBaseUrl: "http://127.0.0.1:1234/v1", needsKey: false },
+  { id: "openrouter", label: "OpenRouter (BYOK)", defaultModel: "google/gemini-2.5-flash", defaultBaseUrl: "https://openrouter.ai/api/v1", needsKey: true },
+  { id: "openai", label: "OpenAI (BYOK)", defaultModel: "gpt-4o-mini", defaultBaseUrl: "https://api.openai.com/v1", needsKey: true },
+  { id: "gemini", label: "Google Gemini (BYOK)", defaultModel: "gemini-2.5-flash", defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", needsKey: true },
+  { id: "custom", label: "Custom OpenAI-Compatible", defaultModel: "gpt-4o-mini", defaultBaseUrl: "", needsKey: false },
+  { id: "off", label: "Off (100% Deterministic Offline)", defaultModel: "", defaultBaseUrl: "", needsKey: false },
+];
+
 function renderEnvSection(preflight, repoEnv, readmeContext = null) {
   const ready = preflight ? preflight.ready : true;
   const missing = preflight ? preflight.missingCount : 0;
@@ -256,6 +267,11 @@ function renderSettingsView({
   autoOpenNextTask = true,
   showTaskNotifications = true,
   languageLlm = "en",
+  llmProvider = "auto",
+  llmModel = "",
+  llmBaseUrl = "",
+  hasApiKey = false,
+  serverUrl = "local",
 }) {
   const repoEnv = roadmap && roadmap.session ? roadmap.session.repo_env : null;
   const currentRepoLang = roadmap
@@ -265,6 +281,19 @@ function renderSettingsView({
   const langOptions = LLM_LANGUAGES.map((item) => (
     `<option value="${escapeHtml(item.code)}" ${item.code === languageLlm ? "selected" : ""}>${escapeHtml(item.label)}</option>`
   )).join("");
+
+  const activeProviderMeta = LLM_PROVIDERS.find((p) => p.id === llmProvider) || LLM_PROVIDERS[0];
+  const providerOptions = LLM_PROVIDERS.map((item) => (
+    `<option value="${escapeHtml(item.id)}" ${item.id === llmProvider ? "selected" : ""}>${escapeHtml(item.label)}</option>`
+  )).join("");
+  const effectiveModel = llmModel || activeProviderMeta.defaultModel || "provider default";
+  const effectiveBaseUrl = llmBaseUrl || activeProviderMeta.defaultBaseUrl || "default";
+  const isLocalMode = !serverUrl || ["local", "direct", "in-process"].includes(String(serverUrl).trim().toLowerCase());
+  const keyBadge = llmProvider === "off"
+    ? `<span class="pill locked">disabled</span>`
+    : (!activeProviderMeta.needsKey
+      ? `<span class="pill passed">${hasApiKey ? "optional (set)" : "no key needed"}</span>`
+      : `<span class="pill ${hasApiKey ? "passed" : "milestone"}">${hasApiKey ? "stored in SecretStorage" : "not set (uses env or offline)"}</span>`);
 
   const ghostOptions = [
     { value: "inline", label: "Inline Ghost Text (Copilot-style)" },
@@ -299,6 +328,38 @@ function renderSettingsView({
         <button class="btn secondary" data-msg="closeSettings">← Back</button>
       </div>
     </header>
+    <section class="card">
+      <div class="section-label">AI Provider (BYOK / Local LLM)</div>
+      <div class="field-group">
+        <label class="field-label" for="llmProviderSelect"><b>LLM Provider</b></label>
+        <select id="llmProviderSelect" class="select-input" data-change="setLlmProvider">
+          ${providerOptions}
+        </select>
+      </div>
+      <div class="subcard" style="margin-top:8px;">
+        <div class="row-between">
+          <span><b>API Key</b></span>
+          ${keyBadge}
+        </div>
+        <div class="muted" style="margin:4px 0;">Model: <code>${escapeHtml(effectiveModel)}</code> · Endpoint: <code>${escapeHtml(effectiveBaseUrl)}</code></div>
+        <div class="btn-row" style="margin-top:6px;">
+          <button class="btn secondary" data-msg="setLlmApiKey">${hasApiKey ? "Update API Key" : "Set API Key"}</button>
+          ${hasApiKey ? '<button class="btn secondary" data-msg="clearLlmApiKey">Clear Key</button>' : ""}
+          <button class="btn secondary" data-msg="editLlmModel">Model</button>
+          <button class="btn secondary" data-msg="editLlmBaseUrl">Base URL</button>
+        </div>
+      </div>
+      <div class="subcard" style="margin-top:8px;">
+        <div class="row-between">
+          <span><b>Planning Mode</b></span>
+          <span class="pill ${isLocalMode ? "passed" : "unlocked"}">${isLocalMode ? "Local-First (Zero Server)" : "Self-Hosted Server"}</span>
+        </div>
+        <div class="muted" style="margin:4px 0;">Target: <code>${escapeHtml(isLocalMode ? "local (in-process)" : serverUrl)}</code></div>
+        <div class="btn-row" style="margin-top:6px;">
+          <button class="btn secondary" data-msg="editServerUrl">Change Server Mode</button>
+        </div>
+      </div>
+    </section>
     <section class="card">
       <div class="section-label">LLM &amp; Ghost Code</div>
       <div class="field-group">
@@ -369,11 +430,23 @@ function renderSidebarHtml({
   autoOpenNextTask = true,
   showTaskNotifications = true,
   languageLlm = "en",
+  llmProvider = "auto",
+  llmModel = "",
+  llmBaseUrl = "",
+  hasApiKey = false,
+  serverUrl = "local",
+  prefetching = false,
   settingsOpen = false,
 } = {}) {
   const teachingLang = roadmap
     ? (roadmap.teaching_language || (roadmap.session && roadmap.session.language_llm) || "")
     : "";
+  const roll = roadmap && roadmap.rolling_enrichment ? roadmap.rolling_enrichment : null;
+  const rollingTag = prefetching
+    ? " · enriching next tasks…"
+    : (roll && roll.pending_count > 0 && roadmap && roadmap.teaching_status !== "deterministic"
+      ? ` · ${roll.enriched_count}/${roll.total_tasks} AI`
+      : "");
   const headerHtml = roadmap
     ? `
       <header class="hdr">
@@ -384,7 +457,7 @@ function renderSidebarHtml({
         <div class="progress-track"><div class="progress-fill" style="width:${roadmap.progress.percent}%"></div></div>
         <div class="row-between muted" style="margin-top:4px;">
           <span>${roadmap.progress.passed}/${roadmap.progress.total} tasks (${roadmap.progress.percent}%)</span>
-          <span>${escapeHtml(roadmap.history_trust)} · ${escapeHtml(roadmap.teaching_status)}${teachingLang ? ` · ${escapeHtml(teachingLang)}` : ""}</span>
+          <span>${escapeHtml(roadmap.history_trust)} · ${escapeHtml(roadmap.teaching_status)}${teachingLang ? ` · ${escapeHtml(teachingLang)}` : ""}${escapeHtml(rollingTag)}</span>
         </div>
       </header>`
     : "";
@@ -412,7 +485,21 @@ function renderSidebarHtml({
     : "";
 
   const bodyHtml = settingsOpen
-    ? renderSettingsView({ roadmap, preflight, projects, ghostMode, ghostLines, autoOpenNextTask, showTaskNotifications, languageLlm })
+    ? renderSettingsView({
+        roadmap,
+        preflight,
+        projects,
+        ghostMode,
+        ghostLines,
+        autoOpenNextTask,
+        showTaskNotifications,
+        languageLlm,
+        llmProvider,
+        llmModel,
+        llmBaseUrl,
+        hasApiKey,
+        serverUrl,
+      })
     : `
       ${headerHtml}
       ${envWarningBanner}
@@ -627,4 +714,4 @@ class HollowGitSidebarProvider {
   }
 }
 
-module.exports = { HollowGitSidebarProvider, LLM_LANGUAGES, renderSidebarHtml };
+module.exports = { HollowGitSidebarProvider, LLM_LANGUAGES, LLM_PROVIDERS, renderSidebarHtml };

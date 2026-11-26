@@ -13,15 +13,15 @@ On large repositories such as `claude-code-from-scratch` (152 tasks), synchronou
 Even in a local BYOK open-source setup, rolling pre-generation is critical: it makes opening a large repository fast (~4–6 seconds instead of 2+ minutes) and avoids wasting the learner's own LLM API credits on tasks they haven't reached yet.
 
 ### Tasks
-- [ ] **1.1 Initial window on plan creation (`POST /v1/plans`)**:
+- [x] **1.1 Initial window on plan creation (`POST /v1/plans`)**:
   - Enrich only: (a) `README.md` (`readme_context`), (b) `phases` labels/summaries, and (c) the **first `PREGEN_WINDOW = 10` tasks** (2 batches of 5 tasks, executed concurrently via `ThreadPoolExecutor(max_workers=2)` to cut initial latency to ~4–6 seconds).
   - Mark tasks `1..10` with `teaching_enriched: True` and remaining tasks `11..N` with `teaching_enriched: False` (pending rolling enrichment).
-- [ ] **1.2 On-demand batch enrichment (`POST /v1/plans/enrich-batch` & local direct call)**:
+- [x] **1.2 On-demand batch enrichment (`POST /v1/plans/enrich-batch` & local direct call)**:
   - Accept `{ plan_id, repo, manifest_hash, language_llm, readme_context, tasks: [...], excerpts: { path: text } }` for a specific window of task IDs (e.g. tasks `11..20`).
   - Upload/pass full bounded excerpts (up to 32 KB/file) **only for the files referenced by that 10-task batch**, completely eliminating the 240 KB whole-repo excerpt starvation on 150+ task repos.
   - Replace the whole-repo `MAX_CALLS = 16` and `MAX_WALL_S = 120.0` ceiling with per-batch timeouts (`30s` per batch call, max 10 tasks per batch).
   - Persist merged enriched batches back into the local SQLite cache (`PlanCache`) so re-opening the repo or revisiting tasks never re-spends LLM tokens.
-- [ ] **1.3 Background sliding-window prefetch in Client & VS Code Extension**:
+- [x] **1.3 Background sliding-window prefetch in Client & VS Code Extension**:
   - In `hollowgit/client/session.py` (`enrich_next_session_window(workspace_dir, window_size=10)`) and `extension/src/extension.js`:
   - Whenever the learner passes or selects a task and fewer than `PREFETCH_THRESHOLD = 4` enriched tasks remain ahead of `active_task_id`, trigger an asynchronous background batch enrichment for the next 10 unenriched tasks.
   - Merge the returned teaching prose (`title`, `goal`, `why_here`, `walkthrough`, `senior_tradeoffs`, `confidence.teaching`) into local `.hollowgit/plan.json` and refresh the sidebar without interrupting the editor.
@@ -34,15 +34,15 @@ Even in a local BYOK open-source setup, rolling pre-generation is critical: it m
 Today, users must manually start a local HTTP server (`hollowgit server --port 8787`) before opening a repo in VS Code, and LLM enrichment is wired specifically to OpenRouter via an environment variable. For an open-source desktop learning tool, the out-of-the-box experience should work immediately with zero server setup and support both free local models (Ollama/LM Studio) and any BYOK API provider.
 
 ### Tasks
-- [ ] **2.1 Direct local planning mode (no mandatory background server)**:
+- [x] **2.1 Direct local planning mode (no mandatory background server)**:
   - Allow `hollowgit/client/session.py` and the VS Code extension bridge to invoke `hollowgit.core.plan` + local SQLite cache + local LLM enricher directly in-process when `hollowgit.serverUrl` is empty or set to `"local"`.
   - Keep `hollowgit server` intact as an optional self-hostable HTTP server for classrooms, university labs, coding clubs, or teams sharing a local cache.
-- [ ] **2.2 Provider-agnostic OpenAI-compatible LLM adapter (BYOK & Local Models)**:
+- [x] **2.2 Provider-agnostic OpenAI-compatible LLM adapter (BYOK & Local Models)**:
   - Generalize `hollowgit/server/llm_teaching.py` (`OpenRouterEnricher`) to support configurable `base_url`, `api_key`, and `model`:
     - **Local LLMs (100% free & offline)**: Ollama (`http://localhost:11434/v1`), LM Studio, vLLM.
     - **BYOK Cloud APIs**: OpenRouter, OpenAI, Google Gemini (OpenAI-compatible endpoint), Anthropic-compatible gateways.
   - Store optional user API keys securely in VS Code `context.secrets` (`SecretStorage`) via the HollowGit Settings panel instead of requiring manual shell exports.
-- [ ] **2.3 Clean internal separation of hydration helper**:
+- [x] **2.3 Clean internal separation of hydration helper**:
   - Move `hydrate_plan_from_clone` out of `hollowgit/core/plan.py` into `hollowgit/core/hydrate.py` to keep planning and local hydration cleanly decoupled and easier for community contributors to navigate.
 
 ---

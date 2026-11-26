@@ -8,11 +8,13 @@ class ClientBridge {
     this.pythonPath = options.pythonPath || "python3";
     this.projectRoot = options.projectRoot || path.resolve(__dirname, "..", "..");
     this.storageDir = options.storageDir || "";
+    this.getExtraEnv = typeof options.getExtraEnv === "function" ? options.getExtraEnv : null;
   }
 
-  run(args) {
+  async run(args) {
+    const extraEnv = this.getExtraEnv ? await this.getExtraEnv() : {};
     return new Promise((resolve, reject) => {
-      const env = { ...process.env };
+      const env = { ...process.env, ...(extraEnv || {}) };
       if (this.projectRoot) {
         env.PYTHONPATH = env.PYTHONPATH
           ? `${this.projectRoot}${path.delimiter}${env.PYTHONPATH}`
@@ -48,8 +50,8 @@ class ClientBridge {
     });
   }
 
-  initSession({ source, workspace, serverUrl, uploadExcerpts = true, languageLlm = "en" }) {
-    const args = ["init", "--source", source, "--workspace", workspace, "--server-url", serverUrl];
+  initSession({ source, workspace, serverUrl = "local", uploadExcerpts = true, languageLlm = "en" }) {
+    const args = ["init", "--source", source, "--workspace", workspace, "--server-url", serverUrl || "local"];
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (languageLlm) args.push("--language-llm", languageLlm);
     if (!uploadExcerpts) args.push("--no-excerpts");
@@ -58,8 +60,18 @@ class ClientBridge {
 
   refreshLanguage({ workspace, languageLlm, serverUrl, uploadExcerpts = true, forceRefresh = false }) {
     const args = ["refresh-language", "--workspace", workspace, "--language-llm", languageLlm || "en"];
-    if (serverUrl) args.push("--server-url", serverUrl);
+    if (serverUrl !== undefined && serverUrl !== null) args.push("--server-url", serverUrl || "local");
+    if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (!uploadExcerpts) args.push("--no-excerpts");
+    if (forceRefresh) args.push("--force-refresh");
+    return this.run(args);
+  }
+
+  enrichNext({ workspace, startTaskId = null, windowSize = 10, serverUrl, forceRefresh = false }) {
+    const args = ["enrich-next", "--workspace", workspace, "--window-size", String(windowSize || 10)];
+    if (startTaskId) args.push("--start-task-id", startTaskId);
+    if (serverUrl !== undefined && serverUrl !== null) args.push("--server-url", serverUrl || "local");
+    if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (forceRefresh) args.push("--force-refresh");
     return this.run(args);
   }

@@ -3,6 +3,12 @@
 const { execFile } = require("child_process");
 const path = require("path");
 
+function isLocalServerUrl(serverUrl) {
+  if (serverUrl === undefined || serverUrl === null) return true;
+  const cleaned = String(serverUrl).trim().toLowerCase();
+  return cleaned === "" || cleaned === "local" || cleaned === "direct" || cleaned === "in-process";
+}
+
 function probeCommand(bin, args, env) {
   return new Promise((resolve) => {
     execFile(bin, args, { timeout: 5000, env }, (err, stdout, stderr) => {
@@ -17,7 +23,10 @@ function probeCommand(bin, args, env) {
 }
 
 async function probeServer(serverUrl) {
-  const url = `${String(serverUrl || "http://127.0.0.1:8787").replace(/\/+$/, "")}/health`;
+  if (isLocalServerUrl(serverUrl)) {
+    return { ok: true, detail: "Local-First (built-in, no background server needed)" };
+  }
+  const url = `${String(serverUrl).replace(/\/+$/, "")}/health`;
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
@@ -27,7 +36,7 @@ async function probeServer(serverUrl) {
       return { ok: false, detail: `HTTP ${resp.status} from ${url}` };
     }
     const data = await resp.json();
-    const mode = data.llm_enabled ? "LLM enabled" : "deterministic";
+    const mode = data.llm_enabled ? `LLM enabled (${data.llm_provider || "remote"})` : "deterministic";
     return { ok: Boolean(data.ok), detail: `reachable (${mode}, ${data.compare_mode || "ast"})` };
   } catch (err) {
     return { ok: false, detail: `unreachable at ${url} (${err.message || err})` };
@@ -35,9 +44,9 @@ async function probeServer(serverUrl) {
 }
 
 /**
- * Run local pre-flight checks for Git, Python, tree-sitter, venv/uv, GitHub CLI, Node, and aicore server.
+ * Run local pre-flight checks for Git, Python, tree-sitter, venv/uv, GitHub CLI, Node, and planning engine.
  */
-async function runPreflightChecks({ pythonPath = "python3", projectRoot = "", serverUrl = "http://127.0.0.1:8787" } = {}) {
+async function runPreflightChecks({ pythonPath = "python3", projectRoot = "", serverUrl = "local" } = {}) {
   const pyEnv = { ...process.env };
   if (projectRoot) {
     pyEnv.PYTHONPATH = pyEnv.PYTHONPATH
@@ -91,7 +100,7 @@ async function runPreflightChecks({ pythonPath = "python3", projectRoot = "", se
     },
     {
       id: "server",
-      label: "HollowGit aicore server",
+      label: isLocalServerUrl(serverUrl) ? "Planning engine" : "HollowGit aicore server",
       required: true,
       ok: srvRes.ok,
       detail: srvRes.detail,
@@ -122,4 +131,4 @@ async function runPreflightChecks({ pythonPath = "python3", projectRoot = "", se
   };
 }
 
-module.exports = { runPreflightChecks };
+module.exports = { isLocalServerUrl, probeServer, runPreflightChecks };

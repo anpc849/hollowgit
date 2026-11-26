@@ -1,10 +1,10 @@
 # HollowGit VS Code Extension
 
-Open-source VS Code extension (licensed under **GNU AGPL v3.0**) for reconstructing public GitHub repositories by hand — task by task — with inline Ghost Code, AST+closure verification, isolated per-repo virtual environments, and consent-gated local milestones.
+Open-source VS Code extension (licensed under **GNU AGPL v3.0**) for reconstructing public GitHub repositories by hand — task by task — with inline Ghost Code, AST+closure verification, isolated per-repo virtual environments, rolling 10-task LLM enrichment, and consent-gated local milestones.
 
 Compatible with VS Code, Cursor, Windsurf, VSCodium, and Remote-WSL (`"extensionKind": ["workspace"]`).
 
-## Setup
+## Setup (Local-First — Zero Server Required)
 
 1. Install the `hollowgit` Python package in a local virtual environment:
    ```bash
@@ -12,20 +12,16 @@ Compatible with VS Code, Cursor, Windsurf, VSCodium, and Remote-WSL (`"extension
    source .venv/bin/activate
    pip install -e .
    ```
-2. Start the local HollowGit `aicore` server:
-   ```bash
-   hollowgit server --port 8787
-   ```
-   *(Optional: export `OPENROUTER_API_KEY` beforehand to enable multi-language AI teaching walkthroughs.)*
-3. Package and install this `.vsix` extension (or launch via `--extensionDevelopmentPath=./extension`):
+2. Package and install this `.vsix` extension (or launch via `--extensionDevelopmentPath=./extension`):
    ```bash
    npm --prefix extension install
    npm --prefix extension run package
    code --install-extension extension/hollowgit-0.1.0.vsix --force
    ```
-4. In VS Code Settings, set `hollowgit.pythonPath` to your virtualenv Python interpreter (e.g. `<path-to-hollowgit>/.venv/bin/python`).
-5. Click the **HollowGit** icon in the Activity Bar and run **HollowGit: Open Repository** with any public GitHub URL.
+3. In VS Code Settings, set `hollowgit.pythonPath` to your virtualenv Python interpreter (e.g. `<path-to-hollowgit>/.venv/bin/python`).
+4. Click the **HollowGit** icon in the Activity Bar and run **HollowGit: Open Repository** with any public GitHub URL — no background server required!
+5. *(Optional — AI teaching walkthroughs)* Open the gear icon (**Settings**) inside the HollowGit panel to pick **Ollama / LM Studio** (free local models, no API key needed) or any BYOK provider (**OpenRouter**, **OpenAI**, **Google Gemini**, **Custom** — API keys are stored securely in VS Code `SecretStorage`).
 
 ## License
 
-GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [../LICENSE](../LICENSE).
+GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See the `LICENSE` file in the repository root.
