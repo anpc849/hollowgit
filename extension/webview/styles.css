@@ -4,14 +4,17 @@
 
 /*
  * VS Code Webview Theme Bridge for Meta Astryx
- * Preserves Astryx's spacing, radii, typography rhythm, and accessible controls
- * while harmonizing surfaces, ink, and borders with the active VS Code theme.
+ * Keep :root at standard 16px so Astryx's rem scale renders at intended sizes:
+ * lg = 17px, base = 14px, sm = 12px.
  */
+:root {
+  font-size: 16px;
+}
+
 :root,
 body,
 [data-astryx-theme] {
   font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-  font-size: 13px;
   --font-family-sans: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   --font-family-mono: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, Menlo, monospace);
 }
@@ -28,8 +31,10 @@ body {
 .hg-root {
   background: var(--vscode-sideBar-background, var(--color-background-body));
   color: var(--vscode-foreground, var(--color-text-primary));
-  padding: 10px 10px 18px;
+  padding: 12px 12px 20px;
   min-height: 100vh;
+  font-size: 14px;
+  line-height: 1.5;
 }
 
 /* Harmonize Astryx neutral surface tokens subtly with VS Code sidebar theme */
@@ -95,11 +100,11 @@ body.vscode-high-contrast-light .hg-root {
 }
 
 .hg-kicker {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
-  opacity: 0.72;
+  opacity: 0.76;
 }
 
 .hg-subcard {
@@ -126,7 +131,7 @@ body.vscode-high-contrast-light .hg-root {
   justify-content: space-between;
   gap: 8px;
   padding: 4px 0;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .hg-task-row {
@@ -181,8 +186,8 @@ body.vscode-high-contrast-light .hg-root {
   background: rgba(0, 0, 0, 0.28);
   color: var(--vscode-foreground);
   font-family: var(--font-family-mono);
-  font-size: 11px;
-  line-height: 1.4;
+  font-size: 12px;
+  line-height: 1.45;
   max-height: 180px;
   overflow: auto;
   white-space: pre-wrap;

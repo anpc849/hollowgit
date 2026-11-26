@@ -82,17 +82,17 @@ function RepoHeader({ roadmap, prefetching }) {
       />
 
       <div className="hg-row-between">
-        <Text size="xsm" color="secondary" hasTabularNumbers>
+        <Text size="sm" color="secondary" hasTabularNumbers>
           {passed}/{total} tasks ({pct}%)
         </Text>
         <div className="hg-row">
           {prefetching ? (
             <>
               <StatusDot variant="accent" label="Enriching next tasks" isPulsing />
-              <Text size="xsm" color="accent">enriching next…</Text>
+              <Text size="sm" color="accent">enriching next…</Text>
             </>
           ) : (
-            <Text size="xsm" color="secondary">
+            <Text size="sm" color="secondary">
               {roadmap.history_trust} · {roadmap.teaching_status}
               {teachingLang ? ` · ${teachingLang}` : ""}
               {showRollingCount ? ` · ${roll.enriched_count}/${roll.total_tasks} AI` : ""}
@@ -119,19 +119,19 @@ function ActiveTaskCard({ detail, onAction }) {
     <Card padding={3} elevation="low">
       <VStack gap={2}>
         <div className="hg-row-between">
-          <Text size="xsm" color="secondary" weight="medium">
+          <Text size="sm" color="secondary" weight="medium">
             Task #{task.order} · {task.phase.name} · {tf.mode}
           </Text>
           <Badge variant={st.badge} label={st.label} />
         </div>
 
-        <VStack gap={0.5}>
-          <Text as="h2" size="base" weight="semibold">
+        <VStack gap={1}>
+          <Text as="h2" size="lg" weight="semibold">
             {task.title}
           </Text>
           <div className="hg-row">
-            <Code size="inherit">{tf.path}</Code>
-            <Text size="xsm" color="secondary" hasTabularNumbers>
+            <Code>{tf.path}</Code>
+            <Text size="sm" color="secondary" hasTabularNumbers>
               · lines {ref.start_line}–{ref.end_line}
             </Text>
           </div>
@@ -139,7 +139,7 @@ function ActiveTaskCard({ detail, onAction }) {
 
         <Button
           variant="primary"
-          size="sm"
+          size="md"
           width="100%"
           label="Open in Editor"
           onClick={() => onAction({ type: "openTaskFile", taskId: task.id })}
@@ -149,21 +149,21 @@ function ActiveTaskCard({ detail, onAction }) {
 
         <VStack gap={1.5}>
           {teaching.goal ? (
-            <Text as="div" size="sm">
+            <Text as="div" size="base">
               <Text weight="semibold">Goal: </Text>
               {teaching.goal}
             </Text>
           ) : null}
 
           {teaching.why_here ? (
-            <Text as="div" size="sm">
+            <Text as="div" size="base">
               <Text weight="semibold">Why here: </Text>
               {teaching.why_here}
             </Text>
           ) : null}
 
           {teaching.history_note ? (
-            <Text as="div" size="xsm" color="secondary">
+            <Text as="div" size="sm" color="secondary">
               <Text weight="semibold" color="secondary">History: </Text>
               {teaching.history_note}
             </Text>
@@ -171,12 +171,12 @@ function ActiveTaskCard({ detail, onAction }) {
 
           {Array.isArray(teaching.walkthrough) && teaching.walkthrough.length > 0 ? (
             <div>
-              <Text as="div" size="sm" weight="semibold">Walkthrough:</Text>
+              <Text as="div" size="base" weight="semibold">Walkthrough:</Text>
               <ul className="hg-teach-list">
                 {teaching.walkthrough.map((w, idx) => (
                   <li key={`${w.start_line}-${w.end_line}-${idx}`}>
-                    <Text size="sm">
-                      <Code size="inherit">L{w.start_line}-{w.end_line}</Code> {w.text}
+                    <Text size="base">
+                      <Code>L{w.start_line}-{w.end_line}</Code> {w.text}
                     </Text>
                   </li>
                 ))}
@@ -186,11 +186,11 @@ function ActiveTaskCard({ detail, onAction }) {
 
           {Array.isArray(teaching.senior_tradeoffs) && teaching.senior_tradeoffs.length > 0 ? (
             <div>
-              <Text as="div" size="sm" weight="semibold">Tradeoffs:</Text>
+              <Text as="div" size="base" weight="semibold">Tradeoffs:</Text>
               <ul className="hg-teach-list">
                 {teaching.senior_tradeoffs.map((note, idx) => (
                   <li key={idx}>
-                    <Text size="sm">{note}</Text>
+                    <Text size="base">{note}</Text>
                   </li>
                 ))}
               </ul>
@@ -207,16 +207,16 @@ function ActiveTaskCard({ detail, onAction }) {
               <div className="hg-check-row" key={`${c.type}-${idx}`}>
                 <div className="hg-row" style={{ flex: 1 }}>
                   <StatusDot variant={c.ok ? "success" : "error"} label={c.ok ? "Passed" : "Failed"} />
-                  <Text size="xsm">
-                    <Text weight="semibold" size="xsm">{c.type}</Text>: {c.detail}
+                  <Text size="sm">
+                    <Text weight="semibold" size="sm">{c.type}</Text>: {c.detail}
                   </Text>
                 </div>
                 <Badge variant={c.ok ? "success" : "error"} label={c.ok ? "PASS" : "FAIL"} />
               </div>
             ))
           ) : (
-            <Text size="xsm" color="secondary">
-              Save <Code size="inherit">{tf.path}</Code> (Ctrl+S) to run AST+closure checks.
+            <Text size="sm" color="secondary">
+              Save <Code>{tf.path}</Code> (Ctrl+S) to run AST+closure checks.
             </Text>
           )}
         </VStack>
@@ -224,10 +224,10 @@ function ActiveTaskCard({ detail, onAction }) {
         {milestone ? (
           <div className="hg-subcard">
             <div className="hg-row-between">
-              <Text size="sm" weight="semibold">Milestone {milestone.id}</Text>
+              <Text size="base" weight="semibold">Milestone {milestone.id}</Text>
               <Badge variant="warning" label="isolated venv" />
             </div>
-            <Code size="inherit">{(milestone.commands || []).map((c) => c.command).join(" && ")}</Code>
+            <Code>{(milestone.commands || []).map((c) => c.command).join(" && ")}</Code>
             <Button
               variant="secondary"
               size="sm"
@@ -236,14 +236,14 @@ function ActiveTaskCard({ detail, onAction }) {
               onClick={() => onAction({ type: "runMilestone", taskId: task.id })}
             />
             {!["milestone_pending", "passed"].includes(detail.status) ? (
-              <Text size="xsm" color="secondary">
-                Complete and save <Code size="inherit">{tf.path}</Code> first — AST checks must pass before tests run.
+              <Text size="sm" color="secondary">
+                Complete and save <Code>{tf.path}</Code> first — AST checks must pass before tests run.
               </Text>
             ) : null}
             {milestoneRes ? (
               <VStack gap={1}>
                 <div className="hg-row-between">
-                  <Text size="xsm" weight="semibold">
+                  <Text size="sm" weight="semibold">
                     Last run: {milestoneRes.code}
                   </Text>
                   <Badge
@@ -349,7 +349,7 @@ function RoadmapCard({ roadmap, selectedTaskId, projectsCount, onAction }) {
               trigger={(
                 <div className="hg-phase-trigger">
                   <div className="hg-truncate">
-                    <Text size="sm" weight="semibold">
+                    <Text size="base" weight="semibold">
                       {idx + 1}. {group.phase.name}
                     </Text>
                   </div>
@@ -387,14 +387,14 @@ function RoadmapCard({ roadmap, selectedTaskId, projectsCount, onAction }) {
                       <div className="hg-task-main">
                         <div className="hg-row">
                           <div className="hg-truncate" style={{ flex: 1 }}>
-                            <Text size="sm" weight={isSelected ? "semibold" : "normal"}>
+                            <Text size="base" weight={isSelected ? "semibold" : "normal"}>
                               {t.order}. {t.title}
                             </Text>
                           </div>
                           {t.tier === "milestone" ? <Badge variant="warning" label="TEST" /> : null}
                         </div>
                         <div className="hg-truncate">
-                          <Text size="xsm" color="secondary" hasTabularNumbers>
+                          <Text size="sm" color="secondary" hasTabularNumbers>
                             {t.path} · L{t.start_line}-{t.end_line}
                           </Text>
                         </div>
@@ -424,7 +424,7 @@ function RoadmapCard({ roadmap, selectedTaskId, projectsCount, onAction }) {
             <Collapsible
               defaultIsOpen={false}
               trigger={(
-                <Text size="xsm" color="secondary">
+                <Text size="sm" color="secondary">
                   Provisioned files ({provFiles.length} not retyped)
                 </Text>
               )}
@@ -432,8 +432,8 @@ function RoadmapCard({ roadmap, selectedTaskId, projectsCount, onAction }) {
               <div className="hg-prov-scroll">
                 {provFiles.map((p) => (
                   <div key={p.path} className="hg-row-between">
-                    <Code size="inherit">{p.path}</Code>
-                    <Text size="xsm" color="secondary">({p.reason})</Text>
+                    <Code>{p.path}</Code>
+                    <Text size="sm" color="secondary">({p.reason})</Text>
                   </div>
                 ))}
               </div>
@@ -469,23 +469,23 @@ function EnvironmentCard({ preflight, repoEnv, readmeContext, onAction }) {
                   />
                 </div>
                 <VStack gap={0.5} style={{ flex: 1, minWidth: 0 }}>
-                  <Text size="sm" weight="medium">
+                  <Text size="base" weight="medium">
                     {c.label}
-                    {!c.required ? <Text size="xsm" color="secondary"> (optional)</Text> : null}
+                    {!c.required ? <Text size="sm" color="secondary"> (optional)</Text> : null}
                   </Text>
-                  <Text size="xsm" color="secondary">{c.detail}</Text>
+                  <Text size="sm" color="secondary">{c.detail}</Text>
                 </VStack>
               </div>
             ))
           ) : (
-            <Text size="xsm" color="secondary">Click Re-check Tools to inspect local tools.</Text>
+            <Text size="sm" color="secondary">Click Re-check Tools to inspect local tools.</Text>
           )}
         </VStack>
 
         {repoEnv && repoEnv.kind === "python" ? (
           <div className="hg-subcard">
             <div className="hg-row-between">
-              <Text size="sm" weight="semibold">Isolated Repo Env</Text>
+              <Text size="base" weight="semibold">Isolated Repo Env</Text>
               <Badge
                 variant={repoEnv.ready && repoEnv.path ? (repoEnv.version_match === false ? "warning" : "success") : "error"}
                 label={repoEnv.ready && repoEnv.path
@@ -493,16 +493,16 @@ function EnvironmentCard({ preflight, repoEnv, readmeContext, onAction }) {
                   : "not ready"}
               />
             </div>
-            <Text size="xsm" color="secondary">
-              Path: <Code size="inherit">.hollowgit/venv</Code>
+            <Text size="sm" color="secondary">
+              Path: <Code>.hollowgit/venv</Code>
               {repoEnv.required_python ? (
-                <> · Required: <Code size="inherit">{repoEnv.required_python}</Code> ({repoEnv.required_source || "repo"})</>
+                <> · Required: <Code>{repoEnv.required_python}</Code> ({repoEnv.required_source || "repo"})</>
               ) : null}
               {" · "}Deps: {(repoEnv.dep_files || []).join(", ") || "none detected"}
             </Text>
             {readmeContext && Array.isArray(readmeContext.prerequisites) && readmeContext.prerequisites.length > 0 ? (
-              <Text size="xsm" color="secondary">
-                <Text weight="semibold" size="xsm">README prerequisites: </Text>
+              <Text size="sm" color="secondary">
+                <Text weight="semibold" size="sm">README prerequisites: </Text>
                 {readmeContext.prerequisites.join("; ")}
               </Text>
             ) : null}
@@ -592,11 +592,11 @@ function SettingsView(props) {
 
           <div className="hg-subcard">
             <div className="hg-row-between">
-              <Text size="sm" weight="semibold">API Key</Text>
+              <Text size="base" weight="semibold">API Key</Text>
               <Badge variant={keyBadgeProps.variant} label={keyBadgeProps.label} />
             </div>
-            <Text size="xsm" color="secondary">
-              Model: <Code size="inherit">{effectiveModel}</Code> · Endpoint: <Code size="inherit">{effectiveBaseUrl}</Code>
+            <Text size="sm" color="secondary">
+              Model: <Code>{effectiveModel}</Code> · Endpoint: <Code>{effectiveBaseUrl}</Code>
             </Text>
             <div className="hg-wrap">
               <Button variant="secondary" size="sm" label={hasApiKey ? "Update API Key" : "Set API Key"} onClick={() => onAction({ type: "setLlmApiKey" })} />
@@ -610,14 +610,14 @@ function SettingsView(props) {
 
           <div className="hg-subcard">
             <div className="hg-row-between">
-              <Text size="sm" weight="semibold">Planning Mode</Text>
+              <Text size="base" weight="semibold">Planning Mode</Text>
               <Badge
                 variant={isLocalMode ? "success" : "info"}
                 label={isLocalMode ? "Local-First (Zero Server)" : "Self-Hosted Server"}
               />
             </div>
-            <Text size="xsm" color="secondary">
-              Target: <Code size="inherit">{isLocalMode ? "local (in-process)" : serverUrl}</Code>
+            <Text size="sm" color="secondary">
+              Target: <Code>{isLocalMode ? "local (in-process)" : serverUrl}</Code>
             </Text>
             <div className="hg-wrap">
               <Button variant="secondary" size="sm" label="Change Server Mode" onClick={() => onAction({ type: "editServerUrl" })} />
@@ -705,7 +705,7 @@ function SettingsView(props) {
                 label={roadmap.progress && roadmap.progress.graduated ? "Free-Edit" : "Guided"}
               />
             </div>
-            <Text size="xsm" color="secondary">
+            <Text size="sm" color="secondary">
               {roadmap.progress && roadmap.progress.graduated
                 ? "Repo is graduated: custom edits never regress progress, AST checks & Ghost Code are paused, and Copilot is re-enabled."
                 : "AST checks verify each file on save. Once all tasks pass, Free-Edit Mode unlocks automatically."}
@@ -731,7 +731,7 @@ function SettingsView(props) {
         <VStack gap={2}>
           <div className="hg-row-between">
             <span className="hg-kicker">Practice Projects</span>
-            <Text size="xsm" color="secondary">{projects.length} folder(s)</Text>
+            <Text size="sm" color="secondary">{projects.length} folder(s)</Text>
           </div>
           {projects.length > 0 ? (
             <VStack gap={1}>
@@ -750,15 +750,15 @@ function SettingsView(props) {
                   }}
                 >
                   <div className="hg-task-main">
-                    <Text size="sm" weight="medium">{p.folderName}</Text>
-                    <Text size="xsm" color="secondary">{p.repoLabel} · {p.passed}/{p.total} tasks</Text>
+                    <Text size="base" weight="medium">{p.folderName}</Text>
+                    <Text size="sm" color="secondary">{p.repoLabel} · {p.passed}/{p.total} tasks</Text>
                   </div>
-                  {p.isCurrent ? <Badge variant="success" label="current" /> : <Text size="xsm" color="secondary">open ↗</Text>}
+                  {p.isCurrent ? <Badge variant="success" label="current" /> : <Text size="sm" color="secondary">open ↗</Text>}
                 </div>
               ))}
             </VStack>
           ) : (
-            <Text size="xsm" color="secondary">
+            <Text size="sm" color="secondary">
               No HollowGit project subfolders found in this practice directory yet.
             </Text>
           )}
