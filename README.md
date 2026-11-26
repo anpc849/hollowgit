@@ -2,7 +2,7 @@
 
 > **Rebuild real open-source repositories by hand — task by task, in dependency-first order — so you keep your engineering intuition sharp in the AI era.**
 
-HollowGit is an **open-source community project** (licensed under **GNU AGPL v3.0**) that turns any public GitHub repository into a structured, hands-on reconstruction curriculum inside VS Code or a local browser workbench.
+HollowGit is an **open-source community project** (licensed under **GNU AGPL v3.0**) that turns any public GitHub repository into a structured, hands-on reconstruction curriculum right inside **VS Code** (and compatible forks like Cursor, Windsurf, and VSCodium).
 
 Instead of passively reading generated summaries or letting AI autocomplete entire files for you, HollowGit reconstructs how senior engineers actually build a codebase: it analyses the repository's import dependency graph, git history, and AST structure, then guides you to type the codebase back into existence with inline Ghost Code, AST+closure verification, isolated virtual environments, and consent-gated local test milestones.
 
@@ -36,8 +36,7 @@ HollowGit is designed to run **locally on your machine** (with an optional self-
 - **`hollowgit/core/`** — Deterministic AST-only pipeline: git-blob manifest extraction (`manifest.py`, `gitio.py`), file classification (`classify.py`), tree-sitter parsers (`parsers.py`), dependency graph + Tarjan SCC ordering + file splitting (`plan.py`), hostile-manifest & plan validation (`validate.py`), per-repo virtualenv manager (`venv_mgr.py`), and streaming-capped milestone executor (`milestones.py`).
 - **`hollowgit/server/`** — Local / self-hostable `aicore` HTTP server (`GET /health`, `POST /v1/plans`, `GET /v1/plans/<plan_id>`). Never clones repositories and never executes `git`. Includes SQLite content-keyed caching (`cache.py`), optional GitHub REST Trees verification (`github_verify.py`), and optional BYOK LLM phase/task teaching enrichment (`llm_teaching.py`).
 - **`hollowgit/client/`** — Local client engine (`session.py`, `storage.py`, `url_check.py`, `bridge.py`): strict public GitHub URL validation, safe `--no-checkout` partial cloning, local plan hydration against `blob_oid`, hash-verified provisioning of non-authorable assets/configs, save-time AST/directive checking, downstream regression re-locking, and JSON CLI bridge for editors.
-- **`hollowgit/workbench/`** — Self-contained local browser workbench (zero external CDN dependencies) for trying HollowGit directly in your browser.
-- **`extension/`** — Pure CommonJS VS Code extension (zero runtime npm dependencies, compatible with VS Code, Cursor, Windsurf, VSCodium, and Remote-WSL).
+- **`extension/`** — VS Code extension powered by React 19 + Meta Astryx (`@astryxdesign/core`) with VS Code theme integration (compatible with VS Code, Cursor, Windsurf, VSCodium, and Remote-WSL).
 
 ---
 
@@ -61,57 +60,19 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-### 2. Try the Local Web Workbench (1 Command)
+### 2. Build & Install the VS Code Extension (Local-First — Zero Server Needed)
 
 ```bash
-hollowgit workbench
+npm --prefix extension install
+npm --prefix extension run package
+code --install-extension extension/hollowgit-0.1.0.vsix --force
 ```
 
-*(Or `python -m hollowgit workbench`.)*
+1. In VS Code Settings, set `hollowgit.pythonPath` to your virtualenv's Python binary (e.g. `<path-to-hollowgit>/.venv/bin/python`).
+2. Click the **HollowGit** book icon in the Activity Bar (or run **`HollowGit: Open Repository`** from the Command Palette) and paste a public GitHub repository URL (or `sample:good` for an offline demo). By default, HollowGit runs **in-process (`hollowgit.serverUrl = "local"`)** with no background server required.
+3. *(Optional — AI teaching walkthroughs)* Click the gear icon (**Settings**) in the HollowGit sidebar to select **Ollama / LM Studio** (100% free local models, no API key needed) or enter a BYOK API key (**OpenRouter**, **OpenAI**, **Google Gemini**, **Custom** — stored securely in VS Code `SecretStorage`, never in workspace files).
 
-This starts:
-- Local `aicore` planning server on `http://127.0.0.1:8787`
-- Interactive Web Workbench on `http://127.0.0.1:8788`
-
-Open **http://127.0.0.1:8788** in your browser and click **Start Learning Session**:
-1. Try **`sample:good`** (offline built-in sample, 7 tasks with directive checks and a runnable `unittest` milestone) or paste any public `https://github.com/<owner>/<repo>` URL.
-2. Type code in the editor and press **`Ctrl+S` / Save & Check**.
-3. Run consent-gated milestone tests when you reach a test task.
-
-### 3. Optional: Enable Local LLM (Ollama) or BYOK Teaching Explanations
-
-HollowGit defaults to **deterministic offline mode** (0 external LLM calls). To enable AI-written architecture walkthroughs and senior trade-off notes in your preferred language, choose either a free local model or a BYOK provider:
-
-```bash
-# Option A: 100% Free Local LLM with Ollama (no API key required)
-export HOLLOWGIT_LLM_PROVIDER="ollama"
-export HOLLOWGIT_LLM_MODEL="qwen2.5-coder:7b"
-
-# Option B: BYOK with OpenRouter, OpenAI, or Google Gemini
-export OPENROUTER_API_KEY="your-key-here"
-# (or OPENAI_API_KEY / GEMINI_API_KEY; optional HOLLOWGIT_LLM_MODEL / HOLLOWGIT_LLM_BASE_URL)
-
-hollowgit workbench --verify-github
-```
-
-You can also pass a local `.env` file via `--env-file path/to/your.env`. Never commit `.env` files to git.
-
-### 4. Use the VS Code Extension (Local-First — Zero Server Needed)
-
-1. Package the extension:
-   ```bash
-   npm --prefix extension install
-   npm --prefix extension run package
-   ```
-2. Install the generated `.vsix` in VS Code (or launch an Extension Development Host with `--extensionDevelopmentPath=./extension`):
-   ```bash
-   code --install-extension extension/hollowgit-0.1.0.vsix --force
-   ```
-3. In VS Code Settings, set `hollowgit.pythonPath` to your virtualenv's Python binary (e.g. `<path-to-hollowgit>/.venv/bin/python`).
-4. Click the **HollowGit** book icon in the Activity Bar (or run **`HollowGit: Open Repository`** from the Command Palette) and paste a public GitHub repository URL. By default, HollowGit runs **in-process (`hollowgit.serverUrl = "local"`)** with no background server required.
-5. *(Optional)* Click the gear icon (**Settings**) in the HollowGit sidebar to select **Ollama / LM Studio** or enter a BYOK API key (stored securely in VS Code `SecretStorage`, never in workspace files).
-
-### 5. CLI Usage
+### 3. CLI Usage (Optional Terminal Workflow & Self-Hosted Server)
 
 ```bash
 # Initialize and work directly in Local-First mode (no server needed!)
@@ -119,6 +80,10 @@ hollowgit start sample:good --workspace /tmp/hg-demo
 hollowgit status --workspace /tmp/hg-demo
 hollowgit show --workspace /tmp/hg-demo
 hollowgit check --workspace /tmp/hg-demo
+
+# Optional: enable Local LLM (Ollama) or BYOK from shell env
+# export HOLLOWGIT_LLM_PROVIDER="ollama"
+# export OPENROUTER_API_KEY="your-key-here"
 
 # Optional: run self-hosted HTTP server for classrooms / study groups
 hollowgit server --port 8787

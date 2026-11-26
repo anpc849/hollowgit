@@ -1,4 +1,4 @@
-"""End-to-end automated tests for HollowGit MVP (core, server, client, workbench, bridge)."""
+"""End-to-end automated tests for HollowGit (core, server, client, bridge)."""
 
 from __future__ import annotations
 
@@ -34,7 +34,6 @@ from hollowgit.server.llm_teaching import (
     extract_task_slice_excerpt,
     resolve_llm_config_from_env,
 )
-from hollowgit.workbench.app import create_workbench_server
 
 
 def _http_json(url: str, body: dict | None = None, *, use_gzip: bool = False) -> tuple[int, dict]:
@@ -497,7 +496,7 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                 llm_srv.server_close()
 
 
-class FullClientServerAndWorkbenchTests(unittest.TestCase):
+class FullClientServerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         cfg = ServerConfig(
@@ -508,18 +507,7 @@ class FullClientServerAndWorkbenchTests(unittest.TestCase):
         threading.Thread(target=self.api_httpd.serve_forever, daemon=True).start()
         self.server_url = f"http://127.0.0.1:{self.api_httpd.server_address[1]}"
 
-        self.wb_httpd, self.wb_state = create_workbench_server(
-            host="127.0.0.1", port=0,
-            server_url=self.server_url,
-            storage_dir=os.path.join(self.tmp.name, "storage"),
-            repo_root=os.getcwd(),
-        )
-        threading.Thread(target=self.wb_httpd.serve_forever, daemon=True).start()
-        self.wb_url = f"http://127.0.0.1:{self.wb_httpd.server_address[1]}"
-
     def tearDown(self):
-        self.wb_httpd.shutdown()
-        self.wb_httpd.server_close()
         self.api_httpd.shutdown()
         self.api_httpd.server_close()
         self.api_service.close()
@@ -623,35 +611,6 @@ class FullClientServerAndWorkbenchTests(unittest.TestCase):
         bridge_out = json.loads(proc.stdout)
         self.assertTrue(bridge_out["ok"])
         self.assertEqual(bridge_out["roadmap"]["progress"]["total"], 7)
-
-    def test_workbench_http_api_and_static_assets(self):
-        with urllib.request.urlopen(self.wb_url + "/") as resp:
-            html = resp.read().decode("utf-8")
-            self.assertIn("HollowGit MVP", html)
-        with urllib.request.urlopen(self.wb_url + "/app.js") as resp:
-            self.assertIn("saveAndCheck", resp.read().decode("utf-8"))
-
-        status, info = _http_json(self.wb_url + "/api/info")
-        self.assertEqual(status, 200)
-        self.assertTrue(info["server_health"]["ok"])
-
-        status, init_res = _http_json(self.wb_url + "/api/session/init", {"source": "sample:notests"})
-        self.assertEqual(status, 200)
-        self.assertTrue(init_res["ok"])
-        self.assertEqual(init_res["roadmap"]["progress"]["total"], 5)
-
-        first_id = init_res["roadmap"]["progress"]["active_task_id"]
-        status, detail_res = _http_json(f"{self.wb_url}/api/session/task?id={first_id}")
-        self.assertEqual(status, 200)
-        path = detail_res["detail"]["task"]["target"]["files"][0]["path"]
-        expected = detail_res["detail"]["expected_prefix"]
-
-        status, save_res = _http_json(self.wb_url + "/api/session/save", {
-            "path": path, "content": expected, "task_id": first_id,
-        })
-        self.assertEqual(status, 200)
-        self.assertTrue(save_res["task_passed"])
-        self.assertEqual(save_res["roadmap"]["progress"]["passed"], 1)
 
     def test_pocketflow_multi_slice_over_http(self):
         pf_repo = os.path.join(os.getcwd(), "repo_reference", "PocketFlow-Tutorial-Codebase-Knowledge")

@@ -1,11 +1,10 @@
-"""Unified HollowGit MVP CLI (server, workbench, and direct terminal workflow)."""
+"""Unified HollowGit CLI (local-first terminal workflow and optional planning server)."""
 
 from __future__ import annotations
 
 import argparse
 import os
 import sys
-import threading
 
 from hollowgit.client.session import (
     PREGEN_WINDOW,
@@ -18,9 +17,8 @@ from hollowgit.client.session import (
     save_and_check_file,
 )
 from hollowgit.client.storage import default_storage_dir
-from hollowgit.server.app import ServerConfig, create_http_server, serve_forever
+from hollowgit.server.app import ServerConfig, serve_forever
 from hollowgit.server.llm_teaching import resolve_llm_config_from_env
-from hollowgit.workbench.app import create_workbench_server
 
 
 def _load_env_file(path: str | None) -> None:
@@ -56,60 +54,6 @@ def _server_config_from_args(args) -> ServerConfig:
 
 def _cmd_server(args) -> int:
     serve_forever(_server_config_from_args(args))
-    return 0
-
-
-def _cmd_workbench(args) -> int:
-    _load_env_file(getattr(args, "env_file", None))
-    api_server = None
-    api_service = None
-    server_url = args.server_url
-
-    if args.auto_start_server:
-        llm_cfg = resolve_llm_config_from_env()
-        cfg = ServerConfig(
-            host=args.host,
-            port=args.server_port,
-            cache_path=args.cache_path,
-            verify_github=args.verify_github,
-            github_token=os.environ.get("GITHUB_TOKEN"),
-            llm_config=llm_cfg,
-        )
-        api_server, api_service = create_http_server(cfg)
-        s_host, s_port = api_server.server_address
-        server_url = f"http://{s_host}:{s_port}"
-        thread = threading.Thread(target=api_server.serve_forever, daemon=True)
-        thread.start()
-        print(f"HollowGit aicore server:  {server_url}")
-        llm_desc = (
-            f"{api_service.enricher.provider} ({api_service.enricher.model})"
-            if api_service.enricher.configured
-            else "deterministic (set HOLLOWGIT_LLM_PROVIDER=ollama or OPENROUTER_API_KEY to enable)"
-        )
-        print(f"  LLM teaching:           {llm_desc}")
-
-    wb_httpd, _state = create_workbench_server(
-        host=args.host,
-        port=args.port,
-        server_url=server_url,
-        storage_dir=args.storage_dir or default_storage_dir(),
-        repo_root=os.getcwd(),
-        initial_workspace=args.workspace,
-    )
-    wb_host, wb_port = wb_httpd.server_address
-    print(f"HollowGit MVP workbench:  http://{wb_host}:{wb_port}")
-    print("Press Ctrl+C to stop.")
-    try:
-        wb_httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        wb_httpd.server_close()
-        if api_server is not None:
-            api_server.shutdown()
-            api_server.server_close()
-        if api_service is not None:
-            api_service.close()
     return 0
 
 
@@ -223,21 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--port", type=int, default=8787)
     p_srv.add_argument("--cache-path", default=os.path.join(default_storage_dir(), "server-cache.sqlite3"))
     p_srv.add_argument("--verify-github", action="store_true")
-    p_srv.add_argument("--env-file", help="Optional KEY=VALUE env file to load (e.g. openrouter_key.env)")
+    p_srv.add_argument("--env-file", help="Optional KEY=VALUE env file to load (e.g. .env)")
     p_srv.set_defaults(func=_cmd_server)
-
-    p_wb = sub.add_parser("workbench", help="Launch the interactive local browser workbench")
-    p_wb.add_argument("--host", default="127.0.0.1")
-    p_wb.add_argument("--port", type=int, default=8788)
-    p_wb.add_argument("--server-url", default="http://127.0.0.1:8787")
-    p_wb.add_argument("--server-port", type=int, default=8787)
-    p_wb.add_argument("--no-auto-server", dest="auto_start_server", action="store_false", default=True)
-    p_wb.add_argument("--cache-path", default=os.path.join(default_storage_dir(), "server-cache.sqlite3"))
-    p_wb.add_argument("--storage-dir")
-    p_wb.add_argument("--workspace")
-    p_wb.add_argument("--verify-github", action="store_true")
-    p_wb.add_argument("--env-file", help="Optional KEY=VALUE env file to load (e.g. openrouter_key.env)")
-    p_wb.set_defaults(func=_cmd_workbench)
 
     p_start = sub.add_parser("start", help="Initialise a learner workspace from a GitHub URL or local repo")
     p_start.add_argument("source", help="Public GitHub URL, sample:good|notests|failing|hanging, or local repo path")
