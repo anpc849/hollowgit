@@ -224,6 +224,10 @@ test("computeGhostSuggestion handles empty files, mid-line typing, comments, bla
   assert.equal(sParen.text, 'request_id):');
   assert.equal(sParen.replaceEndCol, 23);
 
+  // Blank line with spaces vs empty target line never emits an empty "↳ L..." hint
+  const sBlank = computeGhostSuggestion(["# type: ignore", "# noqa: E501", "    "], 2, 4, target, 2);
+  assert.notEqual(sBlank.kind, "hint");
+
   // Mid-word cursor still returns null so we don't interrupt edits in the middle of an identifier
   assert.equal(computeGhostSuggestion(['ENDPOINT = "https://sear"'], 0, 3, urlTarget, 1), null);
 

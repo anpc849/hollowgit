@@ -129,6 +129,56 @@ class CoreAndValidationTests(unittest.TestCase):
             parsers.ast_equal("python", b'class E(Exception):\n    """err"""\n', b'class E(Exception):\n    x = 1\n')
         )
 
+        # Multi-line string literals tolerate cosmetic leading/trailing spaces & tabs (e.g. ASCII art / prompts)
+        # while still catching real content mismatches and reporting exact AST-level diff line numbers!
+        target_art = (
+            b'import random\n'
+            b'# original comment\n'
+            b'one = """\n'
+            b'\t("==========")\n'
+            b'\t("|   0    |")\n'
+            b'\t("==========")\n'
+            b'        \n'
+            b'      """\n'
+            b'four = """\n'
+            b'        ("| 0    0 |")\n'
+            b'        ("|        |")\n'
+            b'        ("| 0    0 |")\n'
+            b'        """\n'
+        )
+        learner_art_clean = (
+            b'import random\n'
+            b'# my own comment\n'
+            b'one = """\n'
+            b'        ("==========")\n'
+            b'        ("|   0    |")\n'
+            b'        ("==========")\n'
+            b'\n'
+            b'        """\n'
+            b'four = """\n'
+            b'    ("| 0    0 |")\n'
+            b'    ("|        |")\n'
+            b'    ("| 0    0 |")\n'
+            b'    """\n'
+        )
+        self.assertTrue(parsers.ast_equal("python", learner_art_clean, target_art))
+
+        # Real content bug inside `four` (extra 0 on line 11) fails and points directly to `four` (line 11),
+        # NEVER misleadingly blaming the harmless comment on line 2 or whitespace on line 4!
+        learner_art_buggy = learner_art_clean.replace(b'    ("|        |")', b'    ("|   0    |")')
+        self.assertFalse(parsers.ast_equal("python", learner_art_buggy, target_art))
+        diff_msg = parsers.python_ast_diff_detail(learner_art_buggy, target_art)
+        self.assertIn("assignment 'four'", diff_msg)
+        self.assertIn("line 11", diff_msg)
+
+        # Incomplete file reports the missing statement cleanly
+        missing_msg = parsers.python_ast_diff_detail(b"import random\n", target_art)
+        self.assertIn("missing assignment 'one'", missing_msg)
+
+        # SyntaxError reports exact syntax error line
+        syn_msg = parsers.python_ast_diff_detail(b"def broken(:\n    pass\n", target_art)
+        self.assertIn("syntax error at line 1", syn_msg)
+
     def test_milestone_executor_gates_timeout_and_stream_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             m_noisy = {

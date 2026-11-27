@@ -486,7 +486,12 @@ def run_checks(
                             language, data, expected,
                             allow_container_closure=allow_closure,
                         )
-                    detail = "AST match" if ok else f"AST differs ({_first_diff_line(data, expected)})"
+                    if ok:
+                        detail = "AST match"
+                    elif language == parsers.PYTHON:
+                        detail = f"AST differs ({parsers.python_ast_diff_detail(data, expected)})"
+                    else:
+                        detail = f"AST differs ({_first_diff_line(data, expected)})"
             elif kind == "directive_match":
                 language = lang_by_path.get(path, "unknown")
                 actual_sig = parsers.directive_signature(parsers.directives(language, data))

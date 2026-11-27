@@ -128,12 +128,116 @@ def _strip_python_docstrings(node: ast.AST) -> None:
                     body.append(ast.Pass())
 
 
+def _normalise_multiline_str(value: str) -> str:
+    """Normalise cosmetic leading/trailing whitespace inside multi-line string literals.
+
+    Single-line strings remain 100% exact. Multi-line triple-quoted literals (such as ASCII
+    art, LLM prompts, SQL queries, or CLI banners) often contain invisible trailing spaces,
+    tabs vs spaces, or indentation differences that editors auto-trim on save; stripping
+    per-line edge whitespace keeps real content strictly checked without false AST failures.
+    """
+    if "\n" not in value and "\r" not in value:
+        return value
+    lines = [line.strip() for line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    while lines and lines[0] == "":
+        lines.pop(0)
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _normalise_python_ast(node: ast.AST) -> None:
+    """Strip PEP 257 docstrings and normalise cosmetic edge whitespace in multi-line strings."""
+    _strip_python_docstrings(node)
+    for current in ast.walk(node):
+        if isinstance(current, ast.Constant) and isinstance(current.value, str):
+            if "\n" in current.value or "\r" in current.value:
+                current.value = _normalise_multiline_str(current.value)
+
+
+def _python_stmt_label(stmt: ast.AST) -> str:
+    if isinstance(stmt, ast.Assign) and stmt.targets:
+        tgt = stmt.targets[0]
+        if isinstance(tgt, ast.Name):
+            return f"assignment '{tgt.id}'"
+        return "assignment"
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return f"assignment '{stmt.target.id}'"
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return f"function '{stmt.name}'"
+    if isinstance(stmt, ast.ClassDef):
+        return f"class '{stmt.name}'"
+    if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        return "import"
+    if isinstance(stmt, ast.If):
+        return "if block"
+    if isinstance(stmt, (ast.For, ast.AsyncFor)):
+        return "for loop"
+    if isinstance(stmt, ast.While):
+        return "while loop"
+    if isinstance(stmt, ast.Return):
+        return "return statement"
+    return "statement"
+
+
+def _first_line_diff_within_stmt(
+    actual_lines: list[str],
+    expected_lines: list[str],
+    a_stmt: ast.AST,
+    e_stmt: ast.AST,
+) -> int:
+    a_start = max(1, getattr(a_stmt, "lineno", 1))
+    a_end = max(a_start, getattr(a_stmt, "end_lineno", a_start) or a_start)
+    e_start = max(1, getattr(e_stmt, "lineno", 1))
+    e_end = max(e_start, getattr(e_stmt, "end_lineno", e_start) or e_start)
+    a_slice = actual_lines[a_start - 1 : a_end]
+    e_slice = expected_lines[e_start - 1 : e_end]
+    for offset, (al, el) in enumerate(zip(a_slice, e_slice)):
+        if al.strip() != el.strip():
+            return a_start + offset
+    return a_start
+
+
+def python_ast_diff_detail(actual: bytes, expected: bytes) -> str:
+    """Return a precise AST-level mismatch description (never blaming harmless comments/spaces)."""
+    actual_text = actual.decode("utf-8-sig", "replace")
+    expected_text = expected.decode("utf-8-sig", "replace")
+    try:
+        actual_mod = ast.parse(actual_text)
+    except SyntaxError as exc:
+        lineno = exc.lineno or 1
+        return f"syntax error at line {lineno}: {exc.msg}"
+    try:
+        expected_mod = ast.parse(expected_text)
+    except SyntaxError:
+        return "AST differs"
+
+    _normalise_python_ast(actual_mod)
+    _normalise_python_ast(expected_mod)
+    actual_lines = actual_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    expected_lines = expected_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+
+    for a_stmt, e_stmt in zip(actual_mod.body, expected_mod.body):
+        if ast.dump(a_stmt, include_attributes=False) != ast.dump(e_stmt, include_attributes=False):
+            line = _first_line_diff_within_stmt(actual_lines, expected_lines, a_stmt, e_stmt)
+            return f"in {_python_stmt_label(a_stmt)} at line {line}"
+
+    if len(actual_mod.body) < len(expected_mod.body):
+        missing = expected_mod.body[len(actual_mod.body)]
+        after_line = getattr(actual_mod.body[-1], "end_lineno", 1) if actual_mod.body else 1
+        return f"missing {_python_stmt_label(missing)} after line {after_line}"
+    if len(actual_mod.body) > len(expected_mod.body):
+        extra = actual_mod.body[len(expected_mod.body)]
+        return f"unexpected {_python_stmt_label(extra)} at line {getattr(extra, 'lineno', 1)}"
+    return "AST differs"
+
+
 def python_ast_dump(data: bytes) -> str | None:
     try:
         module = ast.parse(data.decode("utf-8-sig"))
     except (SyntaxError, UnicodeDecodeError):
         return None
-    _strip_python_docstrings(module)
+    _normalise_python_ast(module)
     return ast.dump(module, include_attributes=False)
 
 
@@ -153,7 +257,7 @@ def python_ast_prefix_equal(actual: bytes, expected: bytes) -> bool:
         exp_mod = ast.parse(expected.decode("utf-8-sig"))
     except (SyntaxError, UnicodeDecodeError):
         return False
-    _strip_python_docstrings(exp_mod)
+    _normalise_python_ast(exp_mod)
     exp_body = exp_mod.body
     n = len(exp_body)
     if n == 0:
@@ -161,7 +265,7 @@ def python_ast_prefix_equal(actual: bytes, expected: bytes) -> bool:
     exp_dump = ast.dump(ast.Module(body=exp_body, type_ignores=[]), include_attributes=False)
 
     def _matches_module(mod: ast.Module) -> bool:
-        _strip_python_docstrings(mod)
+        _normalise_python_ast(mod)
         if len(mod.body) < n:
             return False
         prefix_dump = ast.dump(ast.Module(body=mod.body[:n], type_ignores=[]), include_attributes=False)

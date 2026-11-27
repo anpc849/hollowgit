@@ -133,7 +133,9 @@ function computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix,
   const clampedMax = Math.max(1, Math.min(20, Number(maxLines) || 6));
 
   let firstLineRest = null;
-  if (targetLine.startsWith(typedPrefix)) {
+  if (typedPrefix.trim() === "" && targetLine.trim() === "") {
+    firstLineRest = "";
+  } else if (targetLine.startsWith(typedPrefix)) {
     firstLineRest = targetLine.slice(typedPrefix.length);
   } else if (
     typedPrefix.trim() !== ""
