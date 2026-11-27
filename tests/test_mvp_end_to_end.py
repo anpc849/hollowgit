@@ -179,6 +179,69 @@ class CoreAndValidationTests(unittest.TestCase):
         syn_msg = parsers.python_ast_diff_detail(b"def broken(:\n    pass\n", target_art)
         self.assertIn("syntax error at line 1", syn_msg)
 
+        # Standalone block-comment strings & Ellipsis stubs match cleanly; nested diff ignores skipped comments
+        nested_target = (
+            b'def compute(n):\n'
+            b'    """Docstring."""\n'
+            b'    # step 1\n'
+            b'    total = 0\n'
+            b'    for i in range(n):\n'
+            b'        # step 2\n'
+            b'        total += i\n'
+            b'    return total\n'
+        )
+        nested_learner_ok = (
+            b'def compute(n):\n'
+            b'    """Different note"""\n'
+            b'    total = 0\n'
+            b'    """Extra block comment"""\n'
+            b'    for i in range(n):\n'
+            b'        total += i\n'
+            b'    return total\n'
+        )
+        self.assertTrue(parsers.ast_equal("python", nested_learner_ok, nested_target))
+        self.assertTrue(parsers.ast_equal("python", b"class Stub:\n    ...\n", b"class Stub:\n    pass\n"))
+
+        nested_learner_bug = (
+            b'def compute(n):\n'
+            b'    total = 0\n'
+            b'    for i in range(n):\n'
+            b'        total += i\n'
+            b'    return total + 1\n'
+        )
+        nested_diff = parsers.python_ast_diff_detail(nested_learner_bug, nested_target)
+        self.assertIn("function 'compute'", nested_diff)
+        self.assertIn("return statement at line 5", nested_diff)
+
+        # JS/TS AST: ignores comments, semicolons, quotes, backtick-vs-quote & multi-line template edge whitespace,
+        # and reports accurate AST-level diff line numbers!
+        js_target = (
+            b'// header comment\n'
+            b'const banner = `\n'
+            b'    hello\n'
+            b'    world\n'
+            b'`;\n'
+            b'function add(a, b) {\n'
+            b'  return a + b;\n'
+            b'}\n'
+        )
+        js_learner_ok = (
+            b'const banner = `\n'
+            b'  hello\n'
+            b'  world\n'
+            b'`\n'
+            b'function add(a, b) {\n'
+            b'  return a + b\n'
+            b'}\n'
+        )
+        self.assertTrue(parsers.ast_equal("javascript", js_learner_ok, js_target))
+        self.assertTrue(parsers.ast_equal("javascript", b"const x = `hi`\n", b'const x = "hi";\n'))
+        self.assertFalse(parsers.ast_equal("javascript", b'const x = "hi "\n', b'const x = "hi";\n'))
+        js_learner_bug = js_learner_ok.replace(b"return a + b", b"return a - b")
+        self.assertFalse(parsers.ast_equal("javascript", js_learner_bug, js_target))
+        js_diff = parsers.ast_diff_detail("javascript", js_learner_bug, js_target)
+        self.assertIn("line 6", js_diff)
+
     def test_milestone_executor_gates_timeout_and_stream_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             m_noisy = {

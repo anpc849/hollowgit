@@ -113,19 +113,31 @@ def parse_ok(data: bytes, language: str, allow_container_closure: bool = False) 
 
 
 def _strip_python_docstrings(node: ast.AST) -> None:
-    """Strip PEP 257 docstrings so Python AST matching ignores docstrings just like # comments."""
+    """Strip PEP 257 docstrings, standalone string block-comments, and normalise sole `...` stubs."""
     for current in ast.walk(node):
         if isinstance(current, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             body = getattr(current, "body", None)
+            if not body:
+                continue
+            cleaned = [
+                stmt for stmt in body
+                if not (
+                    isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                )
+            ]
             if (
-                body
-                and isinstance(body[0], ast.Expr)
-                and isinstance(body[0].value, ast.Constant)
-                and isinstance(body[0].value.value, str)
+                len(cleaned) == 1
+                and not isinstance(current, ast.Module)
+                and isinstance(cleaned[0], ast.Expr)
+                and isinstance(cleaned[0].value, ast.Constant)
+                and cleaned[0].value.value is Ellipsis
             ):
-                body.pop(0)
-                if not body and not isinstance(current, ast.Module):
-                    body.append(ast.Pass())
+                cleaned = [ast.Pass()]
+            if not cleaned and not isinstance(current, ast.Module):
+                cleaned = [ast.Pass()]
+            current.body = cleaned
 
 
 def _normalise_multiline_str(value: str) -> str:
@@ -190,12 +202,79 @@ def _first_line_diff_within_stmt(
     a_end = max(a_start, getattr(a_stmt, "end_lineno", a_start) or a_start)
     e_start = max(1, getattr(e_stmt, "lineno", 1))
     e_end = max(e_start, getattr(e_stmt, "end_lineno", e_start) or e_start)
-    a_slice = actual_lines[a_start - 1 : a_end]
-    e_slice = expected_lines[e_start - 1 : e_end]
-    for offset, (al, el) in enumerate(zip(a_slice, e_slice)):
-        if al.strip() != el.strip():
-            return a_start + offset
+    a_nonempty = [
+        (a_start + offset, line.strip())
+        for offset, line in enumerate(actual_lines[a_start - 1 : a_end])
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    e_nonempty = [
+        line.strip()
+        for line in expected_lines[e_start - 1 : e_end]
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    for (lineno, al), el in zip(a_nonempty, e_nonempty):
+        if al != el:
+            return lineno
+    if len(a_nonempty) < len(e_nonempty) and a_nonempty:
+        return a_nonempty[-1][0]
+    if len(a_nonempty) > len(e_nonempty):
+        return a_nonempty[len(e_nonempty)][0]
     return a_start
+
+
+def _compound_child_blocks(stmt: ast.AST) -> list[tuple[str, list[ast.AST]]]:
+    """Return ordered child statement lists for compound Python AST nodes."""
+    blocks: list[tuple[str, list[ast.AST]]] = []
+    if hasattr(stmt, "body") and isinstance(stmt.body, list):
+        blocks.append(("body", stmt.body))
+    if isinstance(stmt, ast.Try):
+        for idx, handler in enumerate(stmt.handlers or []):
+            blocks.append((f"except#{idx + 1}", handler.body))
+    if hasattr(stmt, "orelse") and isinstance(stmt.orelse, list) and stmt.orelse:
+        blocks.append(("else", stmt.orelse))
+    if hasattr(stmt, "finalbody") and isinstance(stmt.finalbody, list) and stmt.finalbody:
+        blocks.append(("finally", stmt.finalbody))
+    return blocks
+
+
+def _descend_python_stmt_diff(
+    a_stmts: list[ast.AST],
+    e_stmts: list[ast.AST],
+    actual_lines: list[str],
+    expected_lines: list[str],
+    scope_prefix: str = "",
+) -> str | None:
+    for a_stmt, e_stmt in zip(a_stmts, e_stmts):
+        if ast.dump(a_stmt, include_attributes=False) == ast.dump(e_stmt, include_attributes=False):
+            continue
+        label = _python_stmt_label(a_stmt)
+        full_label = f"{scope_prefix}{label}"
+        # If both statements have the same compound node type and header, descend into child blocks
+        # so skipped comments inside a long function/class/if/for never shift the reported line!
+        if type(a_stmt) is type(e_stmt):
+            a_blocks = _compound_child_blocks(a_stmt)
+            e_blocks = _compound_child_blocks(e_stmt)
+            if a_blocks and len(a_blocks) == len(e_blocks):
+                for (a_key, a_sub), (e_key, e_sub) in zip(a_blocks, e_blocks):
+                    if a_key != e_key:
+                        continue
+                    nested = _descend_python_stmt_diff(
+                        a_sub, e_sub, actual_lines, expected_lines,
+                        scope_prefix=f"{full_label} -> ",
+                    )
+                    if nested is not None:
+                        return nested
+        line = _first_line_diff_within_stmt(actual_lines, expected_lines, a_stmt, e_stmt)
+        return f"in {full_label} at line {line}"
+
+    if len(a_stmts) < len(e_stmts):
+        missing = e_stmts[len(a_stmts)]
+        after_line = getattr(a_stmts[-1], "end_lineno", 1) if a_stmts else 1
+        return f"missing {scope_prefix}{_python_stmt_label(missing)} after line {after_line}"
+    if len(a_stmts) > len(e_stmts):
+        extra = a_stmts[len(e_stmts)]
+        return f"unexpected {scope_prefix}{_python_stmt_label(extra)} at line {getattr(extra, 'lineno', 1)}"
+    return None
 
 
 def python_ast_diff_detail(actual: bytes, expected: bytes) -> str:
@@ -216,20 +295,8 @@ def python_ast_diff_detail(actual: bytes, expected: bytes) -> str:
     _normalise_python_ast(expected_mod)
     actual_lines = actual_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
     expected_lines = expected_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
-
-    for a_stmt, e_stmt in zip(actual_mod.body, expected_mod.body):
-        if ast.dump(a_stmt, include_attributes=False) != ast.dump(e_stmt, include_attributes=False):
-            line = _first_line_diff_within_stmt(actual_lines, expected_lines, a_stmt, e_stmt)
-            return f"in {_python_stmt_label(a_stmt)} at line {line}"
-
-    if len(actual_mod.body) < len(expected_mod.body):
-        missing = expected_mod.body[len(actual_mod.body)]
-        after_line = getattr(actual_mod.body[-1], "end_lineno", 1) if actual_mod.body else 1
-        return f"missing {_python_stmt_label(missing)} after line {after_line}"
-    if len(actual_mod.body) > len(expected_mod.body):
-        extra = actual_mod.body[len(expected_mod.body)]
-        return f"unexpected {_python_stmt_label(extra)} at line {getattr(extra, 'lineno', 1)}"
-    return "AST differs"
+    detail = _descend_python_stmt_diff(actual_mod.body, expected_mod.body, actual_lines, expected_lines)
+    return detail or "AST differs"
 
 
 def python_ast_dump(data: bytes) -> str | None:
@@ -1300,8 +1367,14 @@ def _canonical_node(language: str, data: bytes, node):
             return _canonical_node(language, data, inner[0])
     if ntype == "string":
         value = _string_value(node, data)
-        return ("string", value if value is not None else _node_text(data, node))
+        raw_val = value if value is not None else _node_text(data, node)
+        return ("string", _normalise_multiline_str(raw_val))
     if ntype == "template_string":
+        has_sub = any(c.type == "template_substitution" for c in node.named_children)
+        if not has_sub:
+            value = _string_value(node, data)
+            if value is not None:
+                return ("string", _normalise_multiline_str(value))
         return ("template_string", tuple(_canonical_node(language, data, c) for c in node.named_children if c.type != "comment"))
     if ntype in {"jsx_text", "text"}:
         value = re.sub(r"\s+", " ", _node_text(data, node)).strip()
@@ -1330,15 +1403,21 @@ def _canonical_node(language: str, data: bytes, node):
         return ("element", tag, tuple(attrs), children)
     if len(node.named_children) == 0:
         if ntype in LEAF_TEXT_TYPES:
-            return (ntype, _node_text(data, node))
+            text_val = _node_text(data, node)
+            if ntype in {"string_fragment", "string_content"}:
+                text_val = _normalise_multiline_str(text_val)
+            return (ntype, text_val)
         if ntype in {"string_value"}:
-            return ("string", _node_text(data, node).strip("'\""))
+            return ("string", _normalise_multiline_str(_node_text(data, node).strip("'\"")))
         return (ntype,)
     children = tuple(
         x for x in (_canonical_node(language, data, c) for c in node.named_children
                     if c.type not in {"comment", "html_comment", "line_comment", "block_comment"})
         if x is not None
     )
+    op_node = node.child_by_field_name("operator")
+    if op_node is not None and not op_node.is_named:
+        return (ntype, _node_text(data, op_node), children)
     if not children:
         return (ntype,)
     return (ntype, children)
@@ -1361,6 +1440,82 @@ def canonical_ast(language: str, data: bytes, allow_container_closure: bool = Fa
     if result.root_node.has_error:
         return None
     return _canonical_node(language, data, result.root_node)
+
+
+def _first_ts_error_line(node) -> int | None:
+    if node.type == "ERROR" or getattr(node, "is_missing", False):
+        return node.start_point[0] + 1
+    if not getattr(node, "has_error", False):
+        return None
+    for child in node.children:
+        found = _first_ts_error_line(child)
+        if found is not None:
+            return found
+    return node.start_point[0] + 1
+
+
+def _ts_non_comment_children(node) -> list:
+    return [
+        c for c in node.named_children
+        if c.type not in {"comment", "html_comment", "line_comment", "block_comment"}
+    ]
+
+
+def _descend_ts_diff(language: str, a_data: bytes, e_data: bytes, a_node, e_node) -> str | None:
+    a_kids = _ts_non_comment_children(a_node)
+    e_kids = _ts_non_comment_children(e_node)
+    for ak, ek in zip(a_kids, e_kids):
+        if _canonical_node(language, a_data, ak) == _canonical_node(language, e_data, ek):
+            continue
+        if ak.type == ek.type and _ts_non_comment_children(ak) and _ts_non_comment_children(ek):
+            nested = _descend_ts_diff(language, a_data, e_data, ak, ek)
+            if nested is not None:
+                return nested
+        return f"in {ak.type.replace('_', ' ')} at line {ak.start_point[0] + 1}"
+    if len(a_kids) < len(e_kids):
+        after_line = (a_kids[-1].end_point[0] + 1) if a_kids else (a_node.start_point[0] + 1)
+        return f"missing {e_kids[len(a_kids)].type.replace('_', ' ')} after line {after_line}"
+    if len(a_kids) > len(e_kids):
+        extra = a_kids[len(e_kids)]
+        return f"unexpected {extra.type.replace('_', ' ')} at line {extra.start_point[0] + 1}"
+    return None
+
+
+def ast_diff_detail(
+    language: str,
+    actual: bytes,
+    expected: bytes,
+    allow_container_closure: bool = False,
+) -> str | None:
+    """Return a language-aware AST mismatch description with an accurate line number."""
+    if language == PYTHON:
+        return python_ast_diff_detail(actual, expected)
+    if language not in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx", CSS}:
+        return None
+    a_data = actual.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    e_data = expected.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if language == CSS:
+        a_data = _css_parse_data(a_data)
+        e_data = _css_parse_data(e_data)
+    if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"} and allow_container_closure:
+        try:
+            if tree(language, a_data).root_node.has_error:
+                a_data = _close_braces(a_data)
+            if tree(language, e_data).root_node.has_error:
+                e_data = _close_braces(e_data)
+        except Exception:
+            pass
+    try:
+        a_tree = tree(language, a_data)
+        e_tree = tree(language, e_data)
+    except ValueError:
+        return None
+    if a_tree.root_node.has_error:
+        err_line = _first_ts_error_line(a_tree.root_node) or 1
+        return f"syntax error at line {err_line}"
+    if e_tree.root_node.has_error:
+        return "AST differs"
+    return _descend_ts_diff(language, a_data, e_data, a_tree.root_node, e_tree.root_node) or "AST differs"
 
 
 def ast_equal(language: str, actual: bytes, expected: bytes,
