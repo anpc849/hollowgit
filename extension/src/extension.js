@@ -1597,6 +1597,16 @@ function activate(context) {
         ctrl.blockTeachingController.clearErrorOnEdit(active);
       }
     }),
+    ...(typeof vscode.workspace.onDidChangeConfiguration === "function"
+      ? [vscode.workspace.onDidChangeConfiguration((ev) => {
+          if (
+            ev.affectsConfiguration("editor.wordWrap")
+            || ev.affectsConfiguration("hollowgit.blockTeachingMode")
+          ) {
+            ctrl.blockTeachingController.refresh(vscode.window.activeTextEditor);
+          }
+        })]
+      : []),
   );
   ctrl.refreshRoadmap();
 }

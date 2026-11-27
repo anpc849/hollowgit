@@ -109,11 +109,15 @@ function resolveActiveBlock(blocks, cursorLine1Based, docLineCount, pinnedIndex 
   };
 }
 
-function formatInlinePill(block, maxChars = 68) {
+function formatInlinePill(block, maxChars = 54) {
   if (!block) return "";
-  const prefix = block.total > 1 ? `💡 [${block.index + 1}/${block.total}] ` : "💡 ";
+  const compactTag = block.total > 1 ? `💡 [${block.index + 1}/${block.total}]` : "💡";
+  if (maxChars < compactTag.length + 10) {
+    return compactTag;
+  }
+  const prefix = `${compactTag} `;
   const raw = String(block.explanation || "").replace(/\s+/g, " ").trim();
-  const budget = Math.max(16, maxChars - prefix.length);
+  const budget = Math.max(10, maxChars - prefix.length);
   const body = raw.length > budget ? raw.slice(0, budget - 1) + "…" : raw;
   return prefix + body;
 }
@@ -151,6 +155,12 @@ function makeBorderPalette(vscode, { border, bg }) {
     ? vscode.window.createTextEditorDecorationType(opts)
     : { opts, dispose() {} });
 
+  // Monaco renders `isWholeLine: true` overlays with inline `left:0;width:100%;` and content-box sizing,
+  // which causes border widths (3px left + 1px right) to overflow and clip the right rounded corners.
+  // Adding `box-sizing: border-box; max-width: calc(100% - 14px);` keeps all 4 rounded corners strictly
+  // inside the visible editor width (including when editor.wordWrap is enabled or panes resize).
+  const fitBox = "box-sizing: border-box; max-width: calc(100% - 14px);";
+
   return {
     single: create({
       isWholeLine: true,
@@ -158,7 +168,7 @@ function makeBorderPalette(vscode, { border, bg }) {
       borderWidth: "1px 1px 1px 3px",
       borderStyle: "solid",
       borderColor: border,
-      borderRadius: "6px",
+      borderRadius: `6px; ${fitBox}`,
     }),
     top: create({
       isWholeLine: true,
@@ -166,7 +176,7 @@ function makeBorderPalette(vscode, { border, bg }) {
       borderWidth: "1px 1px 0 3px",
       borderStyle: "solid",
       borderColor: border,
-      borderRadius: "6px 6px 0 0",
+      borderRadius: `6px 6px 0 0; ${fitBox}`,
     }),
     mid: create({
       isWholeLine: true,
@@ -174,6 +184,7 @@ function makeBorderPalette(vscode, { border, bg }) {
       borderWidth: "0 1px 0 3px",
       borderStyle: "solid",
       borderColor: border,
+      borderRadius: `0; ${fitBox}`,
     }),
     bot: create({
       isWholeLine: true,
@@ -181,7 +192,7 @@ function makeBorderPalette(vscode, { border, bg }) {
       borderWidth: "0 1px 1px 3px",
       borderStyle: "solid",
       borderColor: border,
-      borderRadius: "0 0 6px 6px",
+      borderRadius: `0 0 6px 6px; ${fitBox}`,
     }),
   };
 }
@@ -529,15 +540,23 @@ class BlockTeachingController {
 
     // Compact inline pill on the block header line ONLY when cursor is on a different line,
     // so Ghost Text on the cursor line stays 100% unobstructed!
+    // Budget pill length dynamically based on header line length & editor.wordWrap so it never
+    // stretches horizontal scrollWidth beyond the editor viewport or forces awkward line wraps.
     if (visibleStartLine0 !== cursorLine0) {
       const headerText = doc.lineAt(visibleStartLine0).text;
+      const editorConf = this.vscode.workspace && typeof this.vscode.workspace.getConfiguration === "function"
+        ? this.vscode.workspace.getConfiguration("editor", doc.uri)
+        : null;
+      const wordWrap = editorConf ? String(editorConf.get("wordWrap", "off") || "off") : "off";
+      const lineBudget = wordWrap !== "off" ? 56 : 74;
+      const pillBudget = Math.max(0, Math.min(54, lineBudget - headerText.length));
       const endPos = new this.vscode.Position(visibleStartLine0, headerText.length);
       editor.setDecorations(this.pillDecoration, [{
         range: new this.vscode.Range(endPos, endPos),
         hoverMessage,
         renderOptions: {
           after: {
-            contentText: formatInlinePill(block),
+            contentText: formatInlinePill(block, pillBudget),
           },
         },
       }]);

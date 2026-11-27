@@ -1228,6 +1228,8 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
     const pill = formatInlinePill(blocks[0], 42);
     assert.ok(pill.startsWith("💡 [1/2] "));
     assert.ok(pill.length <= 42);
+    // Tight width budget (e.g. long line in wordWrap mode) falls back to ultra-compact tag so it never overflows
+    assert.equal(formatInlinePill(blocks[0], 10), "💡 [1/2]");
 
     // 2. Full controller + VS Code decoration & comment thread integration
     const threads = [];
@@ -1318,6 +1320,11 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       // hides inline pill on cursor line 0 (never collides with Ghost Text), and spawns no comment thread.
       const bt = ctrl.blockTeachingController;
       assert.equal(bt.getMode(), "compact");
+      // All 4 rounded border layers enforce border-box sizing & right-margin max-width so right rounded corners never clip
+      for (const layer of ["single", "top", "mid", "bot"]) {
+        assert.ok(bt.palettes.active[layer].opts.borderRadius.includes("box-sizing: border-box"));
+        assert.ok(bt.palettes.active[layer].opts.borderRadius.includes("max-width: calc(100% - 14px)"));
+      }
       assert.equal(decorationsByType.get(bt.palettes.pulse.single).length, 1);
       assert.equal(decorationsByType.get(bt.pillDecoration).length, 0);
       assert.equal(threads.length, 0);
