@@ -105,7 +105,7 @@ function RepoHeader({ roadmap, prefetching }) {
   );
 }
 
-function ActiveTaskCard({ detail, onAction }) {
+function ActiveTaskCard({ detail, activeBlockIndex = 0, onAction }) {
   if (!detail || !detail.task) return null;
   const task = detail.task;
   const tf = task.target.files[0];
@@ -171,18 +171,62 @@ function ActiveTaskCard({ detail, onAction }) {
           ) : null}
 
           {Array.isArray(teaching.walkthrough) && teaching.walkthrough.length > 0 ? (
-            <div>
-              <Text as="div" size="base" weight="semibold">Walkthrough:</Text>
-              <ul className="hg-teach-list">
-                {teaching.walkthrough.map((w, idx) => (
-                  <li key={`${w.start_line}-${w.end_line}-${idx}`}>
-                    <Text size="base">
-                      <Code>L{w.start_line}-{w.end_line}</Code> {w.text}
-                    </Text>
-                  </li>
-                ))}
-              </ul>
-            </div>
+            <VStack gap={1}>
+              <div className="hg-row-between">
+                <Text as="div" size="base" weight="semibold">Walkthrough</Text>
+                <Text size="sm" color="secondary" hasTabularNumbers>
+                  Block {Math.min(activeBlockIndex + 1, teaching.walkthrough.length)}/{teaching.walkthrough.length}
+                </Text>
+              </div>
+              <div className="hg-walkthrough-list">
+                {teaching.walkthrough.map((w, idx) => {
+                  const isActive = idx === activeBlockIndex;
+                  const isBefore = idx < activeBlockIndex;
+                  const itemCls = [
+                    "hg-walkthrough-item",
+                    isActive ? "is-active" : "",
+                    isBefore ? "is-done" : "",
+                  ].filter(Boolean).join(" ");
+                  const jumpPayload = {
+                    type: "jumpToBlock",
+                    taskId: task.id,
+                    startLine: w.start_line,
+                    endLine: w.end_line,
+                    blockIndex: idx,
+                  };
+                  return (
+                    <div
+                      key={`${w.start_line}-${w.end_line}-${idx}`}
+                      role="button"
+                      tabIndex={0}
+                      className={itemCls}
+                      onClick={() => onAction(jumpPayload)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onAction(jumpPayload);
+                        }
+                      }}
+                    >
+                      <div className="hg-row-between">
+                        <div className="hg-row">
+                          <StatusDot
+                            variant={isActive ? "accent" : (isBefore ? "success" : "neutral")}
+                            label={isActive ? "Active block" : (isBefore ? "Earlier block" : "Upcoming block")}
+                            isPulsing={isActive}
+                          />
+                          <Code>L{w.start_line}-{w.end_line}</Code>
+                        </div>
+                        {isActive ? <Badge variant="info" label="Active" /> : null}
+                      </div>
+                      <Text as="div" size="sm">
+                        {w.text}
+                      </Text>
+                    </div>
+                  );
+                })}
+              </div>
+            </VStack>
           ) : null}
 
           {Array.isArray(teaching.senior_tradeoffs) && teaching.senior_tradeoffs.length > 0 ? (
@@ -537,6 +581,7 @@ function SettingsView(props) {
     projects = [],
     ghostMode = "inline",
     ghostLines = 6,
+    blockTeachingMode = "compact",
     autoOpenNextTask = true,
     showTaskNotifications = true,
     languageLlm = "en",
@@ -697,6 +742,28 @@ function SettingsView(props) {
             onChange={(val) => val && onAction({ type: "setGhostTextLines", value: Number(val) })}
           />
 
+          <VStack gap={1}>
+            <Text size="sm" weight="medium">Editor Block Teaching</Text>
+            <SegmentedControl
+              value={blockTeachingMode}
+              onChange={(val) => onAction({ type: "setBlockTeachingMode", value: val })}
+              label="Editor Block Teaching"
+              size="sm"
+              layout="fill"
+            >
+              <SegmentedControlItem value="compact" label="Compact" />
+              <SegmentedControlItem value="card" label="Card" />
+              <SegmentedControlItem value="off" label="Off" />
+            </SegmentedControl>
+            <Text size="sm" color="secondary">
+              {blockTeachingMode === "card"
+                ? "Rounded block wrapper + expanded LLM teaching card right above the active block."
+                : blockTeachingMode === "off"
+                  ? "Disable rounded block wrapper and inline LLM teaching hints in the editor."
+                  : "Rounded block wrapper + inline header pill & Markdown hover (never overlaps Ghost Code)."}
+            </Text>
+          </VStack>
+
           <Switch
             size="sm"
             label="Auto-open next task file"
@@ -793,6 +860,7 @@ export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {}
   const {
     roadmap = null,
     detail = null,
+    activeBlockIndex = 0,
     preflight = null,
     projects = [],
     prefetching = false,
@@ -832,7 +900,7 @@ export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {}
                 />
               ) : null}
 
-              <ActiveTaskCard detail={detail} onAction={onAction} />
+              <ActiveTaskCard detail={detail} activeBlockIndex={activeBlockIndex} onAction={onAction} />
 
               <RoadmapCard
                 roadmap={roadmap}

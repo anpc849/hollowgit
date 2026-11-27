@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { BlockTeachingController } = require("./blockTeaching");
 const { ClientBridge } = require("./bridge");
 const { HollowGitCodeLensProvider, HollowGitDiagnostics } = require("./editorUX");
 const { GhostTextController } = require("./ghostText");
@@ -102,11 +103,16 @@ function createController(vscode, context, overrides = {}) {
   let currentTaskId = null;
   let lastRoadmap = null;
   let activeDetail = null;
+  let activeBlockIndex = 0;
   let lastPreflight = null;
   let settingsOpen = false;
   let autoTerminalOpened = false;
 
   const ghostController = new GhostTextController(vscode, workspaceRoot);
+  const blockTeachingController = new BlockTeachingController(vscode, workspaceRoot, (blockIdx) => {
+    activeBlockIndex = blockIdx;
+    syncSidebar();
+  });
   const diagnostics = new HollowGitDiagnostics(vscode);
   const codeLensProvider = new HollowGitCodeLensProvider(vscode, () => ({
     workspaceRoot: workspaceRoot(),
@@ -151,6 +157,8 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "editServerUrl") await editServerUrl();
       else if (msg.type === "setGhostTextMode") await setGhostTextMode(msg.value);
       else if (msg.type === "setGhostTextLines") await setGhostTextLines(msg.value);
+      else if (msg.type === "setBlockTeachingMode") await setBlockTeachingMode(msg.value);
+      else if (msg.type === "jumpToBlock") await jumpToBlock(msg);
       else if (msg.type === "setAutoOpenNextTask") await setAutoOpenNextTask(msg.value);
       else if (msg.type === "setShowTaskNotifications") await setShowTaskNotifications(msg.value);
       else if (msg.type === "applyLanguageToRepo") await applyLanguageToRepo();
@@ -191,10 +199,12 @@ function createController(vscode, context, overrides = {}) {
     sidebarProvider.update({
       roadmap: lastRoadmap,
       detail: activeDetail,
+      activeBlockIndex,
       preflight: lastPreflight,
       projects: discoverProjects(workspaceRoot()),
       ghostMode: ghostController.getMode(),
       ghostLines: ghostController.getMaxLines(),
+      blockTeachingMode: blockTeachingController.getMode(),
       autoOpenNextTask: conf.get("autoOpenNextTask", true),
       showTaskNotifications: conf.get("showTaskNotifications", true),
       languageLlm: currentLanguageLlm(),
@@ -452,6 +462,45 @@ function createController(vscode, context, overrides = {}) {
     return parsed;
   }
 
+  async function setBlockTeachingMode(mode) {
+    const allowed = new Set(["compact", "card", "off"]);
+    const next = allowed.has(mode) ? mode : "compact";
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    if (typeof conf.update === "function") {
+      await conf.update("blockTeachingMode", next, true);
+    }
+    syncSidebar();
+    blockTeachingController.refresh(vscode.window.activeTextEditor);
+    return next;
+  }
+
+  async function jumpToBlock({ taskId = null, startLine = 1, blockIndex = 0 } = {}) {
+    const editor = await openTaskFile(taskId || currentTaskId, { pulse: false });
+    if (!editor || !editor.document) return null;
+    activeBlockIndex = Math.max(0, Number(blockIndex) || 0);
+    const targetLine0 = Math.min(
+      Math.max(0, (Number(startLine) || 1) - 1),
+      Math.max(0, editor.document.lineCount - 1),
+    );
+    const pos = new vscode.Position(targetLine0, 0);
+    if (typeof vscode.Selection === "function") {
+      editor.selection = new vscode.Selection(pos, pos);
+    } else {
+      editor.selection = { active: pos, anchor: pos };
+    }
+    if (typeof editor.revealRange === "function") {
+      editor.revealRange(
+        new vscode.Range(pos, pos),
+        vscode.TextEditorRevealType ? vscode.TextEditorRevealType.InCenter : 2,
+      );
+    }
+    if (!isGraduated()) {
+      blockTeachingController.focusBlock(editor, activeBlockIndex, 420);
+    }
+    syncSidebar();
+    return editor;
+  }
+
   async function setAutoOpenNextTask(val) {
     const enabled = val === true || val === "true";
     const conf = vscode.workspace.getConfiguration("hollowgit");
@@ -525,15 +574,25 @@ function createController(vscode, context, overrides = {}) {
     return lastPreflight;
   }
 
-  async function selectTask(taskId, openFile = false) {
+  async function selectTask(taskId, openFile = false, { preserveVisualState = false } = {}) {
     const ws = workspaceRoot();
     if (!ws) return null;
     const tid = taskId || currentTaskId;
     if (!tid) return null;
+    const prevTaskId = currentTaskId;
     const res = await bridge.getTaskDetail(ws, tid);
     activeDetail = res.detail;
     currentTaskId = activeDetail.task.id;
+    if (!preserveVisualState || prevTaskId !== currentTaskId) {
+      activeBlockIndex = 0;
+    }
     ghostController.setTaskTarget(activeDetail);
+    if (!isGraduated()) {
+      blockTeachingController.setTaskTarget(activeDetail, {
+        editor: vscode.window.activeTextEditor,
+        preserveState: preserveVisualState && prevTaskId === currentTaskId,
+      });
+    }
     syncSidebar();
     if (lastRoadmap) {
       maybePrefetchNextWindow(ws, lastRoadmap, currentTaskId);
@@ -633,9 +692,11 @@ function createController(vscode, context, overrides = {}) {
         activeDetail = detailRes.detail;
         if (isGraduated()) {
           ghostController.clear();
+          blockTeachingController.clear();
           diagnostics.clear();
         } else {
           ghostController.setTaskTarget(activeDetail);
+          blockTeachingController.setTaskTarget(activeDetail, { editor: vscode.window.activeTextEditor });
         }
       }
       syncSidebar();
@@ -648,7 +709,7 @@ function createController(vscode, context, overrides = {}) {
     }
   }
 
-  async function openTaskFile(taskId) {
+  async function openTaskFile(taskId, { pulse = true } = {}) {
     const ws = workspaceRoot();
     if (!ws) return null;
     const tid = taskId || currentTaskId;
@@ -656,6 +717,7 @@ function createController(vscode, context, overrides = {}) {
     const res = await bridge.getTaskDetail(ws, tid);
     activeDetail = res.detail;
     currentTaskId = activeDetail.task.id;
+    activeBlockIndex = 0;
     ghostController.setTaskTarget(activeDetail);
     syncSidebar();
 
@@ -673,6 +735,9 @@ function createController(vscode, context, overrides = {}) {
     });
     ghostController.refreshDecorations(editor);
     ghostController.scheduleInlineTrigger(editor, 120, { force: true });
+    if (!isGraduated()) {
+      blockTeachingController.setTaskTarget(activeDetail, { editor, pulse });
+    }
     return editor;
   }
 
@@ -941,6 +1006,7 @@ function createController(vscode, context, overrides = {}) {
     if (!editor || !editor.document) return;
     if (isGraduated()) {
       ghostController.clear();
+      blockTeachingController.clear(editor);
       return;
     }
     const ws = workspaceRoot();
@@ -956,6 +1022,7 @@ function createController(vscode, context, overrides = {}) {
     }
     ghostController.refreshDecorations(editor);
     ghostController.scheduleInlineTrigger(editor, 120, { force: true });
+    blockTeachingController.refresh(editor);
   }
 
   async function toggleGhostText() {
@@ -997,12 +1064,13 @@ function createController(vscode, context, overrides = {}) {
     if (roadmap.progress.complete || roadmap.progress.graduated) {
       currentTaskId = nextId || passedTaskId;
       if (currentTaskId) {
-        await selectTask(currentTaskId, false);
+        await selectTask(currentTaskId, false, { preserveVisualState: true });
       } else {
         syncSidebar();
       }
       if (roadmap.progress.graduated) {
         ghostController.clear();
+        blockTeachingController.clear();
         diagnostics.clear();
         await syncWorkspaceIsolation(workspaceRoot(), roadmap);
         syncSidebar();
@@ -1096,21 +1164,26 @@ function createController(vscode, context, overrides = {}) {
       diagnostics.updateForFile(ws, rel, res.checks || [], activeDetail ? activeDetail.directives : []);
 
       if (res.regressed && res.regressed.length) {
+        blockTeachingController.setErrorState(vscode.window.activeTextEditor);
         vscode.window.showWarningMessage(
           `HollowGit: edit regressed ${res.regressed.join(", ")}; relocked ${res.relocked.length} dependent task(s).`,
         );
       } else if (res.task_passed) {
+        blockTeachingController.triggerPassFlash(vscode.window.activeTextEditor);
         await advanceAfterTaskPass(res.task_id, rel, res.roadmap);
         return res;
       } else if (res.milestone_ready) {
+        blockTeachingController.triggerPassFlash(vscode.window.activeTextEditor);
         if (vscode.workspace.getConfiguration("hollowgit").get("showTaskNotifications", true)) {
           vscode.window.showInformationMessage(
             `HollowGit: AST checks passed for ${rel}. Run milestone tests when ready.`,
           );
         }
+      } else if (Array.isArray(res.checks) && res.checks.some((c) => !c.ok)) {
+        blockTeachingController.setErrorState(vscode.window.activeTextEditor);
       }
       if (currentTaskId) {
-        await selectTask(currentTaskId, false);
+        await selectTask(currentTaskId, false, { preserveVisualState: true });
       } else {
         syncSidebar();
       }
@@ -1214,6 +1287,7 @@ function createController(vscode, context, overrides = {}) {
     await syncWorkspaceIsolation(ws, lastRoadmap);
     if (isGraduated()) {
       ghostController.clear();
+      blockTeachingController.clear();
       diagnostics.clear();
       syncSidebar();
     } else if (currentTaskId) {
@@ -1250,6 +1324,7 @@ function createController(vscode, context, overrides = {}) {
   return {
     sidebarProvider,
     ghostController,
+    blockTeachingController,
     codeLensProvider,
     diagnostics,
     outputChannel,
@@ -1270,6 +1345,8 @@ function createController(vscode, context, overrides = {}) {
     maybePrefetchNextWindow,
     setGhostTextMode,
     setGhostTextLines,
+    setBlockTeachingMode,
+    jumpToBlock,
     setAutoOpenNextTask,
     setShowTaskNotifications,
     setSessionMode,
@@ -1300,6 +1377,7 @@ function activate(context) {
     ctrl.statusBar,
     ctrl.ghostStatusBar,
     ctrl.ghostController,
+    ctrl.blockTeachingController,
     ctrl.diagnostics,
     ctrl.outputChannel,
     ctrl.lmProxy,
@@ -1327,12 +1405,14 @@ function activate(context) {
     vscode.window.onDidChangeTextEditorSelection((ev) => {
       ctrl.ghostController.refreshDecorations(ev.textEditor);
       ctrl.ghostController.scheduleInlineTrigger(ev.textEditor, 60, { onlyIfEmptyLine: true });
+      ctrl.blockTeachingController.refresh(ev.textEditor);
     }),
     vscode.workspace.onDidChangeTextDocument((ev) => {
       const active = vscode.window.activeTextEditor;
       if (active && active.document === ev.document) {
         ctrl.ghostController.refreshDecorations(active);
         ctrl.ghostController.scheduleInlineTrigger(active, 60, { onlyIfEmptyLine: true });
+        ctrl.blockTeachingController.clearErrorOnEdit(active);
       }
     }),
   );

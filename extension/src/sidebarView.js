@@ -73,10 +73,12 @@ class HollowGitSidebarProvider {
     this.state = {
       roadmap: null,
       detail: null,
+      activeBlockIndex: 0,
       preflight: null,
       projects: [],
       ghostMode: "inline",
       ghostLines: 6,
+      blockTeachingMode: "compact",
       autoOpenNextTask: true,
       showTaskNotifications: true,
       languageLlm: "en",

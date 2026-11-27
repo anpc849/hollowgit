@@ -255,6 +255,21 @@
           "minimum": 1,
           "maximum": 20,
           "description": "Maximum number of lines shown in multi-line inline ghost text preview."
+        },
+        "hollowgit.blockTeachingMode": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "card",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Compact (rounded block wrapper + inline header pill + rich hover Markdown)",
+            "Expanded Card (rounded wrapper + inline teaching card inserted right above the block)",
+            "Off (disable editor block wrapper and inline teaching notes)"
+          ],
+          "default": "compact",
+          "description": "Display a rounded active-block wrapper and LLM teaching notes directly inside the code editor."
         }
       }
     }

@@ -8,6 +8,7 @@ const assert = require("node:assert/strict");
 const { validateGitHubUrl, validateSourceInput } = require("../src/urlValidator");
 const { createController } = require("../src/extension");
 const { computeGhostSuggestion, formatCompactHint } = require("../src/ghostText");
+const { extractTeachingBlocks, resolveActiveBlock, formatInlinePill } = require("../src/blockTeaching");
 const { parseErrorLine } = require("../src/editorUX");
 const {
   deriveProjectFolderName,
@@ -1056,5 +1057,266 @@ test("VS Code Built-in AI (vscode.lm) proxy authenticates, streams JSON, picks m
   } finally {
     ctrl.lmProxy.dispose();
     ctrl.ghostController.dispose();
+  }
+});
+
+test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off modes, state transitions, and 2-way sidebar sync", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-block-"));
+  try {
+    const sampleDetail = {
+      task: {
+        id: "t_1",
+        order: 1,
+        title: "Build router.py",
+        phase: { id: "p0", name: "Core" },
+        target: { files: [{ path: "router.py", mode: "create", source_ref: { start_line: 1, end_line: 8 } }] },
+        teaching: {
+          goal: "Implement request router with lookup table.",
+          why_here: "Dispatches incoming calls before handlers run.",
+          history_note: "Added in commit 1",
+          walkthrough: [
+            { path: "router.py", start_line: 1, end_line: 4, text: "Define route registry and normalize path keys." },
+            { path: "router.py", start_line: 5, end_line: 8, text: "Dispatch matching handler or raise NotFoundError." },
+          ],
+          senior_tradeoffs: ["Prefer dict lookup over linear regex scan for static paths."],
+        },
+        pass: { tier: "standard", checks: [] },
+      },
+      status: "unlocked",
+      target_code: "ROUTES = {}\ndef register(p, fn):\n    ROUTES[p] = fn\n\ndef dispatch(p):\n    if p not in ROUTES:\n        raise KeyError(p)\n    return ROUTES[p]()\n",
+      expected_prefix: "ROUTES = {}\ndef register(p, fn):\n    ROUTES[p] = fn\n\ndef dispatch(p):\n    if p not in ROUTES:\n        raise KeyError(p)\n    return ROUTES[p]()\n",
+      directives: [],
+      last_checks: [],
+    };
+
+    // 1. Pure helpers: extraction, growing clamping, and inline pill formatting
+    const blocks = extractTeachingBlocks(sampleDetail);
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[0].startLine, 1);
+    assert.equal(blocks[0].endLine, 4);
+    assert.equal(blocks[1].startLine, 5);
+    assert.equal(blocks[1].endLine, 8);
+
+    const fallbackBlocks = extractTeachingBlocks({
+      task: {
+        ...sampleDetail.task,
+        teaching: { goal: "Fallback goal", why_here: "Why" },
+      },
+    });
+    assert.equal(fallbackBlocks.length, 1);
+    assert.equal(fallbackBlocks[0].isWalkthrough, false);
+    assert.equal(fallbackBlocks[0].explanation, "Fallback goal");
+
+    // Empty 1-line file clamps block 1 to [0, 0]; 3-line file grows to [0, 2]
+    const rEmpty = resolveActiveBlock(blocks, 1, 1);
+    assert.equal(rEmpty.block.index, 0);
+    assert.equal(rEmpty.visibleStartLine0, 0);
+    assert.equal(rEmpty.visibleEndLine0, 0);
+    assert.equal(rEmpty.completedBlocks.length, 0);
+
+    const rGrowing = resolveActiveBlock(blocks, 2, 3);
+    assert.equal(rGrowing.visibleStartLine0, 0);
+    assert.equal(rGrowing.visibleEndLine0, 2);
+
+    const rSecond = resolveActiveBlock(blocks, 6, 8);
+    assert.equal(rSecond.block.index, 1);
+    assert.equal(rSecond.visibleStartLine0, 4);
+    assert.equal(rSecond.visibleEndLine0, 7);
+    assert.equal(rSecond.completedBlocks.length, 1);
+    assert.equal(rSecond.completedBlocks[0].startLine0, 0);
+    assert.equal(rSecond.completedBlocks[0].endLine0, 3);
+
+    const pill = formatInlinePill(blocks[0], 42);
+    assert.ok(pill.startsWith("💡 [1/2] "));
+    assert.ok(pill.length <= 42);
+
+    // 2. Full controller + VS Code decoration & comment thread integration
+    const threads = [];
+    const decorationsByType = new Map();
+    const revealedRanges = [];
+    const vscode = makeMockVscode();
+    vscode.workspace.workspaceFolders = [{ uri: { fsPath: ws } }];
+    vscode.MarkdownString = class {
+      constructor(value) { this.value = value; }
+    };
+    vscode.Selection = class {
+      constructor(anchor, active) { this.anchor = anchor; this.active = active; }
+    };
+    vscode.CommentMode = { Editing: 0, Preview: 1 };
+    vscode.CommentThreadCollapsibleState = { Collapsed: 0, Expanded: 1 };
+    vscode.TextEditorRevealType = { InCenter: 2 };
+    vscode.comments = {
+      createCommentController(id, label) {
+        return {
+          id,
+          label,
+          createCommentThread(uri, range, comments) {
+            const th = {
+              uri,
+              range,
+              comments,
+              canReply: true,
+              collapsibleState: 0,
+              disposed: false,
+              dispose() { this.disposed = true; },
+            };
+            threads.push(th);
+            return th;
+          },
+          dispose() {},
+        };
+      },
+    };
+
+    const targetFile = path.join(ws, "router.py");
+    fs.writeFileSync(targetFile, "", "utf8");
+    const editor = {
+      document: makeMockDocument(targetFile, [""]),
+      selection: new vscode.Selection(new vscode.Position(0, 0), new vscode.Position(0, 0)),
+      setDecorations(type, items) {
+        decorationsByType.set(type, items);
+      },
+      revealRange(range) {
+        revealedRanges.push(range);
+      },
+    };
+    vscode.window.activeTextEditor = editor;
+    vscode.workspace.openTextDocument = async () => editor.document;
+    vscode.window.showTextDocument = async () => editor;
+
+    const sampleRoadmap = {
+      repo: { owner: "acme", name: "router", head_sha: "abc1234" },
+      history_trust: "verified",
+      teaching_status: "enriched",
+      session: { repo_env: { kind: "none", ready: true } },
+      phases: [{ id: "p0", order: 1, name: "Core", summary: "" }],
+      tasks: [{ id: "t_1", order: 1, title: "Build router.py", path: "router.py", start_line: 1, end_line: 8, status: "unlocked", tier: "standard", phase: { id: "p0", name: "Core" } }],
+      provisioning: [],
+      progress: { passed: 0, total: 1, percent: 0, active_task_id: "t_1", complete: false },
+    };
+
+    const ctrl = createController(vscode, null, {
+      preflightRunner: readyPreflight,
+      bridge: {
+        async getRoadmap() { return { ok: true, roadmap: sampleRoadmap }; },
+        async getTaskDetail() { return { ok: true, detail: sampleDetail }; },
+        async onSave() {
+          return {
+            ok: false,
+            checks: [{ type: "ast_match", ok: false, detail: "AST differs at line 2" }],
+            regressed: [],
+            relocked: [],
+            roadmap: sampleRoadmap,
+          };
+        },
+      },
+    });
+
+    try {
+      await ctrl.refreshRoadmap();
+
+      // Empty 1-line file in default "compact" mode paints single-line rounded box on pulse palette,
+      // hides inline pill on cursor line 0 (never collides with Ghost Text), and spawns no comment thread.
+      const bt = ctrl.blockTeachingController;
+      assert.equal(bt.getMode(), "compact");
+      assert.equal(decorationsByType.get(bt.palettes.pulse.single).length, 1);
+      assert.equal(decorationsByType.get(bt.pillDecoration).length, 0);
+      assert.equal(threads.length, 0);
+
+      // Grow file to 8 lines and move cursor to line 2 (index 1 inside block 1 L1-L4)
+      editor.document = makeMockDocument(targetFile, [
+        "ROUTES = {}",
+        "def register(p, fn):",
+        "    ROUTES[p] = fn",
+        "",
+        "def dispatch(p):",
+        "    if p not in ROUTES:",
+        "        raise KeyError(p)",
+        "    return ROUTES[p]()",
+      ]);
+      bt.visualState = "active";
+      editor.selection = new vscode.Selection(new vscode.Position(2, 4), new vscode.Position(2, 4));
+      bt.refresh(editor);
+
+      assert.equal(decorationsByType.get(bt.palettes.active.single).length, 0);
+      assert.equal(decorationsByType.get(bt.palettes.active.top).length, 1);
+      assert.equal(decorationsByType.get(bt.palettes.active.mid).length, 2);
+      assert.equal(decorationsByType.get(bt.palettes.active.bot).length, 1);
+      assert.ok(decorationsByType.get(bt.palettes.active.top)[0].hoverMessage.value.includes("Define route registry"));
+      // Cursor is on line 2 != block header line 0 -> compact inline pill appears cleanly on line 0!
+      const pills = decorationsByType.get(bt.pillDecoration);
+      assert.equal(pills.length, 1);
+      assert.ok(pills[0].renderOptions.after.contentText.startsWith("💡 [1/2] "));
+
+      // Editor -> Sidebar sync: moving cursor to line 5 (inside block 2 L5-L8) updates sidebar activeBlockIndex
+      // and paints green completedRail on block 1 (lines 0-3)
+      editor.selection = new vscode.Selection(new vscode.Position(5, 4), new vscode.Position(5, 4));
+      bt.refresh(editor);
+      assert.equal(bt.activeBlockIndex, 1);
+      assert.equal(ctrl.sidebarProvider.state.activeBlockIndex, 1);
+      assert.equal(decorationsByType.get(bt.completedRail).length, 4);
+
+      // Switching to "card" mode spawns an official expanded vscode.comments teaching card (canReply=false)
+      await ctrl.setBlockTeachingMode("card");
+      assert.equal(threads.length, 1);
+      assert.equal(threads[0].canReply, false);
+      assert.equal(threads[0].collapsibleState, vscode.CommentThreadCollapsibleState.Expanded);
+      assert.ok(threads[0].comments[0].body.value.includes("Dispatch matching handler"));
+      assert.ok(threads[0].comments[0].body.value.includes("Prefer dict lookup"));
+
+      // Save error switches wrapper to red "error" palette AND preserves it across post-save selectTask()
+      await ctrl.handleDocumentSaved({ uri: { fsPath: targetFile } });
+      assert.equal(bt.visualState, "error");
+      assert.equal(decorationsByType.get(bt.palettes.error.top).length, 1);
+
+      // Editing clears error back to active blue
+      bt.clearErrorOnEdit(editor);
+      assert.equal(bt.visualState, "active");
+
+      // Sidebar -> Editor sync: jumpToBlock moves selection, reveals range, and pulses wrapper
+      await ctrl.jumpToBlock({ taskId: "t_1", startLine: 1, blockIndex: 0 });
+      assert.equal(editor.selection.active.line, 0);
+      assert.equal(revealedRanges.length, 1);
+      assert.equal(bt.visualState, "pulse");
+      assert.equal(ctrl.sidebarProvider.state.activeBlockIndex, 0);
+
+      // Pass flash paints green "pass" palette
+      bt.triggerPassFlash(editor);
+      assert.equal(bt.visualState, "pass");
+      assert.equal(decorationsByType.get(bt.palettes.pass.top).length, 1);
+
+      // Switching to "off" clears all decorations and disposes inline comment thread
+      await ctrl.setBlockTeachingMode("off");
+      assert.equal(threads[0].disposed, true);
+      assert.equal(decorationsByType.get(bt.palettes.active.top).length, 0);
+      assert.equal(decorationsByType.get(bt.completedRail).length, 0);
+      assert.equal(decorationsByType.get(bt.pillDecoration).length, 0);
+
+      // 3. Astryx Sidebar SSR renders clickable Walkthrough blocks (highlighting activeBlockIndex) + Settings toggle
+      const mainHtml = renderSidebarHtml({
+        roadmap: sampleRoadmap,
+        detail: sampleDetail,
+        activeBlockIndex: 1,
+        settingsOpen: false,
+      });
+      assert.ok(mainHtml.includes("Block 2/2"));
+      assert.ok(mainHtml.includes("hg-walkthrough-item is-active"));
+      assert.ok(mainHtml.includes("Active"));
+
+      const settingsHtml = renderSidebarHtml({
+        roadmap: sampleRoadmap,
+        detail: sampleDetail,
+        blockTeachingMode: "card",
+        settingsOpen: true,
+      });
+      assert.ok(settingsHtml.includes("Editor Block Teaching"));
+      assert.ok(settingsHtml.includes("expanded LLM teaching card right above the active block"));
+    } finally {
+      ctrl.blockTeachingController.dispose();
+      ctrl.ghostController.dispose();
+      ctrl.lmProxy.dispose();
+    }
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
   }
 });
