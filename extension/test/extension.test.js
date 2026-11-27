@@ -15,6 +15,7 @@ const {
   discoverProjects,
   resolvePracticeRoot,
   resolveProjectTarget,
+  validateProjectDeletion,
 } = require("../src/projects");
 const { LLM_LANGUAGES, LLM_PROVIDERS, renderSidebarHtml } = require("../src/sidebarView");
 const { isLocalServerUrl, probeServer } = require("../src/preflight");
@@ -516,6 +517,61 @@ test("openRepo creates project subfolder (never nested) and reloads VS Code into
     assert.equal(openedFolders.length, 1);
     assert.equal(openedFolders[0].fsPath, expectedSubfolder);
     assert.equal(openedFolders[0].opts.forceNewWindow, false);
+
+    // 3. Practice Projects delete: safety checks, cancel, sibling delete, and current-project delete
+    const p2 = path.join(practiceRoot, "sibling-app");
+    fs.mkdirSync(path.join(p2, ".hollowgit"), { recursive: true });
+    fs.writeFileSync(path.join(p2, ".hollowgit", "session.json"), JSON.stringify({ completed_task_ids: [] }));
+    const nonHgDir = path.join(practiceRoot, "random-folder");
+    fs.mkdirSync(nonHgDir, { recursive: true });
+
+    // Refuses non-HollowGit folder and practiceRoot itself
+    assert.equal(validateProjectDeletion(p1, nonHgDir).ok, false);
+    assert.equal(validateProjectDeletion(p1, practiceRoot).ok, false);
+    assert.equal(validateProjectDeletion(p1, os.tmpdir()).ok, false);
+
+    // Cancel modal leaves folder untouched
+    const cancelVscode = makeMockVscode({ modalChoice: undefined });
+    cancelVscode.workspace.workspaceFolders = [{ uri: { fsPath: p1 } }];
+    const cancelCtrl = createController(cancelVscode, null, { preflightRunner: readyPreflight });
+    const cancelRes = await cancelCtrl.deleteProject(p2);
+    assert.equal(cancelRes.cancelled, true);
+    assert.equal(fs.existsSync(p2), true);
+    cancelCtrl.clearNoticeTimers();
+
+    // Confirmed sibling delete removes p2 cleanly without switching VS Code folder
+    const delFolders = [];
+    const delVscode = makeMockVscode({ modalChoice: "Delete Project" });
+    delVscode.workspace.workspaceFolders = [{ uri: { fsPath: p1 } }];
+    delVscode.commands.executeCommand = async (cmd, uri, opts) => {
+      if (cmd === "vscode.openFolder") delFolders.push({ fsPath: uri.fsPath, opts });
+    };
+    const delCtrl = createController(delVscode, null, { preflightRunner: readyPreflight });
+    const delSiblingRes = await delCtrl.deleteProject(p2);
+    assert.equal(delSiblingRes.ok, true);
+    assert.equal(delSiblingRes.wasCurrent, false);
+    assert.equal(fs.existsSync(p2), false);
+    assert.equal(delFolders.length, 0);
+    assert.ok(delCtrl.sidebarProvider.state.notices.some((n) => n.title.includes('Deleted project "sibling-app"')));
+
+    // Confirmed current project delete removes p1 and navigates VS Code back to practiceRoot
+    const delCurrentRes = await delCtrl.deleteProject(p1);
+    assert.equal(delCurrentRes.ok, true);
+    assert.equal(delCurrentRes.wasCurrent, true);
+    assert.equal(fs.existsSync(p1), false);
+    assert.equal(delFolders.length, 1);
+    assert.equal(delFolders[0].fsPath, fs.realpathSync(practiceRoot));
+    delCtrl.clearNoticeTimers();
+    delCtrl.ghostController.dispose();
+    delCtrl.blockTeachingController.dispose();
+
+    // Settings SSR renders Delete button inside Practice Projects
+    const settingsHtml = renderSidebarHtml({
+      settingsOpen: true,
+      projects: [{ dir: "/tmp/p1", folderName: "sample-good", repoLabel: "local/sample-good", passed: 1, total: 2, isCurrent: true }],
+    });
+    assert.ok(settingsHtml.includes("Practice Projects"));
+    assert.ok(settingsHtml.includes("Delete"));
   } finally {
     fs.rmSync(practiceRoot, { recursive: true, force: true });
   }

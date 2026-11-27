@@ -12,6 +12,8 @@ const {
   discoverProjects,
   resolvePracticeRoot,
   resolveProjectTarget,
+  validateProjectDeletion,
+  deleteProjectDir,
 } = require("./projects");
 const { HollowGitSidebarProvider } = require("./sidebarView");
 const { validateSourceInput } = require("./urlValidator");
@@ -228,6 +230,7 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "installRepoDeps") await installRepoDeps();
       else if (msg.type === "changePythonVersion") await changePythonVersion();
       else if (msg.type === "switchProjectDir") await switchProjectDir(msg.dir);
+      else if (msg.type === "deleteProjectDir") await deleteProject(msg.dir);
       else if (msg.type === "toggleSettings") await toggleSettings();
       else if (msg.type === "openSettings") await toggleSettings(true);
       else if (msg.type === "closeSettings") await toggleSettings(false);
@@ -854,6 +857,48 @@ function createController(vscode, context, overrides = {}) {
       });
     }
     return targetDir;
+  }
+
+  async function deleteProject(targetDir) {
+    const ws = workspaceRoot();
+    const check = validateProjectDeletion(ws, targetDir);
+    if (!check.ok) {
+      pushNotice({ level: "error", title: "Cannot delete project", detail: check.error });
+      return { ok: false, error: check.error };
+    }
+    const choice = await vscode.window.showWarningMessage(
+      `Delete practice project "${check.folderName}" permanently?\nPath: ${check.targetDir}\nThis removes the folder and all its files from disk.`,
+      { modal: true },
+      "Delete Project",
+    );
+    if (choice !== "Delete Project") {
+      return { ok: false, cancelled: true };
+    }
+    if (check.wasCurrent) {
+      lastRoadmap = null;
+      activeDetail = null;
+      currentTaskId = null;
+      activeBlockIndex = 0;
+      ghostController.clear();
+      blockTeachingController.clear();
+      diagnostics.clear();
+    }
+    const res = deleteProjectDir(ws, check.targetDir);
+    if (!res.ok) {
+      pushNotice({ level: "error", title: "Failed to delete project", detail: res.error });
+      return res;
+    }
+    pushNotice({
+      level: "success",
+      title: `Deleted project "${res.folderName}"`,
+      detail: res.wasCurrent ? "Returning to practice folder..." : "Removed from Practice Projects.",
+    });
+    if (res.wasCurrent && vscode.commands && vscode.commands.executeCommand) {
+      await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(res.practiceRoot), {
+        forceNewWindow: false,
+      });
+    }
+    return res;
   }
 
   async function switchProject() {
@@ -1490,6 +1535,7 @@ function createController(vscode, context, overrides = {}) {
     openRepo,
     switchProject,
     switchProjectDir,
+    deleteProject,
     selectTask,
     openTaskFile,
     openIsolatedTerminal,

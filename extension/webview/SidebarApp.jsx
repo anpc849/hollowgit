@@ -909,7 +909,20 @@ function SettingsView(props) {
                     <Text size="base" weight="medium">{p.folderName}</Text>
                     <Text size="sm" color="secondary">{p.repoLabel} · {p.passed}/{p.total} tasks</Text>
                   </div>
-                  {p.isCurrent ? <Badge variant="success" label="current" /> : <Text size="sm" color="secondary">open ↗</Text>}
+                  <div className="hg-row">
+                    {p.isCurrent ? <Badge variant="success" label="current" /> : <Text size="sm" color="secondary">open ↗</Text>}
+                    <span className="hg-danger-action">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        label="Delete"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onAction({ type: "deleteProjectDir", dir: p.dir });
+                        }}
+                      />
+                    </span>
+                  </div>
                 </div>
               ))}
             </VStack>

@@ -124,6 +124,49 @@ function discoverProjects(workspaceRoot) {
   return projects;
 }
 
+function validateProjectDeletion(workspaceRoot, targetDir) {
+  if (!workspaceRoot || !targetDir) {
+    return { ok: false, error: "Missing workspace or project folder path." };
+  }
+  const practiceRoot = resolvePracticeRoot(workspaceRoot);
+  if (!practiceRoot || !fs.existsSync(practiceRoot)) {
+    return { ok: false, error: "Practice root directory does not exist." };
+  }
+  const absTarget = path.resolve(targetDir);
+  if (!fs.existsSync(absTarget)) {
+    return { ok: false, error: "Project folder no longer exists." };
+  }
+  const realRoot = fs.realpathSync(practiceRoot);
+  const realTarget = fs.realpathSync(absTarget);
+  if (realTarget === realRoot || path.dirname(realTarget) !== realRoot) {
+    return { ok: false, error: "Refusing to delete a folder outside the HollowGit practice directory." };
+  }
+  if (!hasHollowGitSession(realTarget)) {
+    return { ok: false, error: "Refusing to delete a folder that is not a HollowGit practice session." };
+  }
+  const realWs = fs.existsSync(workspaceRoot) ? fs.realpathSync(workspaceRoot) : path.resolve(workspaceRoot);
+  return {
+    ok: true,
+    practiceRoot: realRoot,
+    targetDir: realTarget,
+    folderName: path.basename(realTarget),
+    wasCurrent: realWs === realTarget,
+  };
+}
+
+function deleteProjectDir(workspaceRoot, targetDir) {
+  const check = validateProjectDeletion(workspaceRoot, targetDir);
+  if (!check.ok) return check;
+  fs.rmSync(check.targetDir, { recursive: true, force: true });
+  return {
+    ok: true,
+    deletedDir: check.targetDir,
+    folderName: check.folderName,
+    practiceRoot: check.practiceRoot,
+    wasCurrent: check.wasCurrent,
+  };
+}
+
 module.exports = {
   sanitiseDirName,
   deriveProjectFolderName,
@@ -131,4 +174,6 @@ module.exports = {
   resolvePracticeRoot,
   resolveProjectTarget,
   discoverProjects,
+  validateProjectDeletion,
+  deleteProjectDir,
 };
