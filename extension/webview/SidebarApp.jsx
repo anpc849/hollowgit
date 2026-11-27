@@ -31,8 +31,8 @@ export const LLM_LANGUAGES = [
 ];
 
 export const LLM_PROVIDERS = [
-  { id: "auto", label: "Auto (API key / env, else offline)", defaultModel: "", defaultBaseUrl: "", needsKey: true },
   { id: "vscode-lm", label: "VS Code Built-in AI (Copilot / vscode.lm)", defaultModel: "auto (VS Code model)", defaultBaseUrl: "vscode.lm (built-in)", needsKey: false },
+  { id: "auto", label: "Auto (API key / env, else offline)", defaultModel: "", defaultBaseUrl: "", needsKey: true },
   { id: "ollama", label: "Ollama (Local, Free)", defaultModel: "qwen2.5-coder:7b", defaultBaseUrl: "http://127.0.0.1:11434/v1", needsKey: false },
   { id: "lmstudio", label: "LM Studio (Local, Free)", defaultModel: "local-model", defaultBaseUrl: "http://127.0.0.1:1234/v1", needsKey: false },
   { id: "openrouter", label: "OpenRouter (BYOK)", defaultModel: "google/gemini-2.5-flash", defaultBaseUrl: "https://openrouter.ai/api/v1", needsKey: true },
@@ -654,7 +654,7 @@ function SettingsView(props) {
     autoOpenNextTask = true,
     showTaskNotifications = true,
     languageLlm = "en",
-    llmProvider = "auto",
+    llmProvider = "vscode-lm",
     llmModel = "",
     llmBaseUrl = "",
     hasApiKey = false,

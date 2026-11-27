@@ -146,8 +146,8 @@
         "hollowgit.llmProvider": {
           "type": "string",
           "enum": [
-            "auto",
             "vscode-lm",
+            "auto",
             "ollama",
             "lmstudio",
             "openrouter",
@@ -157,8 +157,8 @@
             "off"
           ],
           "enumDescriptions": [
+            "VS Code Built-in AI (GitHub Copilot / vscode.lm — default, no API key required)",
             "Auto (use stored API key or environment variables, else deterministic offline)",
-            "VS Code Built-in AI (GitHub Copilot / vscode.lm — no API key required)",
             "Ollama (Local, Free — http://127.0.0.1:11434/v1, no API key required)",
             "LM Studio (Local, Free — http://127.0.0.1:1234/v1, no API key required)",
             "OpenRouter (BYOK)",
@@ -167,7 +167,7 @@
             "Custom OpenAI-compatible endpoint",
             "Off (100% deterministic offline mode)"
           ],
-          "default": "auto",
+          "default": "vscode-lm",
           "description": "LLM provider for optional multi-language architecture and task walkthroughs."
         },
         "hollowgit.llmModel": {

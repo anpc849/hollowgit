@@ -59,7 +59,7 @@ function createController(vscode, context, overrides = {}) {
   async function buildLlmEnv() {
     const conf = vscode.workspace.getConfiguration("hollowgit");
     const env = {};
-    const provider = (conf.get("llmProvider", "auto") || "auto").trim();
+    const provider = (conf.get("llmProvider", "vscode-lm") || "vscode-lm").trim();
     const model = (conf.get("llmModel", "") || "").trim();
     const baseUrl = (conf.get("llmBaseUrl", "") || "").trim();
     const apiKey = (await secrets.get(SECRET_API_KEY)) || "";
@@ -297,7 +297,7 @@ function createController(vscode, context, overrides = {}) {
       autoOpenNextTask: conf.get("autoOpenNextTask", true),
       showTaskNotifications: conf.get("showTaskNotifications", true),
       languageLlm: currentLanguageLlm(),
-      llmProvider: conf.get("llmProvider", "auto") || "auto",
+      llmProvider: conf.get("llmProvider", "vscode-lm") || "vscode-lm",
       llmModel: conf.get("llmModel", "") || "",
       llmBaseUrl: conf.get("llmBaseUrl", "") || "",
       hasApiKey,
@@ -327,8 +327,8 @@ function createController(vscode, context, overrides = {}) {
   }
 
   async function setLlmProvider(provider) {
-    const allowed = new Set(["auto", "vscode-lm", "ollama", "lmstudio", "openrouter", "openai", "gemini", "custom", "off"]);
-    const next = allowed.has(provider) ? provider : "auto";
+    const allowed = new Set(["vscode-lm", "auto", "ollama", "lmstudio", "openrouter", "openai", "gemini", "custom", "off"]);
+    const next = allowed.has(provider) ? provider : "vscode-lm";
     const conf = vscode.workspace.getConfiguration("hollowgit");
     if (typeof conf.update === "function") {
       await conf.update("llmProvider", next, true);
@@ -369,7 +369,7 @@ function createController(vscode, context, overrides = {}) {
 
   async function editLlmModel() {
     const conf = vscode.workspace.getConfiguration("hollowgit");
-    const provider = (conf.get("llmProvider", "auto") || "auto").trim();
+    const provider = (conf.get("llmProvider", "vscode-lm") || "vscode-lm").trim();
     const current = conf.get("llmModel", "") || "";
 
     if (provider === "vscode-lm" && vscode.window.showQuickPick) {

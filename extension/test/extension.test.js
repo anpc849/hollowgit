@@ -1036,7 +1036,8 @@ test("VS Code Built-in AI (vscode.lm) proxy authenticates, streams JSON, picks m
 
   const ctrl = createController(vscode, null, { preflightRunner: readyPreflight });
   try {
-    await ctrl.setLlmProvider("vscode-lm");
+    // Default provider is now VS Code Built-in AI ("vscode-lm") out of the box
+    assert.equal(ctrl.sidebarProvider.state.llmProvider, "vscode-lm");
     const env = await ctrl.buildLlmEnv();
     assert.equal(env.HOLLOWGIT_LLM_PROVIDER, "custom");
     assert.ok(env.HOLLOWGIT_LLM_BASE_URL.startsWith("http://127.0.0.1:"));
