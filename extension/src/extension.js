@@ -14,6 +14,7 @@ const {
 } = require("./projects");
 const { HollowGitSidebarProvider } = require("./sidebarView");
 const { validateSourceInput } = require("./urlValidator");
+const { VscodeLmProxy } = require("./vscodeLmBridge");
 const { ensureWorkspaceVscodeSettings } = require("./workspaceSettings");
 
 const SECRET_API_KEY = "hollowgit.llmApiKey";
@@ -33,8 +34,26 @@ function createController(vscode, context, overrides = {}) {
     delete: async (k) => { memorySecrets.delete(k); },
   };
 
+  const outputChannel = vscode.window.createOutputChannel
+    ? vscode.window.createOutputChannel("HollowGit")
+    : { appendLine() {}, show() {}, dispose() {} };
+  const lmProxy = overrides.lmProxy || new VscodeLmProxy(vscode, outputChannel);
+
   let hasApiKey = false;
+  let vscodeLmModels = [];
+  let lmWarnedMissing = false;
   let prefetchInFlight = null;
+
+  async function refreshVscodeLmModels() {
+    const models = await lmProxy.listModels();
+    vscodeLmModels = models.map((m) => ({
+      id: m.id || "",
+      name: m.name || m.id || "",
+      vendor: m.vendor || "",
+      family: m.family || "",
+    }));
+    return vscodeLmModels;
+  }
 
   async function buildLlmEnv() {
     const conf = vscode.workspace.getConfiguration("hollowgit");
@@ -44,6 +63,21 @@ function createController(vscode, context, overrides = {}) {
     const baseUrl = (conf.get("llmBaseUrl", "") || "").trim();
     const apiKey = (await secrets.get(SECRET_API_KEY)) || "";
     hasApiKey = Boolean(apiKey);
+
+    if (provider === "vscode-lm") {
+      const lmRes = await lmProxy.getBridgeEnv(model);
+      if (lmRes.ok) {
+        lmWarnedMissing = false;
+        return lmRes.env;
+      }
+      outputChannel.appendLine(`[HollowGit vscode.lm] ${lmRes.reason}`);
+      if (!lmWarnedMissing) {
+        lmWarnedMissing = true;
+        vscode.window.showWarningMessage(`HollowGit: ${lmRes.reason} Falling back to deterministic mode.`);
+      }
+      return { HOLLOWGIT_LLM_PROVIDER: "off" };
+    }
+
     if (provider && provider !== "auto") env.HOLLOWGIT_LLM_PROVIDER = provider;
     if (model) env.HOLLOWGIT_LLM_MODEL = model;
     if (baseUrl) env.HOLLOWGIT_LLM_BASE_URL = baseUrl;
@@ -80,9 +114,6 @@ function createController(vscode, context, overrides = {}) {
     roadmap: lastRoadmap,
     ghostMode: ghostController.getMode(),
   }));
-  const outputChannel = vscode.window.createOutputChannel
-    ? vscode.window.createOutputChannel("HollowGit")
-    : { appendLine() {}, show() {}, dispose() {} };
 
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusBar.command = "hollowgit.focusPanel";
@@ -171,6 +202,7 @@ function createController(vscode, context, overrides = {}) {
       llmModel: conf.get("llmModel", "") || "",
       llmBaseUrl: conf.get("llmBaseUrl", "") || "",
       hasApiKey,
+      vscodeLmModels,
       serverUrl: conf.get("serverUrl", "local") || "local",
       prefetching: Boolean(prefetchInFlight),
       settingsOpen,
@@ -183,6 +215,9 @@ function createController(vscode, context, overrides = {}) {
   async function toggleSettings(forceState) {
     settingsOpen = typeof forceState === "boolean" ? forceState : !settingsOpen;
     hasApiKey = Boolean(await secrets.get(SECRET_API_KEY));
+    if (settingsOpen) {
+      await refreshVscodeLmModels();
+    }
     if (settingsOpen && !lastPreflight) {
       await checkEnvironment(false);
     }
@@ -191,11 +226,15 @@ function createController(vscode, context, overrides = {}) {
   }
 
   async function setLlmProvider(provider) {
-    const allowed = new Set(["auto", "ollama", "lmstudio", "openrouter", "openai", "gemini", "custom", "off"]);
+    const allowed = new Set(["auto", "vscode-lm", "ollama", "lmstudio", "openrouter", "openai", "gemini", "custom", "off"]);
     const next = allowed.has(provider) ? provider : "auto";
     const conf = vscode.workspace.getConfiguration("hollowgit");
     if (typeof conf.update === "function") {
       await conf.update("llmProvider", next, true);
+    }
+    if (next === "vscode-lm") {
+      lmWarnedMissing = false;
+      await refreshVscodeLmModels();
     }
     syncSidebar();
     return next;
@@ -230,9 +269,44 @@ function createController(vscode, context, overrides = {}) {
   }
 
   async function editLlmModel() {
-    if (!vscode.window.showInputBox) return null;
     const conf = vscode.workspace.getConfiguration("hollowgit");
+    const provider = (conf.get("llmProvider", "auto") || "auto").trim();
     const current = conf.get("llmModel", "") || "";
+
+    if (provider === "vscode-lm" && vscode.window.showQuickPick) {
+      const models = await refreshVscodeLmModels();
+      if (!models.length) {
+        vscode.window.showWarningMessage(
+          "No VS Code language models detected. Install and sign in to GitHub Copilot (Free or Pro) or another VS Code LM extension.",
+        );
+        syncSidebar();
+        return null;
+      }
+      const picks = [
+        {
+          label: "Auto (best available VS Code model)",
+          description: current === "" ? "current" : "",
+          value: "",
+        },
+        ...models.map((m) => ({
+          label: m.name || m.id,
+          description: [m.vendor, m.family].filter(Boolean).join(" · "),
+          detail: m.id,
+          value: m.id,
+        })),
+      ];
+      const picked = await vscode.window.showQuickPick(picks, {
+        placeHolder: "Select a VS Code built-in AI model for HollowGit teaching walkthroughs",
+      });
+      if (!picked) return null;
+      if (typeof conf.update === "function") {
+        await conf.update("llmModel", picked.value, true);
+      }
+      syncSidebar();
+      return picked.value;
+    }
+
+    if (!vscode.window.showInputBox) return null;
     const entered = await vscode.window.showInputBox({
       prompt: "Enter model name (leave blank to use the selected provider's default model)",
       value: current,
@@ -1179,6 +1253,7 @@ function createController(vscode, context, overrides = {}) {
     codeLensProvider,
     diagnostics,
     outputChannel,
+    lmProxy,
     statusBar,
     ghostStatusBar,
     checkEnvironment,
@@ -1227,6 +1302,7 @@ function activate(context) {
     ctrl.ghostController,
     ctrl.diagnostics,
     ctrl.outputChannel,
+    ctrl.lmProxy,
     vscode.window.registerWebviewViewProvider("hollowgit.panel", ctrl.sidebarProvider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),

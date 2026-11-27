@@ -17,6 +17,7 @@ const {
 } = require("../src/projects");
 const { LLM_LANGUAGES, LLM_PROVIDERS, renderSidebarHtml } = require("../src/sidebarView");
 const { isLocalServerUrl, probeServer } = require("../src/preflight");
+const { VscodeLmProxy, pickBestModel } = require("../src/vscodeLmBridge");
 const { ensureWorkspaceVscodeSettings } = require("../src/workspaceSettings");
 
 function makeMockVscode({ isTrusted = true, modalChoice = "Approve & Run Tests", ghostTextMode = "inline" } = {}) {
@@ -934,4 +935,126 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
   assert.equal(enrichCalls.length, 1);
 
   ctrl.ghostController.dispose();
+});
+
+test("VS Code Built-in AI (vscode.lm) proxy authenticates, streams JSON, picks models, and degrades cleanly", async () => {
+  const receivedPrompts = [];
+  const mockModels = [
+    {
+      id: "copilot-gpt-4o",
+      name: "GPT-4o",
+      vendor: "copilot",
+      family: "gpt-4o",
+      async sendRequest(messages) {
+        receivedPrompts.push(messages);
+        return {
+          text: (async function* () {
+            yield '{"tasks":[';
+            yield '{"id":"t_1","title":"Build app.py"}]}';
+          })(),
+        };
+      },
+    },
+    {
+      id: "copilot-claude-sonnet",
+      name: "Claude Sonnet",
+      vendor: "copilot",
+      family: "claude-sonnet",
+      async sendRequest() {
+        return {
+          text: (async function* () {
+            yield '{"ok":true}';
+          })(),
+        };
+      },
+    },
+  ];
+
+  // 1. Model selection prefers exact id/family or preferred default
+  assert.equal(pickBestModel(mockModels, "").id, "copilot-gpt-4o");
+  assert.equal(pickBestModel(mockModels, "copilot-claude-sonnet").id, "copilot-claude-sonnet");
+  assert.equal(pickBestModel([], ""), null);
+
+  // 2. End-to-end loopback proxy: rejects bad auth (401), streams valid OpenAI JSON on valid Bearer token
+  const vscode = makeMockVscode();
+  vscode.LanguageModelChatMessage = {
+    User: (content) => ({ role: "user", content }),
+    Assistant: (content) => ({ role: "assistant", content }),
+  };
+  vscode.CancellationTokenSource = class {
+    constructor() { this.token = { isCancellationRequested: false }; }
+    cancel() { this.token.isCancellationRequested = true; }
+    dispose() {}
+  };
+  vscode.lm = {
+    async selectChatModels() { return mockModels; },
+  };
+  vscode.window.showQuickPick = async (items) => items.find((i) => i.value === "copilot-claude-sonnet");
+
+  const ctrl = createController(vscode, null, { preflightRunner: readyPreflight });
+  try {
+    await ctrl.setLlmProvider("vscode-lm");
+    const env = await ctrl.buildLlmEnv();
+    assert.equal(env.HOLLOWGIT_LLM_PROVIDER, "custom");
+    assert.ok(env.HOLLOWGIT_LLM_BASE_URL.startsWith("http://127.0.0.1:"));
+    assert.ok(env.HOLLOWGIT_LLM_API_KEY.length >= 32);
+    assert.equal(env.HOLLOWGIT_LLM_MODEL, "copilot-gpt-4o");
+
+    // Wrong token -> 401
+    const unauth = await fetch(`${env.HOLLOWGIT_LLM_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer wrong" },
+      body: JSON.stringify({ model: "copilot-gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // Valid token -> streams fragments into OpenAI-compatible response
+    const okResp = await fetch(`${env.HOLLOWGIT_LLM_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${env.HOLLOWGIT_LLM_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: "copilot-gpt-4o",
+        messages: [
+          { role: "system", content: "Return JSON only." },
+          { role: "user", content: '{"tasks":[{"id":"t_1"}]}' },
+        ],
+      }),
+    });
+    assert.equal(okResp.status, 200);
+    const data = await okResp.json();
+    assert.equal(data.model, "copilot-gpt-4o");
+    assert.equal(data.choices[0].message.content, '{"tasks":[{"id":"t_1","title":"Build app.py"}]}');
+    assert.equal(receivedPrompts.length, 1);
+    assert.equal(receivedPrompts[0].length, 2);
+
+    // QuickPick lets user pick a specific VS Code model
+    const chosen = await ctrl.editLlmModel();
+    assert.equal(chosen, "copilot-claude-sonnet");
+
+    // Settings UI renders VS Code Built-in AI cleanly
+    assert.ok(LLM_PROVIDERS.some((p) => p.id === "vscode-lm"));
+    const html = renderSidebarHtml({
+      settingsOpen: true,
+      llmProvider: "vscode-lm",
+      vscodeLmModels: mockModels,
+      serverUrl: "local",
+    });
+    assert.ok(html.includes("VS Code Built-in AI (Copilot / vscode.lm)"));
+    assert.ok(html.includes("2 model(s) ready"));
+    assert.ok(html.includes("Choose VS Code Model"));
+
+    // Graceful degradation when no VS Code LM models are available
+    const emptyVscode = makeMockVscode();
+    emptyVscode.lm = { async selectChatModels() { return []; } };
+    const emptyProxy = new VscodeLmProxy(emptyVscode);
+    const emptyEnv = await emptyProxy.getBridgeEnv("");
+    assert.equal(emptyEnv.ok, false);
+    emptyProxy.dispose();
+  } finally {
+    ctrl.lmProxy.dispose();
+    ctrl.ghostController.dispose();
+  }
 });

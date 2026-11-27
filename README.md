@@ -25,7 +25,7 @@ Because HollowGit learns from public open-source repositories built by the globa
 - **Automatic Per-Repo Environment Isolation**: Detects required Python versions (`.python-version`, `pyproject.toml`, `README.md`, etc.), creates an isolated `.hollowgit/venv` per practice project, configures VS Code's Python interpreter, and isolates Copilot while you are actively learning.
 - **Consent-Gated Local Milestones**: Runs the target repository's real test suite locally inside your learner workspace only after explicit Workspace Trust and modal user approval.
 - **Graduated Free-Edit Mode**: Upon reaching 100% completion, HollowGit automatically pauses strict AST regression checks and restores your normal editor settings so you can freely refactor and extend your finished project.
-- **Optional Multi-Language Rolling LLM Teaching (Local LLM & BYOK)**: Runs 100% offline in deterministic mode with zero API calls, or enriches phases and task walkthroughs in 10 languages (`en`, `vi`, `zh`, `ja`, `ko`, `es`, `fr`, `de`, `pt`, `hi`) in fast **10-task rolling windows** (concurrent initial window + background prefetch) using **Ollama / LM Studio** (100% free local models) or your own API key (**OpenRouter**, **OpenAI**, **Google Gemini**, or any OpenAI-compatible endpoint).
+- **Optional Multi-Language Rolling LLM Teaching (VS Code Built-in AI, Local LLM & BYOK)**: Runs 100% offline in deterministic mode with zero API calls, or enriches phases and task walkthroughs in 10 languages (`en`, `vi`, `zh`, `ja`, `ko`, `es`, `fr`, `de`, `pt`, `hi`) in fast **10-task rolling windows** (concurrent initial window + background prefetch) using **VS Code Built-in AI (`vscode.lm` — e.g. GitHub Copilot Free/Pro)**, **Ollama / LM Studio** (100% free local models), or your own API key (**OpenRouter**, **OpenAI**, **Google Gemini**, or any OpenAI-compatible endpoint).
 
 ---
 
@@ -70,7 +70,7 @@ code --install-extension extension/hollowgit-0.1.0.vsix --force
 
 1. In VS Code Settings, set `hollowgit.pythonPath` to your virtualenv's Python binary (e.g. `<path-to-hollowgit>/.venv/bin/python`).
 2. Click the **HollowGit** book icon in the Activity Bar (or run **`HollowGit: Open Repository`** from the Command Palette) and paste a public GitHub repository URL (or `sample:good` for an offline demo). By default, HollowGit runs **in-process (`hollowgit.serverUrl = "local"`)** with no background server required.
-3. *(Optional — AI teaching walkthroughs)* Click the gear icon (**Settings**) in the HollowGit sidebar to select **Ollama / LM Studio** (100% free local models, no API key needed) or enter a BYOK API key (**OpenRouter**, **OpenAI**, **Google Gemini**, **Custom** — stored securely in VS Code `SecretStorage`, never in workspace files).
+3. *(Optional — AI teaching walkthroughs)* Click the gear icon (**Settings**) in the HollowGit sidebar to select **VS Code Built-in AI (`vscode.lm` / GitHub Copilot Free or Pro)**, **Ollama / LM Studio** (100% free local models, no API key needed), or enter a BYOK API key (**OpenRouter**, **OpenAI**, **Google Gemini**, **Custom** — stored securely in VS Code `SecretStorage`, never in workspace files).
 
 ### 3. CLI Usage (Optional Terminal Workflow & Self-Hosted Server)
 

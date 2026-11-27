@@ -6,7 +6,7 @@
   "license": "AGPL-3.0-only",
   "publisher": "hollowgit",
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.90.0"
   },
   "extensionKind": [
     "workspace"
@@ -147,6 +147,7 @@
           "type": "string",
           "enum": [
             "auto",
+            "vscode-lm",
             "ollama",
             "lmstudio",
             "openrouter",
@@ -157,6 +158,7 @@
           ],
           "enumDescriptions": [
             "Auto (use stored API key or environment variables, else deterministic offline)",
+            "VS Code Built-in AI (GitHub Copilot / vscode.lm — no API key required)",
             "Ollama (Local, Free — http://127.0.0.1:11434/v1, no API key required)",
             "LM Studio (Local, Free — http://127.0.0.1:1234/v1, no API key required)",
             "OpenRouter (BYOK)",

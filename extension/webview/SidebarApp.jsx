@@ -32,6 +32,7 @@ export const LLM_LANGUAGES = [
 
 export const LLM_PROVIDERS = [
   { id: "auto", label: "Auto (API key / env, else offline)", defaultModel: "", defaultBaseUrl: "", needsKey: true },
+  { id: "vscode-lm", label: "VS Code Built-in AI (Copilot / vscode.lm)", defaultModel: "auto (VS Code model)", defaultBaseUrl: "vscode.lm (built-in)", needsKey: false },
   { id: "ollama", label: "Ollama (Local, Free)", defaultModel: "qwen2.5-coder:7b", defaultBaseUrl: "http://127.0.0.1:11434/v1", needsKey: false },
   { id: "lmstudio", label: "LM Studio (Local, Free)", defaultModel: "local-model", defaultBaseUrl: "http://127.0.0.1:1234/v1", needsKey: false },
   { id: "openrouter", label: "OpenRouter (BYOK)", defaultModel: "google/gemini-2.5-flash", defaultBaseUrl: "https://openrouter.ai/api/v1", needsKey: true },
@@ -543,6 +544,7 @@ function SettingsView(props) {
     llmModel = "",
     llmBaseUrl = "",
     hasApiKey = false,
+    vscodeLmModels = [],
     serverUrl = "local",
     onAction,
   } = props;
@@ -553,15 +555,20 @@ function SettingsView(props) {
     : null;
 
   const activeProviderMeta = LLM_PROVIDERS.find((p) => p.id === llmProvider) || LLM_PROVIDERS[0];
+  const isVscodeLm = llmProvider === "vscode-lm";
   const effectiveModel = llmModel || activeProviderMeta.defaultModel || "provider default";
   const effectiveBaseUrl = llmBaseUrl || activeProviderMeta.defaultBaseUrl || "default";
   const isLocalMode = !serverUrl || ["local", "direct", "in-process"].includes(String(serverUrl).trim().toLowerCase());
 
   const keyBadgeProps = llmProvider === "off"
     ? { variant: "neutral", label: "disabled" }
-    : (!activeProviderMeta.needsKey
-      ? { variant: "success", label: hasApiKey ? "optional (set)" : "no key needed" }
-      : { variant: hasApiKey ? "success" : "warning", label: hasApiKey ? "stored in SecretStorage" : "not set (uses env or offline)" });
+    : (isVscodeLm
+      ? (vscodeLmModels.length > 0
+        ? { variant: "success", label: `${vscodeLmModels.length} model(s) ready` }
+        : { variant: "warning", label: "no VS Code LM detected" })
+      : (!activeProviderMeta.needsKey
+        ? { variant: "success", label: hasApiKey ? "optional (set)" : "no key needed" }
+        : { variant: hasApiKey ? "success" : "warning", label: hasApiKey ? "stored in SecretStorage" : "not set (uses env or offline)" }));
 
   const ghostLineChoices = [1, 3, 6, 10, 15, 20];
   if (!ghostLineChoices.includes(Number(ghostLines))) {
@@ -592,20 +599,33 @@ function SettingsView(props) {
 
           <div className="hg-subcard">
             <div className="hg-row-between">
-              <Text size="base" weight="semibold">API Key</Text>
+              <Text size="base" weight="semibold">{isVscodeLm ? "VS Code Language Model" : "API Key"}</Text>
               <Badge variant={keyBadgeProps.variant} label={keyBadgeProps.label} />
             </div>
-            <Text size="sm" color="secondary">
-              Model: <Code>{effectiveModel}</Code> · Endpoint: <Code>{effectiveBaseUrl}</Code>
-            </Text>
-            <div className="hg-wrap">
-              <Button variant="secondary" size="sm" label={hasApiKey ? "Update API Key" : "Set API Key"} onClick={() => onAction({ type: "setLlmApiKey" })} />
-              {hasApiKey ? (
-                <Button variant="ghost" size="sm" label="Clear Key" onClick={() => onAction({ type: "clearLlmApiKey" })} />
-              ) : null}
-              <Button variant="secondary" size="sm" label="Model" onClick={() => onAction({ type: "editLlmModel" })} />
-              <Button variant="secondary" size="sm" label="Base URL" onClick={() => onAction({ type: "editLlmBaseUrl" })} />
-            </div>
+            {isVscodeLm ? (
+              <>
+                <Text size="sm" color="secondary">
+                  Model: <Code>{effectiveModel}</Code> · Uses VS Code&apos;s built-in <Code>vscode.lm</Code> API (e.g. GitHub Copilot Free/Pro) — no separate API key needed.
+                </Text>
+                <div className="hg-wrap">
+                  <Button variant="secondary" size="sm" label="Choose VS Code Model" onClick={() => onAction({ type: "editLlmModel" })} />
+                </div>
+              </>
+            ) : (
+              <>
+                <Text size="sm" color="secondary">
+                  Model: <Code>{effectiveModel}</Code> · Endpoint: <Code>{effectiveBaseUrl}</Code>
+                </Text>
+                <div className="hg-wrap">
+                  <Button variant="secondary" size="sm" label={hasApiKey ? "Update API Key" : "Set API Key"} onClick={() => onAction({ type: "setLlmApiKey" })} />
+                  {hasApiKey ? (
+                    <Button variant="ghost" size="sm" label="Clear Key" onClick={() => onAction({ type: "clearLlmApiKey" })} />
+                  ) : null}
+                  <Button variant="secondary" size="sm" label="Model" onClick={() => onAction({ type: "editLlmModel" })} />
+                  <Button variant="secondary" size="sm" label="Base URL" onClick={() => onAction({ type: "editLlmBaseUrl" })} />
+                </div>
+              </>
+            )}
           </div>
 
           <div className="hg-subcard">
