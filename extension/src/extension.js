@@ -243,6 +243,7 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "editServerUrl") await editServerUrl();
       else if (msg.type === "setGhostTextMode") await setGhostTextMode(msg.value);
       else if (msg.type === "setGhostTextLines") await setGhostTextLines(msg.value);
+      else if (msg.type === "setGhostTabBehavior") await setGhostTabBehavior(msg.value);
       else if (msg.type === "setBlockTeachingMode") await setBlockTeachingMode(msg.value);
       else if (msg.type === "jumpToBlock") await jumpToBlock(msg);
       else if (msg.type === "dismissNotice") dismissNotice(msg.id);
@@ -286,6 +287,15 @@ function createController(vscode, context, overrides = {}) {
       : `HollowGit: ${p.passed}/${p.total} (${p.percent}%)`;
   }
 
+  function syncCustomTabContext(editor) {
+    if (!vscode.commands || typeof vscode.commands.executeCommand !== "function") return;
+    const ed = editor !== undefined ? editor : (vscode.window && vscode.window.activeTextEditor);
+    const active = !isGraduated() && ghostController.isCustomTabActiveForEditor(ed);
+    Promise.resolve(
+      vscode.commands.executeCommand("setContext", "hollowgit.customTabActive", active),
+    ).catch(() => {});
+  }
+
   function syncSidebar(extra = {}) {
     const conf = vscode.workspace.getConfiguration("hollowgit");
     sidebarProvider.update({
@@ -296,6 +306,7 @@ function createController(vscode, context, overrides = {}) {
       projects: discoverProjects(workspaceRoot()),
       ghostMode: ghostController.getMode(),
       ghostLines: ghostController.getMaxLines(),
+      ghostTabBehavior: ghostController.getTabBehavior(),
       blockTeachingMode: blockTeachingController.getMode(),
       autoOpenNextTask: conf.get("autoOpenNextTask", true),
       showTaskNotifications: conf.get("showTaskNotifications", true),
@@ -314,6 +325,7 @@ function createController(vscode, context, overrides = {}) {
     });
     updateStatusBars();
     codeLensProvider.refresh();
+    syncCustomTabContext();
   }
 
   async function toggleSettings(forceState) {
@@ -553,6 +565,27 @@ function createController(vscode, context, overrides = {}) {
     }
     syncSidebar();
     return parsed;
+  }
+
+  async function setGhostTabBehavior(val) {
+    const allowed = new Set(["word", "indent", "line", "block"]);
+    const next = allowed.has(val) ? val : "word";
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    if (typeof conf.update === "function") {
+      await conf.update("ghostTabBehavior", next, true);
+    }
+    syncSidebar();
+    return next;
+  }
+
+  async function handleSmartTab(editor) {
+    if (isGraduated()) {
+      if (vscode.commands && typeof vscode.commands.executeCommand === "function") {
+        await vscode.commands.executeCommand("tab");
+      }
+      return { action: "nativeTab" };
+    }
+    return ghostController.handleSmartTab(editor);
   }
 
   async function setBlockTeachingMode(mode) {
@@ -1192,6 +1225,7 @@ function createController(vscode, context, overrides = {}) {
     ghostController.refreshDecorations(editor);
     ghostController.scheduleInlineTrigger(editor, 120, { force: true });
     blockTeachingController.refresh(editor);
+    syncCustomTabContext(editor);
   }
 
   async function toggleGhostText() {
@@ -1525,6 +1559,8 @@ function createController(vscode, context, overrides = {}) {
     maybePrefetchNextWindow,
     setGhostTextMode,
     setGhostTextLines,
+    setGhostTabBehavior,
+    handleSmartTab,
     setBlockTeachingMode,
     jumpToBlock,
     setAutoOpenNextTask,
@@ -1582,6 +1618,7 @@ function activate(context) {
     vscode.commands.registerCommand("hollowgit.checkCurrentTask", () => ctrl.checkCurrentTask()),
     vscode.commands.registerCommand("hollowgit.runMilestone", (tid) => ctrl.runMilestone(tid)),
     vscode.commands.registerCommand("hollowgit.materializeProvisioning", () => ctrl.materializeProvisioning()),
+    vscode.commands.registerCommand("hollowgit.smartTab", () => ctrl.handleSmartTab()),
     vscode.workspace.onDidSaveTextDocument((doc) => ctrl.handleDocumentSaved(doc)),
     vscode.window.onDidChangeActiveTextEditor((ed) => ctrl.handleActiveEditorChanged(ed)),
     vscode.window.onDidChangeTextEditorSelection((ev) => {
@@ -1604,6 +1641,15 @@ function activate(context) {
             || ev.affectsConfiguration("hollowgit.blockTeachingMode")
           ) {
             ctrl.blockTeachingController.refresh(vscode.window.activeTextEditor);
+          }
+          if (
+            ev.affectsConfiguration("hollowgit.ghostTabBehavior")
+            || ev.affectsConfiguration("hollowgit.ghostTextMode")
+          ) {
+            ctrl.sidebarProvider.update({
+              ghostMode: ctrl.ghostController.getMode(),
+              ghostTabBehavior: ctrl.ghostController.getTabBehavior(),
+            });
           }
         })]
       : []),

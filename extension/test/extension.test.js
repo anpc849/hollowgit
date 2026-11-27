@@ -7,7 +7,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { validateGitHubUrl, validateSourceInput } = require("../src/urlValidator");
 const { createController } = require("../src/extension");
-const { computeGhostSuggestion, formatCompactHint } = require("../src/ghostText");
+const { computeGhostSuggestion, computeSmartTabAction, formatCompactHint } = require("../src/ghostText");
 const { extractTeachingBlocks, resolveActiveBlock, formatInlinePill } = require("../src/blockTeaching");
 const { parseErrorLine } = require("../src/editorUX");
 const {
@@ -597,6 +597,7 @@ test("Workspace settings isolate Python interpreter + Copilot, and empty file sh
     assert.ok(saved["python-envs.workspaceSearchPaths"].includes(".hollowgit/venv"));
     assert.deepEqual(saved["github.copilot.enable"], { "*": false });
     assert.equal(saved["github.copilot.editor.enableAutoCompletions"], false);
+    assert.equal(saved["github.copilot.nextEditSuggestions.enabled"], false);
 
     // Controller activates both ms-python.vscode-python-envs and ms-python.python on refreshRoadmap
     const activatedPyPaths = [];
@@ -870,6 +871,7 @@ test("Graduated / Free-Edit Mode pauses AST checks, clears Ghost/CodeLens, and r
     ensureWorkspaceVscodeSettings(ws, { kind: "python", ready: true, python_bin: fakePy }, { graduated: true });
     cfg = JSON.parse(fs.readFileSync(path.join(ws, ".vscode", "settings.json"), "utf8"));
     assert.equal("github.copilot.enable" in cfg, false);
+    assert.equal("github.copilot.nextEditSuggestions.enabled" in cfg, false);
     assert.equal(cfg["python.defaultInterpreterPath"], "${workspaceFolder}/.hollowgit/venv/bin/python");
 
     const gradRoadmap = {
@@ -1424,5 +1426,143 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
     }
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("Smart Ghost Tab aligns leading indentation first and completes by word/indent/line/block without dumping blocks", async () => {
+  const target = [
+    "def roll():",
+    "    for i in range(3):",
+    "        print(i)",
+  ].join("\n");
+
+  // 1. Pure decision tests: in leading whitespace before target indent -> insertIndent ONLY (zero code filled!)
+  assert.deepEqual(
+    computeSmartTabAction(["def roll():", "    for i in range(3):", ""], 2, 0, target, "word"),
+    { action: "insertIndent", text: "        " },
+  );
+  assert.deepEqual(
+    computeSmartTabAction(["def roll():", "    for i in range(3):", "    "], 2, 4, target, "indent"),
+    { action: "insertIndent", text: "    " },
+  );
+  // Once aligned to target indent: word -> acceptWord, line -> acceptLine, indent -> nativeTab, block -> commit
+  assert.deepEqual(
+    computeSmartTabAction(["def roll():", "    for i in range(3):", "        "], 2, 8, target, "word"),
+    { action: "acceptWord" },
+  );
+  assert.deepEqual(
+    computeSmartTabAction(["def roll():", "    for i in range(3):", "        "], 2, 8, target, "indent"),
+    { action: "nativeTab" },
+  );
+  assert.deepEqual(
+    computeSmartTabAction(["def roll():", "    for i in range(3):", "        pri"], 2, 11, target, "line"),
+    { action: "acceptLine" },
+  );
+  assert.deepEqual(
+    computeSmartTabAction(["def roll():", "    for i in range(3):", ""], 2, 0, target, "block"),
+    { action: "commit" },
+  );
+
+  // 2. Controller integration: context key, edit indentation insertion, and command dispatch
+  const executed = [];
+  const inserted = [];
+  const vscode = makeMockVscode();
+  vscode.commands.executeCommand = async (cmd, ...args) => {
+    executed.push([cmd, ...args]);
+  };
+  const targetFile = "/tmp/learner-ws/dice.py";
+  const editor = {
+    document: makeMockDocument(targetFile, ["def roll():", "    for i in range(3):", ""]),
+    selection: { active: new vscode.Position(2, 0) },
+    setDecorations() {},
+    async edit(cb) {
+      cb({ insert: (pos, text) => inserted.push({ line: pos.line, char: pos.character, text }) });
+      return true;
+    },
+  };
+  vscode.window.activeTextEditor = editor;
+
+  const ctrl = createController(vscode, null, {
+    preflightRunner: readyPreflight,
+    bridge: {
+      async getRoadmap() {
+        return {
+          ok: true,
+          roadmap: {
+            repo: { owner: "acme", name: "dice", head_sha: "abc1234" },
+            history_trust: "verified",
+            teaching_status: "deterministic",
+            session: { repo_env: { kind: "none", ready: true } },
+            phases: [{ id: "p0", order: 1, name: "Core", summary: "" }],
+            tasks: [{ id: "t_1", order: 1, title: "Write dice.py", path: "dice.py", start_line: 1, end_line: 3, status: "unlocked", tier: "standard", phase: { id: "p0", name: "Core" } }],
+            provisioning: [],
+            progress: { passed: 0, total: 1, percent: 0, active_task_id: "t_1", complete: false },
+          },
+        };
+      },
+      async getTaskDetail() {
+        return {
+          ok: true,
+          detail: {
+            task: {
+              id: "t_1", order: 1, title: "Write dice.py",
+              phase: { id: "p0", name: "Core" },
+              target: { files: [{ path: "dice.py", mode: "create", source_ref: { start_line: 1, end_line: 3 } }] },
+              teaching: { goal: "", why_here: "", history_note: "" },
+              pass: { tier: "standard", checks: [] },
+            },
+            status: "unlocked",
+            expected_prefix: target + "\n",
+            directives: [],
+            last_checks: [],
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    await ctrl.refreshRoadmap();
+    assert.equal(ctrl.sidebarProvider.state.ghostTabBehavior, "word");
+    assert.ok(executed.some((c) => c[0] === "setContext" && c[1] === "hollowgit.customTabActive" && c[2] === true));
+
+    // Tab on blank indented line inserts ONLY the 8 leading spaces (never dumps code!)
+    const r1 = await ctrl.handleSmartTab(editor);
+    assert.equal(r1.action, "insertIndent");
+    assert.deepEqual(inserted, [{ line: 2, char: 0, text: "        " }]);
+
+    // After indent is present, Tab in default "word" mode invokes acceptNextWord
+    editor.document = makeMockDocument(targetFile, ["def roll():", "    for i in range(3):", "        pri"]);
+    editor.selection = { active: new vscode.Position(2, 11) };
+    const r2 = await ctrl.handleSmartTab(editor);
+    assert.equal(r2.action, "acceptWord");
+    assert.ok(executed.some((c) => c[0] === "editor.action.inlineSuggest.acceptNextWord"));
+
+    // Switching to "line" invokes acceptNextLine
+    await ctrl.setGhostTabBehavior("line");
+    const r3 = await ctrl.handleSmartTab(editor);
+    assert.equal(r3.action, "acceptLine");
+    assert.ok(executed.some((c) => c[0] === "editor.action.inlineSuggest.acceptNextLine"));
+
+    // Switching to "indent" invokes native "tab" (never auto-fills code)
+    await ctrl.setGhostTabBehavior("indent");
+    const r4 = await ctrl.handleSmartTab(editor);
+    assert.equal(r4.action, "nativeTab");
+    assert.ok(executed.some((c) => c[0] === "tab"));
+
+    // Switching to "block" turns customTabActive OFF so native VS Code Tab handles full commit
+    executed.length = 0;
+    await ctrl.setGhostTabBehavior("block");
+    assert.ok(executed.some((c) => c[0] === "setContext" && c[1] === "hollowgit.customTabActive" && c[2] === false));
+
+    // Astryx Settings renders Ghost Tab Behavior selector
+    const settingsHtml = renderSidebarHtml({ settingsOpen: true, ghostTabBehavior: "word" });
+    assert.ok(settingsHtml.includes("Ghost Tab Behavior"));
+    assert.ok(settingsHtml.includes("completes one word at a time"));
+  } finally {
+    ctrl.clearNoticeTimers();
+    ctrl.blockTeachingController.dispose();
+    ctrl.ghostController.dispose();
+    ctrl.lmProxy.dispose();
   }
 });

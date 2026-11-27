@@ -64,9 +64,11 @@ function ensureWorkspaceVscodeSettings(workspaceDir, repoEnv = null, { graduated
   if (graduated) {
     delete next["github.copilot.enable"];
     delete next["github.copilot.editor.enableAutoCompletions"];
+    delete next["github.copilot.nextEditSuggestions.enabled"];
   } else {
     next["github.copilot.enable"] = { "*": false };
     next["github.copilot.editor.enableAutoCompletions"] = false;
+    next["github.copilot.nextEditSuggestions.enabled"] = false;
   }
 
   const beforeJson = JSON.stringify(existing, null, 2);

@@ -190,6 +190,50 @@ function computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix,
   };
 }
 
+/**
+ * Decide what pressing Tab should do when HollowGit inline ghost text is visible.
+ *
+ * - In leading whitespace (before reaching the target line's indent), Tab jumps smoothly
+ *   to the exact target indentation column without auto-filling any code.
+ * - Otherwise dispatches according to `tabBehavior`:
+ *   "word"   -> acceptNextWord (default: smooth token-by-token typing, never dumps a whole block)
+ *   "indent" -> nativeTab (100% manual typing; ghost code is visual guide only)
+ *   "line"   -> acceptNextLine (accept remainder of current line only)
+ *   "block"  -> commit (accept entire multi-line preview)
+ */
+function computeSmartTabAction(docLines, cursorLine, cursorCol, expectedPrefix, tabBehavior = "word") {
+  const behavior = ["word", "indent", "line", "block"].includes(tabBehavior) ? tabBehavior : "word";
+  if (behavior === "block") {
+    return { action: "commit" };
+  }
+  const safeLine = Math.max(0, Math.min(cursorLine, Math.max(0, docLines.length - 1)));
+  const lineText = docLines[safeLine] || "";
+  const beforeCursor = lineText.slice(0, cursorCol);
+  const isInLeadingWhitespace = beforeCursor.trim() === "";
+
+  if (isInLeadingWhitespace) {
+    const suggestion = computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix, 1);
+    if (suggestion && suggestion.kind === "inline" && suggestion.targetLine) {
+      const indentMatch = suggestion.targetLine.match(/^([ \t]+)/);
+      const targetIndent = indentMatch ? indentMatch[1] : "";
+      if (targetIndent && beforeCursor.length < targetIndent.length && targetIndent.startsWith(beforeCursor)) {
+        return { action: "insertIndent", text: targetIndent.slice(beforeCursor.length) };
+      }
+    }
+    if (behavior === "indent") {
+      return { action: "nativeTab" };
+    }
+  }
+
+  if (behavior === "indent") {
+    return { action: "nativeTab" };
+  }
+  if (behavior === "line") {
+    return { action: "acceptLine" };
+  }
+  return { action: "acceptWord" };
+}
+
 class GhostTextController {
   constructor(vscode, getWorkspaceRoot) {
     this.vscode = vscode;
@@ -227,6 +271,68 @@ class GhostTextController {
   getMaxLines() {
     const cfg = this.vscode.workspace.getConfiguration("hollowgit");
     return cfg.get("ghostTextLines", 6);
+  }
+
+  getTabBehavior() {
+    const cfg = this.vscode.workspace.getConfiguration("hollowgit");
+    const val = cfg.get("ghostTabBehavior", "word");
+    return ["word", "indent", "line", "block"].includes(val) ? val : "word";
+  }
+
+  isCustomTabActiveForEditor(editor) {
+    if (!editor || !editor.document) return false;
+    if (this.getMode() !== "inline") return false;
+    if (this.getTabBehavior() === "block") return false;
+    const target = this._targetForDocument(editor.document);
+    return Boolean(target && target.status !== "passed");
+  }
+
+  async handleSmartTab(editor) {
+    const ed = editor || (this.vscode.window && this.vscode.window.activeTextEditor);
+    const exec = this.vscode.commands && typeof this.vscode.commands.executeCommand === "function"
+      ? (cmd) => this.vscode.commands.executeCommand(cmd)
+      : async () => {};
+
+    if (!ed || !ed.document) {
+      await exec("tab");
+      return { action: "nativeTab" };
+    }
+    const target = this._targetForDocument(ed.document);
+    if (!target || target.status === "passed" || this.getMode() !== "inline") {
+      await exec("tab");
+      return { action: "nativeTab" };
+    }
+
+    const pos = ed.selection ? ed.selection.active : new this.vscode.Position(0, 0);
+    const plan = computeSmartTabAction(
+      this._docLines(ed.document),
+      pos.line,
+      pos.character,
+      target.expectedPrefix,
+      this.getTabBehavior(),
+    );
+
+    if (plan.action === "insertIndent" && plan.text && typeof ed.edit === "function") {
+      await ed.edit((eb) => {
+        eb.insert(pos, plan.text);
+      });
+      this.scheduleInlineTrigger(ed, 40, { force: true });
+      return plan;
+    }
+    if (plan.action === "acceptWord") {
+      await exec("editor.action.inlineSuggest.acceptNextWord");
+      return plan;
+    }
+    if (plan.action === "acceptLine") {
+      await exec("editor.action.inlineSuggest.acceptNextLine");
+      return plan;
+    }
+    if (plan.action === "commit") {
+      await exec("editor.action.inlineSuggest.commit");
+      return plan;
+    }
+    await exec("tab");
+    return plan;
   }
 
   setTaskTarget(detail) {
@@ -448,4 +554,4 @@ class GhostTextController {
   }
 }
 
-module.exports = { computeGhostSuggestion, formatCompactHint, GhostTextController };
+module.exports = { computeGhostSuggestion, computeSmartTabAction, formatCompactHint, GhostTextController };

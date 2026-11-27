@@ -109,6 +109,17 @@
       {
         "command": "hollowgit.materializeProvisioning",
         "title": "HollowGit: Materialize Non-Authorable Files"
+      },
+      {
+        "command": "hollowgit.smartTab",
+        "title": "HollowGit: Smart Ghost Tab"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "hollowgit.smartTab",
+        "key": "tab",
+        "when": "editorTextFocus && inlineSuggestionVisible && !editorTabMovesFocus && !suggestWidgetVisible && !inSnippetMode && hollowgit.customTabActive"
       }
     ],
     "menus": {
@@ -255,6 +266,23 @@
           "minimum": 1,
           "maximum": 20,
           "description": "Maximum number of lines shown in multi-line inline ghost text preview."
+        },
+        "hollowgit.ghostTabBehavior": {
+          "type": "string",
+          "enum": [
+            "word",
+            "indent",
+            "line",
+            "block"
+          ],
+          "enumDescriptions": [
+            "Word (default — Tab aligns indentation at line start, then completes one word at a time)",
+            "Indent Only (Tab only indents and never auto-fills ghost code; visual guide only)",
+            "Line (Tab aligns indentation at line start, then completes the current line only)",
+            "Block (Classic Copilot-style Tab accepts the entire multi-line ghost preview)"
+          ],
+          "default": "word",
+          "description": "Control what pressing Tab does while HollowGit multi-line ghost code is visible."
         },
         "hollowgit.blockTeachingMode": {
           "type": "string",

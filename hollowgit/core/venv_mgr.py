@@ -83,11 +83,13 @@ def ensure_workspace_vscode_settings(
     if graduated:
         updated.pop("github.copilot.enable", None)
         updated.pop("github.copilot.editor.enableAutoCompletions", None)
+        updated.pop("github.copilot.nextEditSuggestions.enabled", None)
     else:
-        # Disable Copilot inline autocompletions strictly inside this HollowGit practice workspace
-        # so Copilot never conflicts with HollowGit's exact repo target suggestions.
+        # Disable Copilot inline autocompletions & Next Edit Suggestions strictly inside this
+        # HollowGit practice workspace so Copilot never conflicts with HollowGit's repo target suggestions.
         updated["github.copilot.enable"] = {"*": False}
         updated["github.copilot.editor.enableAutoCompletions"] = False
+        updated["github.copilot.nextEditSuggestions.enabled"] = False
 
     os.makedirs(os.path.dirname(settings_path), exist_ok=True)
     with open(settings_path, "w", encoding="utf-8") as handle:

@@ -650,6 +650,7 @@ function SettingsView(props) {
     projects = [],
     ghostMode = "inline",
     ghostLines = 6,
+    ghostTabBehavior = "word",
     blockTeachingMode = "compact",
     autoOpenNextTask = true,
     showTaskNotifications = true,
@@ -798,6 +799,31 @@ function SettingsView(props) {
               <SegmentedControlItem value="overlay" label="Overlay" />
               <SegmentedControlItem value="off" label="Off" />
             </SegmentedControl>
+          </VStack>
+
+          <VStack gap={1}>
+            <Text size="sm" weight="medium">Ghost Tab Behavior</Text>
+            <SegmentedControl
+              value={ghostTabBehavior}
+              onChange={(val) => onAction({ type: "setGhostTabBehavior", value: val })}
+              label="Ghost Tab Behavior"
+              size="sm"
+              layout="fill"
+            >
+              <SegmentedControlItem value="word" label="Word" />
+              <SegmentedControlItem value="indent" label="Indent" />
+              <SegmentedControlItem value="line" label="Line" />
+              <SegmentedControlItem value="block" label="Block" />
+            </SegmentedControl>
+            <Text size="sm" color="secondary">
+              {ghostTabBehavior === "indent"
+                ? "Tab only indents and never auto-fills ghost code (100% manual typing)."
+                : ghostTabBehavior === "line"
+                  ? "Tab aligns leading indentation first, then completes the current line only."
+                  : ghostTabBehavior === "block"
+                    ? "Classic Tab accepts the full multi-line ghost preview block."
+                    : "Tab aligns leading indentation first, then completes one word at a time — never dumps a full block."}
+            </Text>
           </VStack>
 
           <Selector

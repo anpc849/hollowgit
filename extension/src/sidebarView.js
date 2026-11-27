@@ -78,6 +78,7 @@ class HollowGitSidebarProvider {
       projects: [],
       ghostMode: "inline",
       ghostLines: 6,
+      ghostTabBehavior: "word",
       blockTeachingMode: "compact",
       autoOpenNextTask: true,
       showTaskNotifications: true,
