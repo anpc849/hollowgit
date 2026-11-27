@@ -92,7 +92,12 @@ class CloneResult:
     warnings: list[dict]
 
 
-def clone_no_checkout(source_url: str, dest_dir: str, try_partial_filter: bool = True) -> CloneResult:
+def clone_no_checkout(
+    source_url: str,
+    dest_dir: str,
+    try_partial_filter: bool = True,
+    branch: str | None = None,
+) -> CloneResult:
     """Clone into ``dest_dir`` with --no-checkout, core.autocrlf=false, no submodules/LFS."""
     os.makedirs(os.path.dirname(os.path.abspath(dest_dir)), exist_ok=True)
     if os.path.exists(dest_dir):
@@ -100,17 +105,34 @@ def clone_no_checkout(source_url: str, dest_dir: str, try_partial_filter: bool =
 
     warnings: list[dict] = []
     env = _safe_git_env()
-    base_cmd = [
-        "git", "clone", "--no-checkout",
-        "-c", "core.autocrlf=false",
-        "-c", "submodule.recurse=false",
-    ]
+
+    def _run_clone(extra_args: list[str], target_branch: str | None) -> subprocess.CompletedProcess:
+        cmd = [
+            "git", "clone", "--no-checkout",
+            "-c", "core.autocrlf=false",
+            "-c", "submodule.recurse=false",
+        ]
+        if target_branch:
+            cmd.extend(["--branch", target_branch])
+        cmd.extend(extra_args)
+        cmd.extend([source_url, dest_dir])
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
     used_filter: str | None = None
     if try_partial_filter and source_url.startswith("https://"):
-        proc = subprocess.run(
-            [*base_cmd, "--filter=blob:limit=1m", source_url, dest_dir],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-        )
+        proc = _run_clone(["--filter=blob:limit=1m"], branch)
+        if proc.returncode != 0 and branch:
+            # Ref might be a commit SHA rather than a branch/tag name; clone default branch and resolve.
+            if os.path.exists(dest_dir):
+                shutil.rmtree(dest_dir)
+            proc_sha = _run_clone(["--filter=blob:limit=1m"], None)
+            if proc_sha.returncode == 0:
+                try:
+                    resolved = text(dest_dir, "rev-parse", "--verify", f"{branch}^{{commit}}").strip()
+                    _run(dest_dir, "update-ref", "--no-deref", "HEAD", resolved)
+                    proc = proc_sha
+                except GitError:
+                    shutil.rmtree(dest_dir)
         if proc.returncode != 0:
             if os.path.exists(dest_dir):
                 shutil.rmtree(dest_dir)
@@ -119,10 +141,7 @@ def clone_no_checkout(source_url: str, dest_dir: str, try_partial_filter: bool =
                 "path": "",
                 "message": "partial clone filter rejected; fell back to full clone",
             })
-            proc = subprocess.run(
-                [*base_cmd, source_url, dest_dir],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-            )
+            proc = _run_clone([], branch)
             if proc.returncode != 0:
                 raise GitError(proc.stderr.decode("utf-8", "replace").strip())
         else:
@@ -134,10 +153,18 @@ def clone_no_checkout(source_url: str, dest_dir: str, try_partial_filter: bool =
                     "message": "server ignored partial clone filter; using full clone",
                 })
     else:
-        proc = subprocess.run(
-            [*base_cmd, source_url, dest_dir],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-        )
+        proc = _run_clone([], branch)
+        if proc.returncode != 0 and branch:
+            if os.path.exists(dest_dir):
+                shutil.rmtree(dest_dir)
+            proc_sha = _run_clone([], None)
+            if proc_sha.returncode == 0:
+                try:
+                    resolved = text(dest_dir, "rev-parse", "--verify", f"{branch}^{{commit}}").strip()
+                    _run(dest_dir, "update-ref", "--no-deref", "HEAD", resolved)
+                    proc = proc_sha
+                except GitError:
+                    shutil.rmtree(dest_dir)
         if proc.returncode != 0:
             raise GitError(proc.stderr.decode("utf-8", "replace").strip())
 

@@ -194,7 +194,8 @@ def validate_plan(
         issues.append(Issue("E_HASH", "manifest_hash does not recompute from the manifest core"))
 
     repo_host = manifest.get("repo", {}).get("host", "github.com")
-    repo_id = f"{repo_host}/{plan['repo']['owner']}/{plan['repo']['name']}".lower()
+    subpath_suffix = f"/{plan['repo']['subpath']}" if plan.get("repo", {}).get("subpath") else ""
+    repo_id = f"{repo_host}/{plan['repo']['owner']}/{plan['repo']['name']}{subpath_suffix}".lower()
     expected_plan_id = "sha256:" + sha256_hex(
         (repo_id + "\0" + plan["repo"]["head_sha"] + "\0" + plan["manifest_hash"] + "\0" + PLANNER_VERSION).encode("utf-8")
     )

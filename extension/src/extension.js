@@ -803,8 +803,8 @@ function createController(vscode, context, overrides = {}) {
     }
 
     const input = await vscode.window.showInputBox({
-      prompt: "Enter a public GitHub URL (https://github.com/owner/repo) or sample:good",
-      placeHolder: "https://github.com/owner/repo",
+      prompt: "Enter a public GitHub URL (repo or /tree/<branch>/<subfolder>) or sample:good",
+      placeHolder: "https://github.com/owner/repo  or  .../tree/main/subfolder",
       validateInput: (val) => {
         const res = validateSourceInput(val);
         return res.ok ? null : res.error;

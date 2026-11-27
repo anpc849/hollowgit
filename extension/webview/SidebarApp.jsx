@@ -68,7 +68,7 @@ function RepoHeader({ roadmap, prefetching }) {
       <div className="hg-row-between">
         <div className="hg-truncate">
           <Text as="div" size="base" weight="semibold">
-            {roadmap.repo.owner}/{roadmap.repo.name}
+            {roadmap.repo.owner}/{roadmap.repo.name}{roadmap.repo.subpath ? `/${roadmap.repo.subpath}` : ""}
           </Text>
         </div>
         <Code size="inherit">@{(roadmap.repo.head_sha || "").slice(0, 7)}</Code>

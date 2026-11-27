@@ -765,7 +765,10 @@ def build_plan_from_manifest(
         "url": manifest["repo"]["url"],
         "head_sha": manifest["repo"]["head_sha"],
     }
-    repo_id = f"{manifest['repo'].get('host', 'github.com')}/{repo_block['owner']}/{repo_block['name']}".lower()
+    if manifest["repo"].get("subpath"):
+        repo_block["subpath"] = manifest["repo"]["subpath"]
+    subpath_suffix = f"/{repo_block['subpath']}" if repo_block.get("subpath") else ""
+    repo_id = f"{manifest['repo'].get('host', 'github.com')}/{repo_block['owner']}/{repo_block['name']}{subpath_suffix}".lower()
     plan_id = "sha256:" + sha256_hex(
         (repo_id + "\0" + repo_block["head_sha"] + "\0" + manifest["manifest_hash"] + "\0" + PLANNER_VERSION).encode("utf-8")
     )

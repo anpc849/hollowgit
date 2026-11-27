@@ -269,7 +269,10 @@ def init_session(
 
     staging_clone = clone_target_dir(storage, spec.owner, spec.name, "staging")
     clone_res = gitio.clone_no_checkout(
-        clone_source_url, staging_clone, try_partial_filter=(spec.kind == "github"),
+        clone_source_url,
+        staging_clone,
+        try_partial_filter=(spec.kind == "github"),
+        branch=spec.ref,
     )
     final_clone = clone_target_dir(storage, spec.owner, spec.name, clone_res.head_sha)
     if os.path.abspath(staging_clone) != os.path.abspath(final_clone):
@@ -283,6 +286,7 @@ def init_session(
         final_clone,
         repo_meta=spec.repo_meta(),
         clone_info={"mode": clone_res.mode, "filter_used": clone_res.filter_used},
+        subpath=spec.subpath,
     )
     excerpts = build_teaching_excerpts(extraction) if include_excerpts else None
     plan_options: dict = {

@@ -3,8 +3,8 @@
 const SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 
 /**
- * Validate a public GitHub repository URL per spec 1.3 #1.
- * Allows only https://github.com/<owner>/<repo> (no credentials, no .git, no extra path).
+ * Validate a public GitHub repository URL (supports root repo, /tree/<branch>, and /tree/<branch>/<subpath>).
+ * Disallows credentials, .git suffix, non-github hosts, query strings, fragments, and path traversal.
  */
 function validateGitHubUrl(raw) {
   if (typeof raw !== "string" || !raw.trim()) {
@@ -30,8 +30,8 @@ function validateGitHubUrl(raw) {
     return { ok: false, error: "URL must not contain query parameters or fragments" };
   }
   const parts = parsed.pathname.replace(/\/+$/, "").split("/").filter(Boolean);
-  if (parts.length !== 2) {
-    return { ok: false, error: "URL must have exact shape https://github.com/<owner>/<repo>" };
+  if (parts.length < 2) {
+    return { ok: false, error: "URL must have shape https://github.com/<owner>/<repo>[/tree/<branch>[/<subpath>]]" };
   }
   const [owner, repo] = parts;
   if (repo.endsWith(".git")) {
@@ -40,7 +40,45 @@ function validateGitHubUrl(raw) {
   if (!SEGMENT_RE.test(owner) || !SEGMENT_RE.test(repo) || owner === "." || owner === ".." || repo === "." || repo === "..") {
     return { ok: false, error: "Invalid owner or repository name" };
   }
-  return { ok: true, owner, repo, canonical: `https://github.com/${owner}/${repo}` };
+
+  let ref = null;
+  let subpath = null;
+  if (parts.length > 2) {
+    if (parts[2] !== "tree" || parts.length < 4) {
+      return { ok: false, error: "URL must have shape https://github.com/<owner>/<repo>[/tree/<branch>[/<subpath>]]" };
+    }
+    try {
+      ref = decodeURIComponent(parts[3]);
+    } catch {
+      return { ok: false, error: "Invalid branch or ref encoding in GitHub URL" };
+    }
+    if (!SEGMENT_RE.test(ref) || ref === "." || ref === "..") {
+      return { ok: false, error: "Invalid branch or ref name in GitHub URL" };
+    }
+    if (parts.length > 4) {
+      const subParts = [];
+      for (const seg of parts.slice(4)) {
+        let decoded;
+        try {
+          decoded = decodeURIComponent(seg);
+        } catch {
+          return { ok: false, error: "Invalid subfolder encoding in GitHub URL" };
+        }
+        if (!decoded || decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\") || decoded.includes("\0")) {
+          return { ok: false, error: "Invalid subfolder path in GitHub URL" };
+        }
+        subParts.push(decoded);
+      }
+      subpath = subParts.join("/");
+    }
+  }
+
+  const repoUrl = `https://github.com/${owner}/${repo}`;
+  const encodedSubpath = subpath ? subpath.split("/").map(encodeURIComponent).join("/") : null;
+  const canonical = ref
+    ? (encodedSubpath ? `${repoUrl}/tree/${encodeURIComponent(ref)}/${encodedSubpath}` : `${repoUrl}/tree/${encodeURIComponent(ref)}`)
+    : repoUrl;
+  return { ok: true, owner, repo, ref, subpath, repoUrl, canonical };
 }
 
 function validateSourceInput(raw) {

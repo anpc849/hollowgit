@@ -325,9 +325,27 @@ def build_manifest(
     include_docs: set[str] | None = None,
     repo_meta: dict | None = None,
     clone_info: dict | None = None,
+    subpath: str | None = None,
 ) -> Extraction:
     head = gitio.head_sha(repo)
-    all_entries = gitio.ls_tree_all(repo, head)
+    raw_subpath = subpath if subpath is not None else ((repo_meta or {}).get("subpath") or "")
+    clean_subpath = "/".join(p for p in str(raw_subpath).strip("/").split("/") if p)
+    if clean_subpath and any(part in {".", ".."} or "\\" in part for part in clean_subpath.split("/")):
+        raise ValueError(f"Invalid repository subfolder path: {raw_subpath!r}")
+    prefix = f"{clean_subpath}/" if clean_subpath else ""
+
+    all_entries_raw = gitio.ls_tree_all(repo, head)
+    if prefix:
+        all_entries = [
+            gitio.TreeEntry(e.mode, e.kind, e.oid, e.size, e.path[len(prefix):])
+            for e in all_entries_raw
+            if e.path.startswith(prefix) and len(e.path) > len(prefix)
+        ]
+        if not all_entries:
+            raise ValueError(f"Subfolder '{clean_subpath}' was not found in repository at {head[:7]}")
+    else:
+        all_entries = all_entries_raw
+
     entries = [e for e in all_entries if e.kind == "blob"]
     submodules_present = any(e.mode == "160000" for e in all_entries) or any(
         e.path == ".gitmodules" for e in entries
@@ -337,7 +355,15 @@ def build_manifest(
     renames = gitio.rename_events(repo)
     summaries = gitio.commit_summaries(repo)
     by_sha = {s.sha: s for s in summaries}
-    deleted = gitio.deleted_paths(repo)
+    deleted_raw = gitio.deleted_paths(repo)
+    if prefix:
+        deleted = [
+            {**d, "path": d["path"][len(prefix):]}
+            for d in deleted_raw
+            if d["path"].startswith(prefix) and len(d["path"]) > len(prefix)
+        ]
+    else:
+        deleted = deleted_raw
 
     blobs: dict[str, bytes] = {}
     files: list[dict] = []
@@ -428,10 +454,11 @@ def build_manifest(
                 "errors": 0,
             }
 
-        original, rename_chain = gitio.resolve_original_path(entry.path, renames)
-        add = adds.get(original) or adds.get(entry.path)
+        git_path = prefix + entry.path
+        original, rename_chain = gitio.resolve_original_path(git_path, renames)
+        add = adds.get(original) or adds.get(git_path)
         if add is None:
-            fallback = _first_commit_for_path(repo, entry.path)
+            fallback = _first_commit_for_path(repo, git_path)
             add_sha = fallback
             add_date = by_sha[fallback].author_date if fallback in by_sha else None
             add_index = 1
@@ -439,7 +466,7 @@ def build_manifest(
             add_sha = add.sha
             add_date = add.author_date
             add_index = add.index
-        commit_count = gitio.commit_count_for_path(repo, entry.path)
+        commit_count = gitio.commit_count_for_path(repo, git_path)
         birth_added, birth_deleted = (0, 0)
         if add_sha:
             birth_added, birth_deleted = gitio.numstat_for_commit_path(repo, add_sha, original)
@@ -451,7 +478,7 @@ def build_manifest(
             "commit_count": commit_count,
             "birth_added_lines": birth_added,
             "birth_deleted_lines": birth_deleted,
-            "last_commit": _last_commit_for_path(repo, entry.path),
+            "last_commit": _last_commit_for_path(repo, git_path),
             "growth": _growth(lines, birth_added, commit_count, cls),
             "rewritten": False,
             "renames": [
@@ -461,7 +488,7 @@ def build_manifest(
             "history_confidence_bp": 9000 if add is not None and lines else (7000 if add is not None else 3000),
         }
         if is_authorable and not binary and lines and lines <= 5000 and lang not in {"json", "yaml", "toml"}:
-            origins = gitio.blame_origins(repo, entry.path, lines)
+            origins = gitio.blame_origins(repo, git_path, lines)
             history["line_origins"] = origins
             groups: dict[str, dict] = {}
             for start, end, sha in origins:
@@ -569,19 +596,23 @@ def build_manifest(
         "autocrlf": False,
     }
 
+    repo_obj = {
+        "host": identity["host"],
+        "owner": identity["owner"],
+        "name": identity["name"],
+        "url": identity["url"],
+        "default_branch": gitio.default_branch(repo),
+        "head_sha": head,
+        "head_committed_at": by_sha[head].commit_date if head in by_sha else None,
+        "license_spdx": _detect_license_spdx(blobs),
+        "is_public": identity["is_public"],
+    }
+    if clean_subpath:
+        repo_obj["subpath"] = clean_subpath
+
     manifest: dict = {
         "schema_version": SCHEMA_VERSION,
-        "repo": {
-            "host": identity["host"],
-            "owner": identity["owner"],
-            "name": identity["name"],
-            "url": identity["url"],
-            "default_branch": gitio.default_branch(repo),
-            "head_sha": head,
-            "head_committed_at": by_sha[head].commit_date if head in by_sha else None,
-            "license_spdx": _detect_license_spdx(blobs),
-            "is_public": identity["is_public"],
-        },
+        "repo": repo_obj,
         "client": {
             "name": "hollowgit-mvp",
             "version": "0.1.0",

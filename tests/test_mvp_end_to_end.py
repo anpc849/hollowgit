@@ -160,16 +160,75 @@ class CoreAndValidationTests(unittest.TestCase):
         spec = validate_github_url("https://github.com/octocat/Hello-World/")
         self.assertEqual(spec.owner, "octocat")
         self.assertEqual(spec.name, "Hello-World")
+        self.assertIsNone(spec.ref)
+        self.assertIsNone(spec.subpath)
+
+        branch_spec = validate_github_url("https://github.com/octocat/Hello-World/tree/main")
+        self.assertEqual(branch_spec.ref, "main")
+        self.assertIsNone(branch_spec.subpath)
+        self.assertEqual(branch_spec.clone_url, "https://github.com/octocat/Hello-World.git")
+
+        sub_spec = validate_github_url(
+            "https://github.com/ndleah/python-mini-project/tree/main/Dice_Rolling_Stimulator"
+        )
+        self.assertEqual(sub_spec.owner, "ndleah")
+        self.assertEqual(sub_spec.name, "python-mini-project")
+        self.assertEqual(sub_spec.ref, "main")
+        self.assertEqual(sub_spec.subpath, "Dice_Rolling_Stimulator")
+        self.assertEqual(sub_spec.clone_url, "https://github.com/ndleah/python-mini-project.git")
+
         for bad in (
             "http://github.com/a/b",
             "https://user:token@github.com/a/b",
             "https://github.com/a/b.git",
             "https://gitlab.com/a/b",
-            "https://github.com/a/b/tree/main",
+            "https://github.com/a/b/tree",
+            "https://github.com/a/b/blob/main/app.py",
+            "https://github.com/a/b/issues",
+            "https://github.com/a/b/tree/main/..",
         ):
             with self.assertRaises(ValueError):
                 validate_github_url(bad)
         self.assertEqual(resolve_source("sample:good").kind, "sample")
+
+    def test_subfolder_manifest_and_plan_scoping(self):
+        from hollowgit.core.plan import build_plan_from_manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "monorepo")
+            os.makedirs(os.path.join(repo, "Dice_Rolling_Stimulator"), exist_ok=True)
+            os.makedirs(os.path.join(repo, "Other_Project"), exist_ok=True)
+            with open(os.path.join(repo, "Dice_Rolling_Stimulator", "dice.py"), "w", encoding="utf-8") as f:
+                f.write("import random\n\ndef roll():\n    return random.randint(1, 6)\n")
+            with open(os.path.join(repo, "Dice_Rolling_Stimulator", "README.md"), "w", encoding="utf-8") as f:
+                f.write("# Dice Rolling Simulator\n")
+            with open(os.path.join(repo, "Other_Project", "other.py"), "w", encoding="utf-8") as f:
+                f.write("x = 42\n")
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-b", "main", repo], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            subprocess.run(["git", "-C", repo, "add", "."], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            subprocess.run(["git", "-C", repo, "commit", "-m", "init"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+            ext = manifest.build_manifest(repo, subpath="Dice_Rolling_Stimulator")
+            self.assertEqual(validate.validate_manifest(ext.manifest), [])
+            self.assertEqual(ext.manifest["repo"].get("subpath"), "Dice_Rolling_Stimulator")
+            paths = {f["path"] for f in ext.manifest["files"]}
+            self.assertEqual(paths, {"dice.py", "README.md"})
+            self.assertEqual(ext.authorable, ["dice.py"])
+
+            plan = build_plan_from_manifest(ext.manifest)
+            self.assertEqual(plan["repo"].get("subpath"), "Dice_Rolling_Stimulator")
+            self.assertEqual(validate.validate_plan(plan, ext.manifest, blobs=ext.blobs), [])
+            self.assertEqual([t["target"]["files"][0]["path"] for t in plan["tasks"]], ["dice.py"])
+
+            with self.assertRaises(ValueError):
+                manifest.build_manifest(repo, subpath="Does_Not_Exist")
 
     def test_preflight_and_isolated_repo_venv(self):
         env_report = venv_mgr.detect_environment()

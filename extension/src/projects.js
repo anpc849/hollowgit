@@ -18,6 +18,10 @@ function deriveProjectFolderName(checkedSource) {
     return sanitiseDirName(`sample-${variant || "good"}`);
   }
   if (checkedSource.kind === "github" && checkedSource.repo) {
+    if (checkedSource.subpath) {
+      const leaf = String(checkedSource.subpath).split("/").filter(Boolean).pop();
+      if (leaf) return sanitiseDirName(leaf);
+    }
     return sanitiseDirName(checkedSource.repo);
   }
   const raw = String(checkedSource.canonical || "").replace(/[\\/]+$/, "");
@@ -76,7 +80,7 @@ function readProjectSummary(dir, currentWorkspaceRoot) {
       const plan = JSON.parse(fs.readFileSync(planPath, "utf8"));
       total = Array.isArray(plan.tasks) ? plan.tasks.length : 0;
       if (plan.repo && plan.repo.owner && plan.repo.name) {
-        repoLabel = `${plan.repo.owner}/${plan.repo.name}`;
+        repoLabel = `${plan.repo.owner}/${plan.repo.name}${plan.repo.subpath ? `/${plan.repo.subpath}` : ""}`;
       }
     }
     const passed = Array.isArray(session.completed_task_ids) ? session.completed_task_ids.length : 0;

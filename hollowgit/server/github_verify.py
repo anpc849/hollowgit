@@ -102,18 +102,21 @@ class GitHubVerifier:
         }
         truncated = bool(body.get("truncated"))
 
+        subpath = str(repo.get("subpath") or "").strip("/")
+        sub_prefix = f"{subpath}/" if subpath else ""
         mismatches: list[str] = []
         verified = 0
         for entry in manifest.get("files", []):
             path = entry.get("path", "")
+            remote_path = sub_prefix + path
             oid = entry.get("blob_oid", "")
-            if path in remote_blobs:
-                if remote_blobs[path] != oid:
-                    mismatches.append(f"{path}: blob_oid mismatch")
+            if remote_path in remote_blobs:
+                if remote_blobs[remote_path] != oid:
+                    mismatches.append(f"{remote_path}: blob_oid mismatch")
                 else:
                     verified += 1
             elif not truncated:
-                mismatches.append(f"{path}: missing from GitHub tree at {sha[:7]}")
+                mismatches.append(f"{remote_path}: missing from GitHub tree at {sha[:7]}")
 
         if mismatches:
             return VerifyResult(

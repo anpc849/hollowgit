@@ -20,19 +20,26 @@ class SourceSpec:
     host: str = "github.com"
     is_public: bool = True
     sample_variant: str | None = None
+    ref: str | None = None
+    subpath: str | None = None
 
     def repo_meta(self) -> dict:
-        return {
+        meta = {
             "host": self.host,
             "owner": self.owner,
             "name": self.name,
-            "url": f"https://{self.host}/{self.owner}/{self.name}",
+            "url": self.raw if self.kind == "github" else f"https://{self.host}/{self.owner}/{self.name}",
             "is_public": self.is_public,
         }
+        if self.ref:
+            meta["ref"] = self.ref
+        if self.subpath:
+            meta["subpath"] = self.subpath
+        return meta
 
 
 def validate_github_url(url: str) -> SourceSpec:
-    """Accept only canonical ``https://github.com/<owner>/<repo>`` URLs (no creds, no .git)."""
+    """Accept ``https://github.com/<owner>/<repo>`` and optional ``/tree/<branch>[/<subpath>]``."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError("URL must be a non-empty string")
     raw = url.strip()
@@ -48,9 +55,9 @@ def validate_github_url(url: str) -> SourceSpec:
 
     path = parsed.path.rstrip("/")
     parts = [p for p in path.split("/") if p]
-    if len(parts) != 2:
-        raise ValueError("URL must have exact shape https://github.com/<owner>/<repo>")
-    owner, repo = parts
+    if len(parts) < 2:
+        raise ValueError("URL must have shape https://github.com/<owner>/<repo>[/tree/<branch>[/<subpath>]]")
+    owner, repo = parts[0], parts[1]
     if repo.endswith(".git"):
         raise ValueError("Remove the .git suffix from the repository URL")
     if not GITHUB_SEGMENT.match(owner) or not GITHUB_SEGMENT.match(repo):
@@ -58,15 +65,41 @@ def validate_github_url(url: str) -> SourceSpec:
     if owner in {".", ".."} or repo in {".", ".."}:
         raise ValueError("Invalid owner or repository name")
 
-    canonical = f"https://github.com/{owner}/{repo}"
+    ref: str | None = None
+    subpath: str | None = None
+    if len(parts) > 2:
+        if parts[2] != "tree" or len(parts) < 4:
+            raise ValueError("URL must have shape https://github.com/<owner>/<repo>[/tree/<branch>[/<subpath>]]")
+        ref = urllib.parse.unquote(parts[3])
+        if not GITHUB_SEGMENT.match(ref) or ref in {".", ".."}:
+            raise ValueError("Invalid branch or ref name in GitHub URL")
+        if len(parts) > 4:
+            sub_parts: list[str] = []
+            for seg in parts[4:]:
+                decoded = urllib.parse.unquote(seg)
+                if not decoded or decoded in {".", ".."} or "/" in decoded or "\\" in decoded or "\0" in decoded:
+                    raise ValueError("Invalid subfolder path in GitHub URL")
+                sub_parts.append(decoded)
+            subpath = "/".join(sub_parts)
+
+    repo_url = f"https://github.com/{owner}/{repo}"
+    if ref and subpath:
+        encoded_sub = "/".join(urllib.parse.quote(s, safe="") for s in subpath.split("/"))
+        canonical = f"{repo_url}/tree/{urllib.parse.quote(ref, safe='')}/{encoded_sub}"
+    elif ref:
+        canonical = f"{repo_url}/tree/{urllib.parse.quote(ref, safe='')}"
+    else:
+        canonical = repo_url
     return SourceSpec(
         kind="github",
         raw=canonical,
-        clone_url=canonical + ".git",
+        clone_url=repo_url + ".git",
         owner=owner,
         name=repo,
         host="github.com",
         is_public=True,
+        ref=ref,
+        subpath=subpath,
     )
 
 

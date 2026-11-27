@@ -148,14 +148,30 @@ const readyPreflight = async () => ({
   ],
 });
 
-test("URL validator accepts canonical public GitHub URLs and rejects invalid ones", () => {
+test("URL validator accepts canonical public GitHub URLs (including /tree/<branch>/<subpath>) and rejects invalid ones", () => {
   assert.equal(validateGitHubUrl("https://github.com/owner/repo").ok, true);
   assert.equal(validateGitHubUrl("https://github.com/owner/repo/").ok, true);
+  const branchRes = validateGitHubUrl("https://github.com/owner/repo/tree/main");
+  assert.equal(branchRes.ok, true);
+  assert.equal(branchRes.ref, "main");
+  assert.equal(branchRes.subpath, null);
+  const subRes = validateGitHubUrl("https://github.com/ndleah/python-mini-project/tree/main/Dice_Rolling_Stimulator");
+  assert.equal(subRes.ok, true);
+  assert.equal(subRes.owner, "ndleah");
+  assert.equal(subRes.repo, "python-mini-project");
+  assert.equal(subRes.ref, "main");
+  assert.equal(subRes.subpath, "Dice_Rolling_Stimulator");
+  assert.equal(subRes.canonical, "https://github.com/ndleah/python-mini-project/tree/main/Dice_Rolling_Stimulator");
+  assert.equal(deriveProjectFolderName(validateSourceInput("https://github.com/ndleah/python-mini-project/tree/main/Dice_Rolling_Stimulator")), "Dice_Rolling_Stimulator");
+
   assert.equal(validateGitHubUrl("http://github.com/owner/repo").ok, false);
   assert.equal(validateGitHubUrl("https://user:pass@github.com/owner/repo").ok, false);
   assert.equal(validateGitHubUrl("https://github.com/owner/repo.git").ok, false);
   assert.equal(validateGitHubUrl("https://gitlab.com/owner/repo").ok, false);
-  assert.equal(validateGitHubUrl("https://github.com/owner/repo/tree/main").ok, false);
+  assert.equal(validateGitHubUrl("https://github.com/owner/repo/tree").ok, false);
+  assert.equal(validateGitHubUrl("https://github.com/owner/repo/blob/main/app.py").ok, false);
+  assert.equal(validateGitHubUrl("https://github.com/owner/repo/issues").ok, false);
+  assert.equal(validateGitHubUrl("https://github.com/owner/repo/tree/main/..").ok, false);
   assert.equal(validateSourceInput("sample:good").kind, "sample");
   assert.equal(validateSourceInput("sample:unknown").ok, false);
 });

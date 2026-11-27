@@ -141,7 +141,8 @@ class AicoreService:
 
         # 3. Content-keyed cache lookup
         repo = manifest["repo"]
-        repo_id = f"{repo.get('host', 'github.com')}/{repo['owner']}/{repo['name']}".lower()
+        subpath_suffix = f"/{repo['subpath']}" if repo.get("subpath") else ""
+        repo_id = f"{repo.get('host', 'github.com')}/{repo['owner']}/{repo['name']}{subpath_suffix}".lower()
         requested_llm = options.get("teaching_mode", "auto") != "deterministic"
         use_llm = self.enricher.configured and requested_llm
         language_llm = normalize_language(options.get("language_llm"))
