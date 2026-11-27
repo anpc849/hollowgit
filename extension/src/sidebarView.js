@@ -88,6 +88,8 @@ class HollowGitSidebarProvider {
       hasApiKey: false,
       serverUrl: "local",
       prefetching: false,
+      activity: null,
+      notices: [],
       settingsOpen: false,
     };
   }

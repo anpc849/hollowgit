@@ -54,6 +54,75 @@ function statusFor(key) {
   return STATUS_META[key] || STATUS_META.locked;
 }
 
+function ActivityBanner({ activity }) {
+  if (!activity || !activity.title) return null;
+  return (
+    <div className="hg-activity-card" role="status" aria-live="polite">
+      <div className="hg-row">
+        <StatusDot variant="accent" label="Working" isPulsing />
+        <div className="hg-truncate" style={{ flex: 1 }}>
+          <Text as="div" size="base" weight="semibold">
+            {activity.title}
+          </Text>
+        </div>
+      </div>
+      {activity.detail ? (
+        <Text as="div" size="sm" color="secondary">
+          {activity.detail}
+        </Text>
+      ) : null}
+      <div className="hg-indeterminate-track" aria-hidden="true">
+        <div className="hg-indeterminate-bar" />
+      </div>
+    </div>
+  );
+}
+
+function NoticeCenter({ notices = [], onAction }) {
+  if (!Array.isArray(notices) || notices.length === 0) return null;
+  const mapStatus = (level) => {
+    if (level === "success") return "success";
+    if (level === "warning") return "warning";
+    if (level === "error") return "error";
+    return "info";
+  };
+  return (
+    <VStack gap={1.5}>
+      {notices.map((n) => (
+        <Banner
+          key={n.id}
+          status={mapStatus(n.level)}
+          title={n.title}
+          description={n.detail || undefined}
+          endContent={(
+            <div className="hg-row">
+              {n.action && n.action.label && n.action.payload ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  label={n.action.label}
+                  onClick={() => {
+                    onAction({ type: "dismissNotice", id: n.id });
+                    onAction(n.action.payload);
+                  }}
+                />
+              ) : null}
+              <Button
+                variant="ghost"
+                size="sm"
+                label="Dismiss notification"
+                onClick={() => onAction({ type: "dismissNotice", id: n.id })}
+              >
+                ×
+              </Button>
+            </div>
+          )}
+        />
+      ))}
+    </VStack>
+  );
+}
+
 function RepoHeader({ roadmap, prefetching }) {
   if (!roadmap) return null;
   const teachingLang = roadmap.teaching_language || (roadmap.session && roadmap.session.language_llm) || "";
@@ -775,7 +844,7 @@ function SettingsView(props) {
           <Switch
             size="sm"
             label="Task pass notifications"
-            description="Show VS Code notifications when tasks pass or milestones complete."
+            description="Show in-extension banners when tasks pass or milestones complete."
             value={Boolean(showTaskNotifications)}
             onChange={(checked) => onAction({ type: "setShowTaskNotifications", value: checked })}
           />
@@ -864,6 +933,8 @@ export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {}
     preflight = null,
     projects = [],
     prefetching = false,
+    activity = null,
+    notices = [],
     settingsOpen = false,
   } = state;
 
@@ -875,6 +946,9 @@ export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {}
     <Theme theme={neutralTheme} mode={colorMode}>
       <div className="hg-root">
         <div className="hg-shell">
+          <ActivityBanner activity={activity} />
+          <NoticeCenter notices={notices} onAction={onAction} />
+
           {settingsOpen ? (
             <SettingsView {...state} onAction={onAction} />
           ) : (

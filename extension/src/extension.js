@@ -74,7 +74,11 @@ function createController(vscode, context, overrides = {}) {
       outputChannel.appendLine(`[HollowGit vscode.lm] ${lmRes.reason}`);
       if (!lmWarnedMissing) {
         lmWarnedMissing = true;
-        vscode.window.showWarningMessage(`HollowGit: ${lmRes.reason} Falling back to deterministic mode.`);
+        pushNotice({
+          level: "warning",
+          title: "VS Code Built-in AI unavailable",
+          detail: `${lmRes.reason} Falling back to deterministic mode.`,
+        });
       }
       return { HOLLOWGIT_LLM_PROVIDER: "off" };
     }
@@ -107,6 +111,85 @@ function createController(vscode, context, overrides = {}) {
   let lastPreflight = null;
   let settingsOpen = false;
   let autoTerminalOpened = false;
+  let activeActivity = null;
+  let notices = [];
+  let noticeSeq = 0;
+  const noticeTimers = new Map();
+
+  function clearNoticeTimers() {
+    for (const timer of noticeTimers.values()) {
+      clearTimeout(timer);
+    }
+    noticeTimers.clear();
+  }
+
+  function dismissNotice(id) {
+    const timer = noticeTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      noticeTimers.delete(id);
+    }
+    const next = notices.filter((n) => n.id !== id);
+    if (next.length !== notices.length) {
+      notices = next;
+      syncSidebar();
+    }
+  }
+
+  function pushNotice({ level = "info", title, detail = "", action = null, autoHideMs = null } = {}) {
+    const cleanTitle = String(title || "").trim();
+    const cleanDetail = String(detail || "").trim();
+    if (!cleanTitle) return null;
+    outputChannel.appendLine(`[HollowGit ${String(level).toUpperCase()}] ${cleanTitle}${cleanDetail ? ` — ${cleanDetail}` : ""}`);
+    const id = ++noticeSeq;
+    // Deduplicate identical titles so repeated actions update cleanly instead of stacking.
+    for (const existing of notices) {
+      if (existing.title === cleanTitle && existing.detail === cleanDetail) {
+        const oldTimer = noticeTimers.get(existing.id);
+        if (oldTimer) {
+          clearTimeout(oldTimer);
+          noticeTimers.delete(existing.id);
+        }
+      }
+    }
+    const deduped = notices.filter((n) => !(n.title === cleanTitle && n.detail === cleanDetail));
+    const entry = {
+      id,
+      level,
+      title: cleanTitle,
+      detail: cleanDetail,
+      ...(action ? { action } : {}),
+    };
+    notices = [entry, ...deduped].slice(0, 3);
+    const timeoutMs = autoHideMs !== null
+      ? autoHideMs
+      : (level === "info" || level === "success" ? 6500 : 0);
+    if (timeoutMs > 0) {
+      const timer = setTimeout(() => {
+        noticeTimers.delete(id);
+        notices = notices.filter((n) => n.id !== id);
+        syncSidebar();
+      }, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+      noticeTimers.set(id, timer);
+    }
+    syncSidebar();
+    return entry;
+  }
+
+  async function withSidebarActivity(title, detail, fn) {
+    const id = ++noticeSeq;
+    activeActivity = { id, title: String(title || "Working..."), detail: String(detail || "") };
+    syncSidebar();
+    try {
+      return await fn();
+    } finally {
+      if (activeActivity && activeActivity.id === id) {
+        activeActivity = null;
+        syncSidebar();
+      }
+    }
+  }
 
   const ghostController = new GhostTextController(vscode, workspaceRoot);
   const blockTeachingController = new BlockTeachingController(vscode, workspaceRoot, (blockIdx) => {
@@ -159,13 +242,19 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "setGhostTextLines") await setGhostTextLines(msg.value);
       else if (msg.type === "setBlockTeachingMode") await setBlockTeachingMode(msg.value);
       else if (msg.type === "jumpToBlock") await jumpToBlock(msg);
+      else if (msg.type === "dismissNotice") dismissNotice(msg.id);
+      else if (msg.type === "openRelativeFile") await openRelativeFileInEditor(msg.path);
       else if (msg.type === "setAutoOpenNextTask") await setAutoOpenNextTask(msg.value);
       else if (msg.type === "setShowTaskNotifications") await setShowTaskNotifications(msg.value);
       else if (msg.type === "applyLanguageToRepo") await applyLanguageToRepo();
       else if (msg.type === "resumeStrictMode") await setSessionMode("strict");
       else if (msg.type === "resetRepoProgress") await resetRepoProgress();
     } catch (err) {
-      vscode.window.showErrorMessage(`HollowGit: ${err && err.message ? err.message : String(err)}`);
+      pushNotice({
+        level: "error",
+        title: "HollowGit error",
+        detail: err && err.message ? err.message : String(err),
+      });
     }
   }, {
     extensionUri: context && context.extensionUri ? context.extensionUri : null,
@@ -215,6 +304,8 @@ function createController(vscode, context, overrides = {}) {
       vscodeLmModels,
       serverUrl: conf.get("serverUrl", "local") || "local",
       prefetching: Boolean(prefetchInFlight),
+      activity: activeActivity,
+      notices: notices.slice(),
       settingsOpen,
       ...extra,
     });
@@ -265,16 +356,14 @@ function createController(vscode, context, overrides = {}) {
     }
     await secrets.store(SECRET_API_KEY, trimmed);
     hasApiKey = true;
-    syncSidebar();
-    vscode.window.showInformationMessage("HollowGit: API key saved securely in VS Code SecretStorage.");
+    pushNotice({ level: "success", title: "API key saved", detail: "Stored securely in VS Code SecretStorage." });
     return true;
   }
 
   async function clearLlmApiKey() {
     await secrets.delete(SECRET_API_KEY);
     hasApiKey = false;
-    syncSidebar();
-    vscode.window.showInformationMessage("HollowGit: stored API key cleared.");
+    pushNotice({ level: "info", title: "API key cleared", detail: "Removed stored key from SecretStorage." });
     return true;
   }
 
@@ -286,10 +375,11 @@ function createController(vscode, context, overrides = {}) {
     if (provider === "vscode-lm" && vscode.window.showQuickPick) {
       const models = await refreshVscodeLmModels();
       if (!models.length) {
-        vscode.window.showWarningMessage(
-          "No VS Code language models detected. Install and sign in to GitHub Copilot (Free or Pro) or another VS Code LM extension.",
-        );
-        syncSidebar();
+        pushNotice({
+          level: "warning",
+          title: "No VS Code language models detected",
+          detail: "Install and sign in to GitHub Copilot (Free or Pro) or another VS Code LM extension.",
+        });
         return null;
       }
       const picks = [
@@ -534,12 +624,11 @@ function createController(vscode, context, overrides = {}) {
       serverUrl,
       uploadExcerpts,
     });
-    const res = vscode.window.withProgress
-      ? await vscode.window.withProgress(
-          { location: vscode.ProgressLocation ? vscode.ProgressLocation.Notification : 15, title: `HollowGit: Updating teaching language to "${languageLlm}"...` },
-          taskFn,
-        )
-      : await taskFn();
+    const res = await withSidebarActivity(
+      `Updating teaching language to "${languageLlm}"`,
+      "Re-enriching task walkthroughs while keeping your progress...",
+      taskFn,
+    );
     lastRoadmap = res.roadmap;
     if (currentTaskId) {
       const detailRes = await bridge.getTaskDetail(ws, currentTaskId);
@@ -547,8 +636,10 @@ function createController(vscode, context, overrides = {}) {
       ghostController.setTaskTarget(activeDetail);
     }
     settingsOpen = false;
-    syncSidebar();
-    vscode.window.showInformationMessage(`HollowGit: teaching language updated to "${languageLlm}".`);
+    pushNotice({
+      level: "success",
+      title: `Teaching language updated to "${languageLlm}"`,
+    });
     return lastRoadmap;
   }
 
@@ -562,14 +653,23 @@ function createController(vscode, context, overrides = {}) {
     if (showNotification) {
       settingsOpen = true;
     }
-    syncSidebar();
     if (showNotification) {
       if (lastPreflight.ready) {
-        vscode.window.showInformationMessage("HollowGit environment check passed: all required tools are ready.");
+        pushNotice({
+          level: "success",
+          title: "Environment check passed",
+          detail: "All required tools are ready.",
+        });
       } else {
         const missing = lastPreflight.checks.filter((c) => c.required && !c.ok).map((c) => c.label).join(", ");
-        vscode.window.showWarningMessage(`HollowGit missing required tools: ${missing}. See Settings -> Environment.`);
+        pushNotice({
+          level: "warning",
+          title: `Missing required tools: ${missing}`,
+          detail: "Review Environment & Isolation below.",
+        });
       }
+    } else {
+      syncSidebar();
     }
     return lastPreflight;
   }
@@ -760,7 +860,11 @@ function createController(vscode, context, overrides = {}) {
     const ws = workspaceRoot();
     const projects = discoverProjects(ws);
     if (!projects.length) {
-      vscode.window.showInformationMessage("No HollowGit project subfolders found in this practice folder yet. Use Open Repository to start one.");
+      pushNotice({
+        level: "info",
+        title: "No practice projects found yet",
+        detail: "Use Open Repository to start your first HollowGit session.",
+      });
       return null;
     }
     const picked = await vscode.window.showQuickPick(
@@ -789,7 +893,11 @@ function createController(vscode, context, overrides = {}) {
         if (!picked || !picked.length) return null;
         ws = picked[0].fsPath;
       } else {
-        vscode.window.showErrorMessage("Open a practice folder in VS Code before starting a HollowGit session.");
+        pushNotice({
+          level: "error",
+          title: "No practice folder open",
+          detail: "Open a practice folder in VS Code before starting a HollowGit session.",
+        });
         return null;
       }
     }
@@ -797,8 +905,11 @@ function createController(vscode, context, overrides = {}) {
     if (!env.ready) {
       const missing = env.checks.filter((c) => c.required && !c.ok).map((c) => c.label).join(", ");
       settingsOpen = true;
-      syncSidebar();
-      vscode.window.showErrorMessage(`HollowGit cannot start — missing required tools: ${missing}. Fix them in Settings -> Environment first.`);
+      pushNotice({
+        level: "error",
+        title: `Missing required tools: ${missing}`,
+        detail: "Fix them in Settings -> Environment first.",
+      });
       return null;
     }
 
@@ -813,7 +924,7 @@ function createController(vscode, context, overrides = {}) {
     if (!input) return null;
     const checked = validateSourceInput(input);
     if (!checked.ok) {
-      vscode.window.showErrorMessage(checked.error);
+      pushNotice({ level: "error", title: "Invalid repository URL", detail: checked.error });
       return null;
     }
 
@@ -858,20 +969,21 @@ function createController(vscode, context, overrides = {}) {
       uploadExcerpts,
       languageLlm,
     });
-    const res = vscode.window.withProgress
-      ? await vscode.window.withProgress(
-          { location: vscode.ProgressLocation ? vscode.ProgressLocation.Notification : 15, title: `HollowGit: Creating ${path.basename(targetDir)}, plan & isolated venv...` },
-          initTask,
-        )
-      : await initTask();
+    const res = await withSidebarActivity(
+      `Preparing ${path.basename(targetDir)}`,
+      "Cloning repository, building learning plan & isolated venv...",
+      initTask,
+    );
 
     lastRoadmap = res.roadmap;
     const venvMsg = lastRoadmap.session && lastRoadmap.session.repo_env && lastRoadmap.session.repo_env.ready
       ? ` · isolated venv ready (${lastRoadmap.session.repo_env.creator})`
       : "";
-    vscode.window.showInformationMessage(
-      `HollowGit ready in ${path.basename(targetDir)} (${lastRoadmap.progress.total} tasks${venvMsg}). Opening project folder...`,
-    );
+    pushNotice({
+      level: "success",
+      title: `Ready: ${path.basename(targetDir)}`,
+      detail: `${lastRoadmap.progress.total} tasks${venvMsg}. Opening project folder...`,
+    });
     await switchProjectDir(targetDir);
     return { targetDir, roadmap: lastRoadmap };
   }
@@ -879,7 +991,7 @@ function createController(vscode, context, overrides = {}) {
   async function openIsolatedTerminal({ preserveFocus = false, reuseExisting = false } = {}) {
     const ws = workspaceRoot();
     if (!ws) {
-      vscode.window.showErrorMessage("Open a HollowGit learner folder first.");
+      pushNotice({ level: "error", title: "No learner folder open", detail: "Open a HollowGit learner folder first." });
       return null;
     }
     const existingList = Array.isArray(vscode.window.terminals) ? vscode.window.terminals : [];
@@ -946,20 +1058,22 @@ function createController(vscode, context, overrides = {}) {
       version = entered.trim();
     }
     const execSetup = () => bridge.setupEnv(ws, { pythonVersion: version, recreate: true });
-    const res = vscode.window.withProgress
-      ? await vscode.window.withProgress(
-          { location: vscode.ProgressLocation ? vscode.ProgressLocation.Notification : 15, title: `HollowGit: Recreating .hollowgit/venv (${version})...` },
-          execSetup,
-        )
-      : await execSetup();
+    const res = await withSidebarActivity(
+      "Recreating isolated venv",
+      `Configuring .hollowgit/venv (${version})...`,
+      execSetup,
+    );
     if (res.roadmap) lastRoadmap = res.roadmap;
     await syncWorkspaceIsolation(ws, lastRoadmap);
-    syncSidebar();
     const actual = res.repo_env && res.repo_env.python_version ? `Python ${res.repo_env.python_version}` : version;
     if (res.ok) {
-      vscode.window.showInformationMessage(`HollowGit: isolated venv recreated with ${actual}.`);
+      pushNotice({ level: "success", title: "Isolated venv recreated", detail: `Active interpreter: ${actual}.` });
     } else {
-      vscode.window.showErrorMessage(`HollowGit: failed to recreate venv (${res.repo_env && res.repo_env.error ? res.repo_env.error : "unknown error"}).`);
+      pushNotice({
+        level: "error",
+        title: "Failed to recreate venv",
+        detail: res.repo_env && res.repo_env.error ? res.repo_env.error : "unknown error",
+      });
     }
     return res;
   }
@@ -968,7 +1082,11 @@ function createController(vscode, context, overrides = {}) {
     const ws = workspaceRoot();
     if (!ws) return null;
     if (!vscode.workspace.isTrusted) {
-      vscode.window.showErrorMessage("HollowGit refuses to install repository dependencies in an untrusted VS Code workspace.");
+      pushNotice({
+        level: "error",
+        title: "Workspace trust required",
+        detail: "HollowGit refuses to install repository dependencies in an untrusted VS Code workspace.",
+      });
       return { ok: false, code: "workspace_trust_required" };
     }
     const choice = await vscode.window.showWarningMessage(
@@ -980,24 +1098,30 @@ function createController(vscode, context, overrides = {}) {
       return { ok: false, code: "consent_required" };
     }
     const execInstall = () => bridge.installDeps(ws, { consent: true, workspaceTrust: true });
-    const res = vscode.window.withProgress
-      ? await vscode.window.withProgress(
-          { location: vscode.ProgressLocation ? vscode.ProgressLocation.Notification : 15, title: "HollowGit: Installing dependencies in isolated venv..." },
-          execInstall,
-        )
-      : await execInstall();
+    const res = await withSidebarActivity(
+      "Installing dependencies",
+      "Running installer inside .hollowgit/venv...",
+      execInstall,
+    );
 
     if (res.roadmap) lastRoadmap = res.roadmap;
     outputChannel.appendLine(`=== Install Repo Dependencies (${res.code}) ===`);
     if (res.command) outputChannel.appendLine(`Command: ${res.command}`);
     if (res.output_tail) outputChannel.appendLine(res.output_tail);
     outputChannel.show(true);
-    syncSidebar();
 
     if (res.ok) {
-      vscode.window.showInformationMessage(`HollowGit: ${res.message || "Dependencies installed inside .hollowgit/venv."}`);
+      pushNotice({
+        level: "success",
+        title: "Dependencies installed",
+        detail: res.message || "Installed inside .hollowgit/venv.",
+      });
     } else {
-      vscode.window.showErrorMessage(`HollowGit dependency install failed (${res.code}): ${res.error || "see HollowGit Output"}`);
+      pushNotice({
+        level: "error",
+        title: `Dependency install failed (${res.code})`,
+        detail: res.error || "See HollowGit Output panel.",
+      });
     }
     return res;
   }
@@ -1033,9 +1157,8 @@ function createController(vscode, context, overrides = {}) {
     if (typeof conf.update === "function") {
       await conf.update("ghostTextMode", next, true);
     }
-    syncSidebar();
     ghostController.refreshDecorations(vscode.window.activeTextEditor);
-    vscode.window.showInformationMessage(`HollowGit inline ghost code mode: ${next}`);
+    pushNotice({ level: "info", title: `Ghost code mode: ${next}` });
     return next;
   }
 
@@ -1077,9 +1200,11 @@ function createController(vscode, context, overrides = {}) {
       }
       if (showNotif) {
         const repoLabel = roadmap.repo ? `${roadmap.repo.owner}/${roadmap.repo.name}` : "repository";
-        vscode.window.showInformationMessage(
-          `HollowGit: Completed all ${roadmap.progress.total} tasks in ${repoLabel}! Free-Edit Mode is now active.`,
-        );
+        pushNotice({
+          level: "success",
+          title: `Completed all ${roadmap.progress.total} tasks!`,
+          detail: `${repoLabel} is now in Free-Edit Mode.`,
+        });
       }
       return;
     }
@@ -1103,9 +1228,11 @@ function createController(vscode, context, overrides = {}) {
         ghostController.scheduleInlineTrigger(activeEd, 120);
       }
       if (showNotif) {
-        vscode.window.showInformationMessage(
-          `HollowGit: Passed ${passedLabel} → Continuing in ${nextTask.path} (Task #${nextTask.order}: L${nextTask.start_line}-${nextTask.end_line}).`,
-        );
+        pushNotice({
+          level: "success",
+          title: `Passed ${passedLabel}`,
+          detail: `Continuing in ${nextTask.path} (Task #${nextTask.order}: L${nextTask.start_line}-${nextTask.end_line}).`,
+        });
       }
       return;
     }
@@ -1113,40 +1240,24 @@ function createController(vscode, context, overrides = {}) {
     if (autoOpen && vscode.workspace.openTextDocument && vscode.window.showTextDocument) {
       await openTaskFile(nextTask.id);
       if (showNotif) {
-        const backBtn = passedPath ? `Back to ${passedPath}` : null;
-        const promise = backBtn
-          ? vscode.window.showInformationMessage(
-              `HollowGit: Passed ${passedLabel} → Opened #${nextTask.order}: ${nextTask.path}`,
-              backBtn,
-            )
-          : vscode.window.showInformationMessage(
-              `HollowGit: Passed ${passedLabel} → Opened #${nextTask.order}: ${nextTask.path}`,
-            );
-        if (promise && typeof promise.then === "function" && backBtn) {
-          promise.then((picked) => {
-            if (picked === backBtn) {
-              openRelativeFileInEditor(passedPath).catch(() => {});
-            }
-          }, () => {});
-        }
+        pushNotice({
+          level: "success",
+          title: `Passed ${passedLabel} → Opened #${nextTask.order}: ${nextTask.path}`,
+          action: passedPath
+            ? { label: `Back to ${passedPath}`, payload: { type: "openRelativeFile", path: passedPath } }
+            : null,
+        });
       }
       return;
     }
 
     await selectTask(nextTask.id, false);
     if (showNotif) {
-      const openBtn = `Open ${nextTask.path} →`;
-      const promise = vscode.window.showInformationMessage(
-        `HollowGit: Passed ${passedLabel}! Next task: #${nextTask.order} (${nextTask.path})`,
-        openBtn,
-      );
-      if (promise && typeof promise.then === "function") {
-        promise.then((picked) => {
-          if (picked === openBtn) {
-            openTaskFile(nextTask.id).catch(() => {});
-          }
-        }, () => {});
-      }
+      pushNotice({
+        level: "success",
+        title: `Passed ${passedLabel}! Next task: #${nextTask.order} (${nextTask.path})`,
+        action: { label: `Open ${nextTask.path} →`, payload: { type: "openTaskFile", taskId: nextTask.id } },
+      });
     }
   }
 
@@ -1165,9 +1276,11 @@ function createController(vscode, context, overrides = {}) {
 
       if (res.regressed && res.regressed.length) {
         blockTeachingController.setErrorState(vscode.window.activeTextEditor);
-        vscode.window.showWarningMessage(
-          `HollowGit: edit regressed ${res.regressed.join(", ")}; relocked ${res.relocked.length} dependent task(s).`,
-        );
+        pushNotice({
+          level: "warning",
+          title: `Edit regressed ${res.regressed.join(", ")}`,
+          detail: `Relocked ${res.relocked.length} dependent task(s).`,
+        });
       } else if (res.task_passed) {
         blockTeachingController.triggerPassFlash(vscode.window.activeTextEditor);
         await advanceAfterTaskPass(res.task_id, rel, res.roadmap);
@@ -1175,9 +1288,11 @@ function createController(vscode, context, overrides = {}) {
       } else if (res.milestone_ready) {
         blockTeachingController.triggerPassFlash(vscode.window.activeTextEditor);
         if (vscode.workspace.getConfiguration("hollowgit").get("showTaskNotifications", true)) {
-          vscode.window.showInformationMessage(
-            `HollowGit: AST checks passed for ${rel}. Run milestone tests when ready.`,
-          );
+          pushNotice({
+            level: "success",
+            title: `AST checks passed for ${rel}`,
+            detail: "Run milestone tests when ready.",
+          });
         }
       } else if (Array.isArray(res.checks) && res.checks.some((c) => !c.ok)) {
         blockTeachingController.setErrorState(vscode.window.activeTextEditor);
@@ -1197,7 +1312,11 @@ function createController(vscode, context, overrides = {}) {
     const ws = workspaceRoot();
     if (!ws) return null;
     if (!vscode.workspace.isTrusted) {
-      vscode.window.showErrorMessage("HollowGit refuses to run milestone tests in an untrusted VS Code workspace.");
+      pushNotice({
+        level: "error",
+        title: "Workspace trust required",
+        detail: "HollowGit refuses to run milestone tests in an untrusted VS Code workspace.",
+      });
       return { ok: false, code: "workspace_trust_required" };
     }
     try {
@@ -1206,7 +1325,7 @@ function createController(vscode, context, overrides = {}) {
       const detail = detailRes.detail;
       const milestone = detail.milestone;
       if (!milestone) {
-        vscode.window.showInformationMessage("Selected task has no milestone test command.");
+        pushNotice({ level: "info", title: "No milestone command", detail: "Selected task has no milestone test command." });
         return { ok: false, code: "no_milestone" };
       }
       const cmds = milestone.commands.map((c) => c.command).join(" && ");
@@ -1219,12 +1338,11 @@ function createController(vscode, context, overrides = {}) {
         return { ok: false, code: "consent_required" };
       }
       const execTask = () => bridge.runMilestone(ws, tid, { consent: true, workspaceTrust: true });
-      const res = vscode.window.withProgress
-        ? await vscode.window.withProgress(
-            { location: vscode.ProgressLocation ? vscode.ProgressLocation.Notification : 15, title: `HollowGit: Running milestone ${milestone.id}...` },
-            execTask,
-          )
-        : await execTask();
+      const res = await withSidebarActivity(
+        `Running milestone ${milestone.id}`,
+        cmds,
+        execTask,
+      );
 
       if (res.roadmap) lastRoadmap = res.roadmap;
       if (res.result) {
@@ -1238,7 +1356,7 @@ function createController(vscode, context, overrides = {}) {
       if (res.ok) {
         const passedPath = detail.task.target.files[0].path;
         if (vscode.workspace.getConfiguration("hollowgit").get("showTaskNotifications", true)) {
-          vscode.window.showInformationMessage(`HollowGit milestone ${milestone.id} PASSED!`);
+          pushNotice({ level: "success", title: `Milestone ${milestone.id} PASSED!` });
         }
         if (res.roadmap) {
           await advanceAfterTaskPass(tid, passedPath, res.roadmap);
@@ -1246,16 +1364,26 @@ function createController(vscode, context, overrides = {}) {
         }
       } else if (res.code === "code_check_failed") {
         const targetPath = detail.task.target.files[0].path;
-        vscode.window.showWarningMessage(
-          `HollowGit: Finish and save ${targetPath} so AST checks pass before running milestone tests.`,
-        );
+        pushNotice({
+          level: "warning",
+          title: "AST checks must pass first",
+          detail: `Finish and save ${targetPath} before running milestone tests.`,
+        });
       } else {
-        vscode.window.showErrorMessage(`HollowGit milestone failed (${res.code || "failed"}): ${res.error || "see HollowGit Output panel"}`);
+        pushNotice({
+          level: "error",
+          title: `Milestone failed (${res.code || "failed"})`,
+          detail: res.error || "See HollowGit Output panel.",
+        });
       }
       await selectTask(tid, false);
       return res;
     } catch (err) {
-      vscode.window.showErrorMessage(`HollowGit milestone error: ${err && err.message ? err.message : String(err)}`);
+      pushNotice({
+        level: "error",
+        title: "Milestone error",
+        detail: err && err.message ? err.message : String(err),
+      });
       return { ok: false, code: err.code || "error", error: err.message };
     }
   }
@@ -1296,9 +1424,9 @@ function createController(vscode, context, overrides = {}) {
       syncSidebar();
     }
     if (mode === "strict") {
-      vscode.window.showInformationMessage("HollowGit: Strict AST checks re-enabled for this repo.");
+      pushNotice({ level: "info", title: "Strict AST checks re-enabled", detail: "Guided verification is active again." });
     } else if (mode === "reset") {
-      vscode.window.showInformationMessage("HollowGit: Progress reset. Ready to practice again!");
+      pushNotice({ level: "info", title: "Progress reset", detail: "Ready to practice again!" });
     }
     return res;
   }
@@ -1317,7 +1445,11 @@ function createController(vscode, context, overrides = {}) {
     const ws = workspaceRoot();
     if (!ws) return null;
     const res = await bridge.materialize(ws);
-    vscode.window.showInformationMessage(`HollowGit materialized ${res.written} non-authorable file(s).`);
+    pushNotice({
+      level: "success",
+      title: `Materialized ${res.written} file(s)`,
+      detail: "Non-authorable project files updated in workspace.",
+    });
     return res;
   }
 
@@ -1331,6 +1463,9 @@ function createController(vscode, context, overrides = {}) {
     lmProxy,
     statusBar,
     ghostStatusBar,
+    pushNotice,
+    dismissNotice,
+    clearNoticeTimers,
     checkEnvironment,
     refreshRoadmap,
     toggleSettings,
@@ -1381,6 +1516,7 @@ function activate(context) {
     ctrl.diagnostics,
     ctrl.outputChannel,
     ctrl.lmProxy,
+    { dispose: () => ctrl.clearNoticeTimers() },
     vscode.window.registerWebviewViewProvider("hollowgit.panel", ctrl.sidebarProvider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),

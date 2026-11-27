@@ -357,7 +357,8 @@ test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and mi
   });
   const blockedRes = await blockedCtrl.openRepo();
   assert.equal(blockedRes, null);
-  assert.ok(blockedVscode.messages.error.some((m) => m.includes("missing required tools: Git")));
+  assert.equal(blockedVscode.messages.error.length, 0);
+  assert.ok(blockedCtrl.sidebarProvider.state.notices.some((n) => n.level === "error" && n.title.includes("Missing required tools: Git")));
 
   // 2. Full controller test: CodeLens, Diagnostics, isolated terminal, deps & milestone consent gates
   let milestoneCalls = 0;
@@ -741,7 +742,8 @@ test("Passing a task auto-opens next task file and shows passed-file CodeLens ba
     assert.equal(openedDocs.length, 1);
     assert.equal(openedDocs[0], path.join(ws, "exceptions.py"));
     assert.ok(fs.existsSync(path.join(ws, "exceptions.py")));
-    assert.ok(vscode.messages.info.some((m) => m.includes("Opened #2: exceptions.py")));
+    assert.equal(vscode.messages.info.length, 0);
+    assert.ok(ctrl.sidebarProvider.state.notices.some((n) => n.title.includes("Opened #2: exceptions.py")));
 
     // 2. Viewing the old passed spinner.py displays a CodeLens banner to jump back to active exceptions.py
     const passedDoc = makeMockDocument(path.join(ws, "spinner.py"), ["pass"]);
@@ -751,21 +753,45 @@ test("Passing a task auto-opens next task file and shows passed-file CodeLens ba
     assert.ok(passedLenses[1].command.title.includes("Open Active Task #2: exceptions.py"));
     assert.equal(passedLenses[1].command.command, "hollowgit.openTaskFile");
 
-    // 3. When autoOpenNextTask=false -> does NOT auto-open, shows actionable notification instead
+    // 3. When autoOpenNextTask=false -> does NOT auto-open, shows actionable in-extension banner instead
     await ctrl.setAutoOpenNextTask(false);
     openedDocs.length = 0;
     await ctrl.handleDocumentSaved({ uri: { fsPath: path.join(ws, "spinner.py") } });
     assert.equal(openedDocs.length, 0);
-    assert.ok(vscode.messages.info.some((m) => m.includes("Next task: #2 (exceptions.py)")));
+    assert.equal(vscode.messages.info.length, 0);
+    const nextNotice = ctrl.sidebarProvider.state.notices.find((n) => n.title.includes("Next task: #2 (exceptions.py)"));
+    assert.ok(nextNotice);
+    assert.equal(nextNotice.action.payload.type, "openTaskFile");
 
-    // 4. When showTaskNotifications=false -> suppresses popup while still advancing/opening next task
+    // 4. When showTaskNotifications=false -> suppresses in-extension banner while still advancing/opening next task
     await ctrl.setAutoOpenNextTask(true);
     await ctrl.setShowTaskNotifications(false);
-    const infoCountBefore = vscode.messages.info.length;
+    const noticeCountBefore = ctrl.sidebarProvider.state.notices.length;
     openedDocs.length = 0;
     await ctrl.handleDocumentSaved({ uri: { fsPath: path.join(ws, "spinner.py") } });
     assert.equal(openedDocs.length, 1);
-    assert.equal(vscode.messages.info.length, infoCountBefore);
+    assert.equal(ctrl.sidebarProvider.state.notices.length, noticeCountBefore);
+
+    // 5. In-extension Activity progress & Notice Center render inside Astryx sidebar (and dismiss works)
+    const activityHtml = renderSidebarHtml({
+      settingsOpen: true,
+      activity: { id: 1, title: "Preparing Dice_Rolling_Stimulator", detail: "Cloning repo & building plan..." },
+      notices: [
+        {
+          id: 99,
+          level: "success",
+          title: "Environment check passed",
+          detail: "All required tools are ready.",
+        },
+      ],
+    });
+    assert.ok(activityHtml.includes("Preparing Dice_Rolling_Stimulator"));
+    assert.ok(activityHtml.includes("hg-indeterminate-bar"));
+    assert.ok(activityHtml.includes("Environment check passed"));
+    const firstNoticeId = ctrl.sidebarProvider.state.notices[0].id;
+    ctrl.dismissNotice(firstNoticeId);
+    assert.equal(ctrl.sidebarProvider.state.notices.some((n) => n.id === firstNoticeId), false);
+    ctrl.clearNoticeTimers();
 
     ctrl.ghostController.dispose();
   } finally {
