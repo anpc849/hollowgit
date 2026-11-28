@@ -1161,7 +1161,9 @@ test("VS Code Built-in AI (vscode.lm) proxy authenticates, streams JSON, picks m
     assert.equal(data.model, "copilot-gpt-4o");
     assert.equal(data.choices[0].message.content, '{"tasks":[{"id":"t_1","title":"Build app.py"}]}');
     assert.equal(receivedPrompts.length, 1);
-    assert.equal(receivedPrompts[0].length, 2);
+    assert.equal(receivedPrompts[0].length, 1);
+    assert.ok(receivedPrompts[0][0].content.includes("Return JSON only."));
+    assert.ok(receivedPrompts[0][0].content.includes('{"tasks":[{"id":"t_1"}]}'));
 
     // QuickPick lets user pick a specific VS Code model
     const chosen = await ctrl.editLlmModel();

@@ -544,23 +544,60 @@ def _sanitise_readme_context(raw: dict, source_path: str, extracted_by: str) -> 
 
 
 def _extract_json_object(text: str) -> dict | None:
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        stripped = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", stripped)
-        stripped = re.sub(r"\n?```$", "", stripped).strip()
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    # Prefer fenced ```json ... ``` blocks even when surrounded by commentary.
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", stripped, re.IGNORECASE)
+    if fence_match:
+        stripped = fence_match.group(1).strip()
     try:
         parsed = json.loads(stripped)
-        return parsed if isinstance(parsed, dict) else None
+        if isinstance(parsed, dict):
+            return parsed
+        if isinstance(parsed, list):
+            return {"tasks": parsed}
     except ValueError:
-        start = stripped.find("{")
-        end = stripped.rfind("}")
-        if start >= 0 and end > start:
-            try:
-                parsed = json.loads(stripped[start : end + 1])
-                return parsed if isinstance(parsed, dict) else None
-            except ValueError:
-                return None
+        pass
+    start_obj = stripped.find("{")
+    end_obj = stripped.rfind("}")
+    if start_obj >= 0 and end_obj > start_obj:
+        try:
+            parsed = json.loads(stripped[start_obj : end_obj + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    start_arr = stripped.find("[")
+    end_arr = stripped.rfind("]")
+    if start_arr >= 0 and end_arr > start_arr:
+        try:
+            parsed = json.loads(stripped[start_arr : end_arr + 1])
+            if isinstance(parsed, list):
+                return {"tasks": parsed}
+        except ValueError:
+            pass
     return None
+
+
+def _extract_items_list(parsed: dict | None, key: str) -> list:
+    """Extract a list for ``key`` ('tasks' or 'phases'), tolerating schema wrappers & id-keyed dicts."""
+    if not isinstance(parsed, dict):
+        return []
+    raw = parsed.get(key)
+    if raw is None and isinstance(parsed.get("schema"), dict):
+        raw = parsed["schema"].get(key)
+    if raw is None and isinstance(parsed.get("data"), dict):
+        raw = parsed["data"].get(key)
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        out = []
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                out.append({"id": k, **v})
+        return out
+    return []
 
 
 def _build_system_prompt(lang_code: str, lang_name: str) -> str:
@@ -826,15 +863,17 @@ class OpenAICompatibleEnricher:
                     item["excerpt"] = slice_excerpt
             batch_items.append(item)
 
+        example_tid = batch_items[0]["id"] if batch_items else "t_001"
+        example_path = batch_items[0]["path"] if batch_items else "app.py"
         task_req_obj: dict = {
             "target_language": {"code": lang_code, "name": lang_name},
             "schema": {
                 "tasks": [{
-                    "id": "task_id",
+                    "id": f"EXACT id from input tasks, e.g. '{example_tid}'",
                     "title": "short action title",
                     "goal": "1-2 sentence goal",
                     "why_here": "why this task comes at this point in the roadmap",
-                    "walkthrough": [{"path": "file", "start_line": 1, "end_line": 10, "text": "prose"}],
+                    "walkthrough": [{"path": example_path, "start_line": 1, "end_line": 10, "text": "prose"}],
                     "senior_tradeoffs": ["concise tradeoff note"],
                 }]
             },
@@ -857,15 +896,16 @@ class OpenAICompatibleEnricher:
             in_tokens += ci
             out_tokens += co
             parsed = _extract_json_object(content)
-            if parsed is None or not isinstance(parsed.get("tasks"), list):
+            task_list = _extract_items_list(parsed, "tasks")
+            if not task_list:
                 repairs += 1
                 content, ci, co = self._call_chat(
                     system_prompt,
                     json.dumps({
                         **task_req_obj,
                         "repair": (
-                            "Previous response was invalid or truncated JSON. Return ONLY a concise valid JSON "
-                            "object with a 'tasks' array covering EVERY requested task id."
+                            "Previous response was invalid or missing 'tasks'. Return ONLY a valid JSON "
+                            "object {\"tasks\": [...]} using the EXACT 'id' string for every requested task."
                         ),
                     }, ensure_ascii=False),
                 )
@@ -873,6 +913,7 @@ class OpenAICompatibleEnricher:
                 in_tokens += ci
                 out_tokens += co
                 parsed = _extract_json_object(content)
+                task_list = _extract_items_list(parsed, "tasks")
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
             warnings.append(f"teaching batch {batch_label} failed: {exc}")
             return {
@@ -884,8 +925,8 @@ class OpenAICompatibleEnricher:
                 "warnings": warnings,
             }
 
-        if not parsed or not isinstance(parsed.get("tasks"), list):
-            warnings.append(f"teaching batch {batch_label} returned invalid JSON; kept deterministic fallback")
+        if not task_list:
+            warnings.append(f"teaching batch {batch_label} returned invalid or empty JSON; kept deterministic fallback")
             return {
                 "updates": updates,
                 "calls": calls,
@@ -896,17 +937,41 @@ class OpenAICompatibleEnricher:
             }
 
         by_tid = {t["id"]: t for t in subbatch}
+        # Map unique file path -> task id for models that echo path instead of opaque task id.
+        path_counts: dict[str, int] = {}
+        for t in subbatch:
+            p = t["target"]["files"][0]["path"]
+            path_counts[p] = path_counts.get(p, 0) + 1
+        unique_path_to_tid = {
+            t["target"]["files"][0]["path"]: t["id"]
+            for t in subbatch
+            if path_counts.get(t["target"]["files"][0]["path"]) == 1
+        }
 
-        def _collect(items_list: list) -> None:
-            for item in items_list:
-                if not isinstance(item, dict):
-                    continue
-                tid = item.get("id")
-                if tid not in by_tid:
+        def _resolve_tid(item: dict, idx: int, total_items: int, expected_order: list[str]) -> str | None:
+            for key in ("id", "task_id", "taskId"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip() in by_tid:
+                    return val.strip()
+            item_path = item.get("path")
+            if isinstance(item_path, str) and item_path.strip() in unique_path_to_tid:
+                return unique_path_to_tid[item_path.strip()]
+            # Positional 1:1 fallback when the LLM returned the exact same number of tasks in order.
+            if total_items == len(expected_order) and 0 <= idx < len(expected_order):
+                candidate = expected_order[idx]
+                if candidate not in updates:
+                    return candidate
+            return None
+
+        def _collect(items_list: list, expected_order: list[str]) -> None:
+            valid_dicts = [it for it in items_list if isinstance(it, dict)]
+            for idx, item in enumerate(valid_dicts):
+                tid = _resolve_tid(item, idx, len(valid_dicts), expected_order)
+                if tid is None or tid not in by_tid:
                     continue
                 updates[tid] = _sanitise_task_update(by_tid[tid], item, bounded_excerpts)
 
-        _collect(parsed["tasks"])
+        _collect(task_list, [t["id"] for t in subbatch])
 
         # If the LLM omitted some task IDs in this sub-batch, retry just the missing ones once.
         missing_items = [bi for bi in batch_items if bi["id"] not in updates]
@@ -920,10 +985,14 @@ class OpenAICompatibleEnricher:
                 in_tokens += ci
                 out_tokens += co
                 r_parsed = _extract_json_object(r_content)
-                if r_parsed and isinstance(r_parsed.get("tasks"), list):
-                    _collect(r_parsed["tasks"])
+                r_list = _extract_items_list(r_parsed, "tasks")
+                if r_list:
+                    _collect(r_list, [bi["id"] for bi in missing_items])
             except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
                 warnings.append(f"teaching batch {batch_label} missing-task retry failed: {exc}")
+
+        if not updates and subbatch:
+            warnings.append(f"teaching batch {batch_label} matched 0 of {len(subbatch)} requested task(s)")
 
         return {
             "updates": updates,
@@ -1155,7 +1224,8 @@ class OpenAICompatibleEnricher:
             in_tokens += ci
             out_tokens += co
             parsed = _extract_json_object(content)
-            if parsed is None:
+            phase_items = _extract_items_list(parsed, "phases")
+            if not phase_items:
                 repairs += 1
                 content, ci, co = self._call_chat(
                     system_prompt,
@@ -1168,15 +1238,19 @@ class OpenAICompatibleEnricher:
                 in_tokens += ci
                 out_tokens += co
                 parsed = _extract_json_object(content)
-            if parsed and isinstance(parsed.get("phases"), list):
+                phase_items = _extract_items_list(parsed, "phases")
+            if phase_items:
                 valid_ids = {p["id"] for p in enriched["phases"]}
                 by_pid = {}
-                for item in parsed["phases"]:
-                    if isinstance(item, dict) and item.get("id") in valid_ids:
+                for item in phase_items:
+                    if not isinstance(item, dict):
+                        continue
+                    pid_val = item.get("id") or item.get("phase_id") or item.get("phaseId")
+                    if pid_val in valid_ids:
                         name = _sanitise_prose(item.get("name", ""), 60)
                         summary = _sanitise_prose(item.get("summary", ""), 200)
                         if name:
-                            by_pid[item["id"]] = (name, summary)
+                            by_pid[pid_val] = (name, summary)
                 for phase in enriched["phases"]:
                     if phase["id"] in by_pid:
                         phase["name"], new_summary = by_pid[phase["id"]]
@@ -1223,8 +1297,12 @@ class OpenAICompatibleEnricher:
             enriched,
             window_size=PREGEN_WINDOW if initial_window is None else max(1, int(initial_window)),
         )
+        tasks_enriched_count = int(enriched["rolling_enrichment"].get("enriched_count", 0))
+        if window > 0 and tasks_enriched_count == 0 and not warnings:
+            warnings.append("LLM returned 0 matching task teaching updates")
         wall_s = time.monotonic() - started
-        status = "enriched" if (enriched_any and not warnings) else ("degraded" if warnings else "deterministic")
+        tasks_ok = (window == 0 and enriched_any) or (tasks_enriched_count > 0)
+        status = "enriched" if (tasks_ok and not warnings) else ("degraded" if warnings else "deterministic")
         enriched["teaching_status"] = status
         if warnings:
             enriched["warnings"].append({

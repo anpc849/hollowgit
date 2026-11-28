@@ -11,8 +11,8 @@ class ClientBridge {
     this.getExtraEnv = typeof options.getExtraEnv === "function" ? options.getExtraEnv : null;
   }
 
-  async run(args) {
-    const extraEnv = this.getExtraEnv ? await this.getExtraEnv() : {};
+  async run(args, { needsLlm = false } = {}) {
+    const extraEnv = (needsLlm && this.getExtraEnv) ? await this.getExtraEnv() : {};
     return new Promise((resolve, reject) => {
       const env = { ...process.env, ...(extraEnv || {}) };
       if (this.projectRoot) {
@@ -55,7 +55,7 @@ class ClientBridge {
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (languageLlm) args.push("--language-llm", languageLlm);
     if (!uploadExcerpts) args.push("--no-excerpts");
-    return this.run(args);
+    return this.run(args, { needsLlm: true });
   }
 
   refreshLanguage({ workspace, languageLlm, serverUrl, uploadExcerpts = true, forceRefresh = false }) {
@@ -64,7 +64,7 @@ class ClientBridge {
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (!uploadExcerpts) args.push("--no-excerpts");
     if (forceRefresh) args.push("--force-refresh");
-    return this.run(args);
+    return this.run(args, { needsLlm: true });
   }
 
   enrichNext({ workspace, startTaskId = null, windowSize = 10, serverUrl, forceRefresh = false }) {
@@ -73,7 +73,7 @@ class ClientBridge {
     if (serverUrl !== undefined && serverUrl !== null) args.push("--server-url", serverUrl || "local");
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (forceRefresh) args.push("--force-refresh");
-    return this.run(args);
+    return this.run(args, { needsLlm: true });
   }
 
   getRoadmap(workspace) {

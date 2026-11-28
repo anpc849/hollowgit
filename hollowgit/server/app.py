@@ -232,7 +232,10 @@ class AicoreService:
                 "issues": [i.as_dict() for i in issues],
             }
 
-        if not include_docs and enable_milestones:
+        should_cache = (not include_docs) and enable_milestones and (
+            (not use_llm) or final_plan.get("teaching_status") == "enriched"
+        )
+        if should_cache:
             self.cache.put(final_plan, repo_id, teaching_mode=cache_mode)
 
         return 200, {

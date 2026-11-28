@@ -562,7 +562,59 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                         self.end_headers()
                         return
 
-                    if mode["behavior"] == "repair_then_ok" and mode["calls"] == 1:
+                    if mode["behavior"] == "readme_only_empty_tasks":
+                        if "readme_content" in user_msg:
+                            content = json.dumps({
+                                "readme_context": {
+                                    "summary": "Only README succeeded.",
+                                    "architecture_notes": [],
+                                    "prerequisites": [],
+                                    "python_version": None,
+                                    "setup_commands": [],
+                                    "run_commands": [],
+                                    "test_commands": [],
+                                }
+                            })
+                        elif "phases" in user_msg:
+                            content = json.dumps({"phases": []})
+                        else:
+                            content = json.dumps({"tasks": []})
+                    elif mode["behavior"] == "loose_schema_and_task_id":
+                        if "readme_content" in user_msg:
+                            content = "Here is the JSON:\n```json\n" + json.dumps({
+                                "readme_context": {"summary": "Wrapped in prose."}
+                            }) + "\n```"
+                        elif "phases" in user_msg:
+                            content = json.dumps({
+                                "schema": {
+                                    "phases": [
+                                        {"phase_id": p["id"], "name": p["default_name"] + " VI", "summary": "OK"}
+                                        for p in user_msg["phases"]
+                                    ]
+                                }
+                            })
+                        else:
+                            req_tasks = user_msg.get("tasks", [])
+                            content = "Sure! ```json\n" + json.dumps({
+                                "schema": {
+                                    "tasks": [
+                                        {
+                                            "task_id": t["id"],
+                                            "title": f"VI {t['path']}",
+                                            "goal": f"Muc tieu {t['path']}",
+                                            "why_here": "Vi ly do kien truc.",
+                                            "walkthrough": [{
+                                                "path": t["path"],
+                                                "start_line": t["start_line"],
+                                                "end_line": t["end_line"],
+                                                "text": "Giai thich chi tiet.",
+                                            }],
+                                        }
+                                        for t in req_tasks
+                                    ]
+                                }
+                            }) + "\n```"
+                    elif mode["behavior"] == "repair_then_ok" and mode["calls"] == 1:
                         content = "NOT VALID JSON {"
                     elif "readme_content" in user_msg:
                         content = json.dumps({
@@ -651,15 +703,39 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                     self.assertGreater(task["confidence"]["teaching"], 0.0)
                 self.assertEqual(validate.validate_plan(res["plan"], ext.manifest), [])
 
-                # Now simulate OpenRouter outage -> degrades cleanly, never fails plan!
+                # Now simulate OpenRouter outage -> degrades cleanly, never fails plan, and NEVER caches degraded plan!
                 mode["behavior"] = "fail"
                 status2, res2 = _http_json(srv_url + "/v1/plans", {
                     "manifest": ext.manifest,
-                    "options": {"force_refresh": True},
+                    "options": {"force_refresh": True, "language_llm": "fr"},
                 })
                 self.assertEqual(status2, 200)
                 self.assertEqual(res2["plan"]["teaching_status"], "degraded")
                 self.assertEqual(validate.validate_plan(res2["plan"], ext.manifest), [])
+
+                # README succeeds but 0 tasks match -> MUST be "degraded" (never falsely "enriched") and NOT cached!
+                mode["behavior"] = "readme_only_empty_tasks"
+                status3, res3 = _http_json(srv_url + "/v1/plans", {
+                    "manifest": ext.manifest,
+                    "excerpts": excerpts,
+                    "options": {"language_llm": "vi"},
+                })
+                self.assertEqual(status3, 200)
+                self.assertEqual(res3["plan"]["teaching_status"], "degraded")
+                self.assertEqual(res3["plan"]["rolling_enrichment"]["enriched_count"], 0)
+
+                # Because degraded vi plan was NOT cached, retrying immediately with loose schema/task_id prose succeeds!
+                mode["behavior"] = "loose_schema_and_task_id"
+                status4, res4 = _http_json(srv_url + "/v1/plans", {
+                    "manifest": ext.manifest,
+                    "excerpts": excerpts,
+                    "options": {"language_llm": "vi"},
+                })
+                self.assertEqual(status4, 200)
+                self.assertEqual(res4["cached"], False)
+                self.assertEqual(res4["plan"]["teaching_status"], "enriched")
+                self.assertTrue(all(t["title"].startswith("VI ") for t in res4["plan"]["tasks"]))
+                self.assertTrue(all(t["teaching"].get("walkthrough") for t in res4["plan"]["tasks"]))
             finally:
                 httpd.shutdown()
                 httpd.server_close()

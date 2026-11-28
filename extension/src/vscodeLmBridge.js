@@ -56,17 +56,37 @@ function toLanguageModelMessages(vscode, messages) {
     ? factory.Assistant(txt)
     : { role: "assistant", content: txt });
 
-  const out = [];
+  const systemParts = [];
+  const rest = [];
   for (const msg of Array.isArray(messages) ? messages : []) {
     if (!msg || typeof msg !== "object") continue;
     const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content || "");
     if (!text) continue;
-    if (msg.role === "assistant") {
-      out.push(makeAssistant(text));
+    if (msg.role === "system") {
+      systemParts.push(text);
     } else {
-      // VS Code LanguageModelChatMessage supports User & Assistant; system instructions are passed as User.
-      out.push(makeUser(text));
+      rest.push({ role: msg.role, text });
     }
+  }
+
+  const out = [];
+  const sysPrefix = systemParts.length
+    ? `INSTRUCTIONS:\n${systemParts.join("\n\n")}\n\nIMPORTANT: Respond with ONLY a single valid JSON object. No markdown fences, no commentary.\n\nINPUT:\n`
+    : "";
+
+  let appliedPrefix = false;
+  for (const item of rest) {
+    if (item.role === "assistant") {
+      out.push(makeAssistant(item.text));
+    } else if (!appliedPrefix && sysPrefix) {
+      appliedPrefix = true;
+      out.push(makeUser(sysPrefix + item.text));
+    } else {
+      out.push(makeUser(item.text));
+    }
+  }
+  if (!appliedPrefix && sysPrefix) {
+    out.push(makeUser(sysPrefix.trim()));
   }
   return out;
 }
@@ -219,6 +239,7 @@ class VscodeLmProxy {
       for await (const fragment of chatResponse.text) {
         content += fragment;
       }
+      this._log(`model=${model.id || model.family || "vscode-lm"} response=${content.length} chars`);
       const promptChars = (body.messages || []).reduce((acc, m) => acc + String(m && m.content ? m.content : "").length, 0);
       this._sendJson(res, 200, {
         id: `vscode-lm-${Date.now()}`,

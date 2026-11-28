@@ -739,6 +739,7 @@ function createController(vscode, context, overrides = {}) {
       languageLlm,
       serverUrl,
       uploadExcerpts,
+      forceRefresh: true,
     });
     const res = await withSidebarActivity(
       `Updating teaching language to "${languageLlm}"`,
@@ -750,12 +751,24 @@ function createController(vscode, context, overrides = {}) {
       const detailRes = await bridge.getTaskDetail(ws, currentTaskId);
       activeDetail = detailRes.detail;
       ghostController.setTaskTarget(activeDetail);
+      if (!isGraduated()) {
+        blockTeachingController.setTaskTarget(activeDetail, { editor: vscode.window.activeTextEditor });
+      }
     }
     settingsOpen = false;
-    pushNotice({
-      level: "success",
-      title: `Teaching language updated to "${languageLlm}"`,
-    });
+    if (lastRoadmap && lastRoadmap.teaching_status !== "enriched") {
+      const warnMsg = (lastRoadmap.warnings || []).map((w) => w.message).filter(Boolean).join("; ");
+      pushNotice({
+        level: "warning",
+        title: `LLM teaching degraded (${lastRoadmap.teaching_status || "deterministic"})`,
+        detail: warnMsg || "Check HollowGit Output panel or switch LLM provider/model in Settings.",
+      });
+    } else {
+      pushNotice({
+        level: "success",
+        title: `Teaching language updated to "${languageLlm}"`,
+      });
+    }
     return lastRoadmap;
   }
 
@@ -1150,11 +1163,20 @@ function createController(vscode, context, overrides = {}) {
     const venvMsg = lastRoadmap.session && lastRoadmap.session.repo_env && lastRoadmap.session.repo_env.ready
       ? ` · isolated venv ready (${lastRoadmap.session.repo_env.creator})`
       : "";
-    pushNotice({
-      level: "success",
-      title: `Ready: ${path.basename(targetDir)}`,
-      detail: `${lastRoadmap.progress.total} tasks${venvMsg}. Opening project folder...`,
-    });
+    if (lastRoadmap && lastRoadmap.teaching_status && lastRoadmap.teaching_status !== "enriched") {
+      const warnMsg = (lastRoadmap.warnings || []).map((w) => w.message).filter(Boolean).join("; ");
+      pushNotice({
+        level: "warning",
+        title: `Opened ${path.basename(targetDir)} (LLM teaching degraded)`,
+        detail: warnMsg || "Click Apply language in Settings -> AI & Editor to retry LLM teaching.",
+      });
+    } else {
+      pushNotice({
+        level: "success",
+        title: `Ready: ${path.basename(targetDir)}`,
+        detail: `${lastRoadmap.progress.total} tasks${venvMsg}. Opening project folder...`,
+      });
+    }
     await switchProjectDir(targetDir);
     return { targetDir, roadmap: lastRoadmap };
   }
