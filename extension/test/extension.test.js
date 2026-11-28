@@ -1261,8 +1261,27 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
           why_here: "Dispatches incoming calls before handlers run.",
           history_note: "Added in commit 1",
           walkthrough: [
-            { path: "router.py", start_line: 1, end_line: 4, text: "Define route registry and normalize path keys." },
-            { path: "router.py", start_line: 5, end_line: 8, text: "Dispatch matching handler or raise NotFoundError." },
+            {
+              path: "router.py",
+              start_line: 1,
+              end_line: 4,
+              title: "Set up route registry",
+              text: "First, define route registry and normalize path keys.",
+              line_notes: [
+                { line: 1, symbol: "ROUTES", meaning: "Stores path-to-handler mappings." },
+                { line: 2, symbol: "register", meaning: "Registers a handler function for a path." },
+              ],
+            },
+            {
+              path: "router.py",
+              start_line: 5,
+              end_line: 8,
+              title: "Dispatch incoming route",
+              text: "Next, dispatch matching handler or raise NotFoundError.",
+              line_notes: [
+                { line: 5, symbol: "dispatch", meaning: "Looks up and calls the matching route handler." },
+              ],
+            },
           ],
           senior_tradeoffs: ["Prefer dict lookup over linear regex scan for static paths."],
         },
@@ -1435,11 +1454,13 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       assert.equal(decorationsByType.get(bt.palettes.active.top).length, 1);
       assert.equal(decorationsByType.get(bt.palettes.active.mid).length, 2);
       assert.equal(decorationsByType.get(bt.palettes.active.bot).length, 1);
-      assert.ok(decorationsByType.get(bt.palettes.active.top)[0].hoverMessage.value.includes("Define route registry"));
-      // Cursor is on line 2 != block header line 0 -> compact inline pill appears cleanly on line 0!
+      assert.ok(decorationsByType.get(bt.palettes.active.top)[0].hoverMessage.value.includes("First, define route registry"));
+      assert.ok(decorationsByType.get(bt.palettes.active.top)[0].hoverMessage.value.includes("Key Lines & Symbols"));
+      assert.ok(decorationsByType.get(bt.palettes.active.top)[0].hoverMessage.value.includes("`ROUTES`"));
+      // Cursor is on line 2 != block header line 0 -> compact inline pill uses crisp stepTitle on line 0!
       const pills = decorationsByType.get(bt.pillDecoration);
       assert.equal(pills.length, 1);
-      assert.ok(pills[0].renderOptions.after.contentText.startsWith("💡 [1/2] "));
+      assert.equal(pills[0].renderOptions.after.contentText, "💡 [1/2] Set up route registry");
 
       // Editor -> Sidebar sync: moving cursor to line 5 (inside block 2 L5-L8) updates sidebar activeBlockIndex
       // and paints green completedRail on block 1 (lines 0-3)
@@ -1454,7 +1475,8 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       assert.equal(threads.length, 1);
       assert.equal(threads[0].canReply, false);
       assert.equal(threads[0].collapsibleState, vscode.CommentThreadCollapsibleState.Expanded);
-      assert.ok(threads[0].comments[0].body.value.includes("Dispatch matching handler"));
+      assert.ok(threads[0].comments[0].body.value.includes("Next, dispatch matching handler"));
+      assert.ok(threads[0].comments[0].body.value.includes("`dispatch`"));
       assert.ok(threads[0].comments[0].body.value.includes("Prefer dict lookup"));
 
       // Save error keeps the outer block wrapper calm blue (NEVER paints the whole block red!)
@@ -1531,9 +1553,14 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
         activeBlockIndex: 1,
         settingsOpen: false,
       });
+      assert.ok(mainHtml.includes("Mentor Guide"));
       assert.ok(mainHtml.includes("Block 2/2"));
       assert.ok(mainHtml.includes("hg-walkthrough-item is-active"));
       assert.ok(mainHtml.includes("Active"));
+      assert.ok(mainHtml.includes("Dispatch incoming route"));
+      assert.ok(mainHtml.includes("Looks up and calls the matching route handler."));
+      // Inactive step stays compact (does NOT expand line_notes for non-active steps)
+      assert.equal(mainHtml.includes("Stores path-to-handler mappings."), false);
 
       const settingsHtml = renderSidebarHtml({
         roadmap: sampleRoadmap,

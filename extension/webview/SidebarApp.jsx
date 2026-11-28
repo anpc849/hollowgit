@@ -237,61 +237,132 @@ function ActiveTaskCard({ detail, activeBlockIndex = 0, onAction }) {
           ) : null}
 
           {Array.isArray(teaching.walkthrough) && teaching.walkthrough.length > 0 ? (
-            <VStack gap={1}>
-              <div className="hg-row-between">
-                <Text as="div" size="base" weight="semibold">Walkthrough</Text>
-                <Text size="sm" color="secondary" hasTabularNumbers>
-                  Block {Math.min(activeBlockIndex + 1, teaching.walkthrough.length)}/{teaching.walkthrough.length}
-                </Text>
-              </div>
-              <div className="hg-walkthrough-list">
-                {teaching.walkthrough.map((w, idx) => {
-                  const isActive = idx === activeBlockIndex;
-                  const isBefore = idx < activeBlockIndex;
-                  const itemCls = [
-                    "hg-walkthrough-item",
-                    isActive ? "is-active" : "",
-                    isBefore ? "is-done" : "",
-                  ].filter(Boolean).join(" ");
-                  const jumpPayload = {
+            <VStack gap={1.5}>
+              {(() => {
+                const steps = teaching.walkthrough;
+                const safeActive = Math.max(0, Math.min(activeBlockIndex, steps.length - 1));
+                const jumpToIdx = (targetIdx) => {
+                  const clamped = Math.max(0, Math.min(targetIdx, steps.length - 1));
+                  const targetStep = steps[clamped];
+                  if (!targetStep) return;
+                  onAction({
                     type: "jumpToBlock",
                     taskId: task.id,
-                    startLine: w.start_line,
-                    endLine: w.end_line,
-                    blockIndex: idx,
-                  };
-                  return (
-                    <div
-                      key={`${w.start_line}-${w.end_line}-${idx}`}
-                      role="button"
-                      tabIndex={0}
-                      className={itemCls}
-                      onClick={() => onAction(jumpPayload)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          onAction(jumpPayload);
-                        }
-                      }}
-                    >
-                      <div className="hg-row-between">
-                        <div className="hg-row">
-                          <StatusDot
-                            variant={isActive ? "accent" : (isBefore ? "success" : "neutral")}
-                            label={isActive ? "Active block" : (isBefore ? "Earlier block" : "Upcoming block")}
-                            isPulsing={isActive}
-                          />
-                          <Code>L{w.start_line}-{w.end_line}</Code>
-                        </div>
-                        {isActive ? <Badge variant="info" label="Active" /> : null}
+                    startLine: targetStep.start_line,
+                    endLine: targetStep.end_line,
+                    blockIndex: clamped,
+                  });
+                };
+                return (
+                  <>
+                    <div className="hg-row-between">
+                      <div className="hg-row">
+                        <Text as="div" size="base" weight="semibold">Mentor Guide</Text>
+                        <Text size="sm" color="secondary" hasTabularNumbers>
+                          · Block {safeActive + 1}/{steps.length}
+                        </Text>
                       </div>
-                      <Text as="div" size="sm">
-                        {w.text}
-                      </Text>
+                      {steps.length > 1 ? (
+                        <div className="hg-step-nav">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            label="Previous step"
+                            isDisabled={safeActive <= 0}
+                            onClick={() => jumpToIdx(safeActive - 1)}
+                          >
+                            ←
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            label="Next step"
+                            isDisabled={safeActive >= steps.length - 1}
+                            onClick={() => jumpToIdx(safeActive + 1)}
+                          >
+                            →
+                          </Button>
+                        </div>
+                      ) : null}
                     </div>
-                  );
-                })}
-              </div>
+
+                    <div className="hg-walkthrough-list">
+                      {steps.map((w, idx) => {
+                        const isActive = idx === safeActive;
+                        const isBefore = idx < safeActive;
+                        const lineNotes = Array.isArray(w.line_notes)
+                          ? w.line_notes.filter((n) => n && n.meaning)
+                          : [];
+                        const itemCls = [
+                          "hg-walkthrough-item",
+                          isActive ? "is-active" : "is-collapsed",
+                          isBefore ? "is-done" : "",
+                        ].filter(Boolean).join(" ");
+                        const lineLabel = w.start_line === w.end_line
+                          ? `L${w.start_line}`
+                          : `L${w.start_line}-${w.end_line}`;
+                        return (
+                          <div
+                            key={`${w.start_line}-${w.end_line}-${idx}`}
+                            role="button"
+                            tabIndex={0}
+                            className={itemCls}
+                            onClick={() => jumpToIdx(idx)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                jumpToIdx(idx);
+                              }
+                            }}
+                          >
+                            <div className="hg-row-between">
+                              <div className="hg-row" style={{ flex: 1, minWidth: 0 }}>
+                                <StatusDot
+                                  variant={isActive ? "accent" : (isBefore ? "success" : "neutral")}
+                                  label={isActive ? "Active step" : (isBefore ? "Completed step" : "Upcoming step")}
+                                  isPulsing={isActive}
+                                />
+                                <Code>{lineLabel}</Code>
+                                {w.title ? (
+                                  <span className="hg-step-title hg-truncate">{w.title}</span>
+                                ) : null}
+                              </div>
+                              {isActive ? <Badge variant="info" label="Active" /> : null}
+                            </div>
+
+                            {isActive ? (
+                              <div className="hg-step-body">
+                                <Text as="div" size="sm" className="hg-step-narrative">
+                                  {w.text}
+                                </Text>
+                                {lineNotes.length > 0 ? (
+                                  <div className="hg-line-notes">
+                                    {lineNotes.map((note, nIdx) => (
+                                      <div className="hg-line-note-row" key={nIdx}>
+                                        <div className="hg-line-note-head">
+                                          {note.line ? <Code size="inherit">L{note.line}</Code> : null}
+                                          {note.symbol ? <Code size="inherit">{note.symbol}</Code> : null}
+                                        </div>
+                                        <Text as="div" size="sm" color="secondary">
+                                          {note.meaning}
+                                        </Text>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : null}
+                              </div>
+                            ) : (
+                              <Text as="div" size="sm" color="secondary" className="hg-step-preview">
+                                {w.text}
+                              </Text>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                );
+              })()}
             </VStack>
           ) : null}
 

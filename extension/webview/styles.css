@@ -198,6 +198,65 @@ body.vscode-high-contrast-light .hg-root {
   border-left: 3px solid rgba(34, 197, 94, 0.55);
 }
 
+.hg-walkthrough-item.is-collapsed {
+  padding: 6px 10px;
+}
+
+.hg-step-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.hg-step-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--vscode-foreground, var(--color-text-primary));
+}
+
+.hg-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.hg-step-narrative {
+  line-height: 1.55;
+}
+
+.hg-step-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  opacity: 0.82;
+}
+
+.hg-line-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 6px;
+  background: var(--vscode-editor-background, rgba(0, 0, 0, 0.16));
+  border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.22));
+}
+
+.hg-line-note-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hg-line-note-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+
 .hg-check-row {
   display: flex;
   align-items: center;

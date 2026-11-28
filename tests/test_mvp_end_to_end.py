@@ -619,7 +619,15 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                                                     "path": "./" + t["path"],
                                                     "start_line": str(t["start_line"]),
                                                     "end_line": str(t["end_line"] + 5),
-                                                    "text": "Phan tich khoi lenh.",
+                                                    "title": "Khoi tao khoi lenh",
+                                                    "text": "Dau tien ta khai bao va phan tich khoi lenh.",
+                                                    "line_notes": [
+                                                        {
+                                                            "line": t["start_line"],
+                                                            "symbol": "main_sym",
+                                                            "meaning": "Bien/ham chinh dung trong buoc nay.",
+                                                        }
+                                                    ],
                                                 }],
                                                 "senior_tradeoffs": ["Giu code gon gang."],
                                             },
@@ -809,6 +817,9 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                 self.assertTrue(any(p["name"].startswith("Giai doan ") for p in res6["plan"]["phases"]))
                 self.assertTrue(all(t["title"].startswith("Xay dung ") for t in res6["plan"]["tasks"]))
                 self.assertTrue(all(t["teaching"].get("walkthrough") for t in res6["plan"]["tasks"]))
+                first_wt = res6["plan"]["tasks"][0]["teaching"]["walkthrough"][0]
+                self.assertEqual(first_wt.get("title"), "Khoi tao khoi lenh")
+                self.assertEqual(first_wt["line_notes"][0]["symbol"], "main_sym")
             finally:
                 httpd.shutdown()
                 httpd.server_close()

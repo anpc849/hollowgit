@@ -25,7 +25,17 @@ function extractTeachingBlocks(detail) {
     .map((w) => ({
       startLine: Math.max(sliceStart, Number(w.start_line)),
       endLine: Math.min(sliceEnd, Math.max(Number(w.start_line), Number(w.end_line) || Number(w.start_line))),
+      stepTitle: String(w.title || "").trim(),
       text: String(w.text).trim(),
+      lineNotes: Array.isArray(w.line_notes)
+        ? w.line_notes
+          .filter((n) => n && typeof n === "object" && String(n.meaning || "").trim())
+          .map((n) => ({
+            line: Number.isInteger(n.line) ? n.line : null,
+            symbol: String(n.symbol || "").trim(),
+            meaning: String(n.meaning || "").trim(),
+          }))
+        : [],
     }))
     .sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
 
@@ -42,7 +52,9 @@ function extractTeachingBlocks(detail) {
       startLine: item.startLine,
       endLine: item.endLine,
       title: task.title || targetPath,
+      stepTitle: item.stepTitle,
       explanation: item.text,
+      lineNotes: item.lineNotes,
       goal,
       whyHere,
       tradeoffs,
@@ -58,7 +70,9 @@ function extractTeachingBlocks(detail) {
     startLine: sliceStart,
     endLine: sliceEnd,
     title: task.title || targetPath,
+    stepTitle: "",
     explanation: goal || whyHere || `Reconstruct ${targetPath} (L${sliceStart}-${sliceEnd}).`,
+    lineNotes: [],
     goal,
     whyHere,
     tradeoffs,
@@ -118,21 +132,31 @@ function formatInlinePill(block, maxChars = 54) {
     return compactTag;
   }
   const prefix = `${compactTag} `;
-  const raw = String(block.explanation || "").replace(/\s+/g, " ").trim();
+  const preferred = String(block.stepTitle || block.explanation || "").replace(/\s+/g, " ").trim();
   const budget = Math.max(10, maxChars - prefix.length);
-  const body = raw.length > budget ? raw.slice(0, budget - 1) + "…" : raw;
+  const body = preferred.length > budget ? preferred.slice(0, budget - 1) + "…" : preferred;
   return prefix + body;
 }
 
 function buildBlockMarkdown(block, taskOrder) {
   const lines = [];
+  const stepLabel = block.stepTitle ? ` — ${block.stepTitle}` : "";
   const header = block.total > 1
-    ? `**💡 HollowGit #${taskOrder || ""} · Block ${block.index + 1}/${block.total}** (\`L${block.startLine}–${block.endLine}\`)`
-    : `**💡 HollowGit #${taskOrder || ""} · ${block.title}** (\`L${block.startLine}–${block.endLine}\`)`;
+    ? `**💡 HollowGit #${taskOrder || ""} · Block ${block.index + 1}/${block.total}${stepLabel}** (\`L${block.startLine}–${block.endLine}\`)`
+    : `**💡 HollowGit #${taskOrder || ""} · ${block.stepTitle || block.title}** (\`L${block.startLine}–${block.endLine}\`)`;
   lines.push(header);
   lines.push("");
   if (block.explanation) {
     lines.push(block.explanation);
+  }
+  if (Array.isArray(block.lineNotes) && block.lineNotes.length > 0) {
+    lines.push("");
+    lines.push("**Key Lines & Symbols:**");
+    for (const note of block.lineNotes) {
+      const lineTag = note.line ? `\`L${note.line}\` ` : "";
+      const symTag = note.symbol ? `**\`${note.symbol}\`** — ` : "";
+      lines.push(`- ${lineTag}${symTag}${note.meaning}`);
+    }
   }
   if (block.isWalkthrough && block.goal) {
     lines.push("");
