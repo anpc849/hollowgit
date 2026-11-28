@@ -239,7 +239,17 @@ class VscodeLmProxy {
       for await (const fragment of chatResponse.text) {
         content += fragment;
       }
-      this._log(`model=${model.id || model.family || "vscode-lm"} response=${content.length} chars`);
+      let topKeys = "";
+      try {
+        const cleaned = content.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+        const parsedPreview = JSON.parse(cleaned);
+        if (parsedPreview && typeof parsedPreview === "object" && !Array.isArray(parsedPreview)) {
+          topKeys = ` keys=${Object.keys(parsedPreview).join(",")}`;
+        }
+      } catch {
+        topKeys = " keys=non-json";
+      }
+      this._log(`model=${model.id || model.family || "vscode-lm"} response=${content.length} chars${topKeys}`);
       const promptChars = (body.messages || []).reduce((acc, m) => acc + String(m && m.content ? m.content : "").length, 0);
       this._sendJson(res, 200, {
         id: `vscode-lm-${Date.now()}`,

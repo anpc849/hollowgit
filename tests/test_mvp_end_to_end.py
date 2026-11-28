@@ -579,6 +579,55 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                             content = json.dumps({"phases": []})
                         else:
                             content = json.dumps({"tasks": []})
+                    elif mode["behavior"] == "echoed_input_only_no_prose":
+                        if "readme_content" in user_msg:
+                            content = json.dumps({"readme_context": {"summary": "Echo test"}})
+                        elif "phases" in user_msg:
+                            # Echo back input phases without localized name/summary
+                            content = json.dumps({"phases": user_msg["phases"]})
+                        else:
+                            # Echo back input tasks without title/goal/why_here/walkthrough
+                            content = json.dumps({"tasks": user_msg.get("tasks", [])})
+                    elif mode["behavior"] == "echoed_input_plus_schema_tasks":
+                        if "readme_content" in user_msg:
+                            content = json.dumps({"schema": {"readme_context": {"summary": "Schema README"}}})
+                        elif "phases" in user_msg:
+                            # Model echoed input "phases" AND put localized output inside "schema.phases"!
+                            content = json.dumps({
+                                "phases": user_msg["phases"],
+                                "schema": {
+                                    "phases": [
+                                        {"id": p["id"], "name": f"Giai doan {p['default_name']}", "summary": "Tom tat"}
+                                        for p in user_msg["phases"]
+                                    ]
+                                },
+                            })
+                        else:
+                            # Model echoed input "tasks" AND put Vietnamese teaching inside "schema.tasks" (nested teaching + str lines)!
+                            req_tasks = user_msg.get("tasks", [])
+                            content = json.dumps({
+                                "tasks": req_tasks,
+                                "schema": {
+                                    "tasks": [
+                                        {
+                                            "id": t["id"],
+                                            "title": f"Xay dung {t['path']}",
+                                            "teaching": {
+                                                "goal": f"Hieu cach {t['path']} hoat dong.",
+                                                "why_here": "Phu thuoc da san sang.",
+                                                "walkthrough": [{
+                                                    "path": "./" + t["path"],
+                                                    "start_line": str(t["start_line"]),
+                                                    "end_line": str(t["end_line"] + 5),
+                                                    "text": "Phan tich khoi lenh.",
+                                                }],
+                                                "senior_tradeoffs": ["Giu code gon gang."],
+                                            },
+                                        }
+                                        for t in req_tasks
+                                    ]
+                                },
+                            })
                     elif mode["behavior"] == "loose_schema_and_task_id":
                         if "readme_content" in user_msg:
                             content = "Here is the JSON:\n```json\n" + json.dumps({
@@ -736,6 +785,30 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                 self.assertEqual(res4["plan"]["teaching_status"], "enriched")
                 self.assertTrue(all(t["title"].startswith("VI ") for t in res4["plan"]["tasks"]))
                 self.assertTrue(all(t["teaching"].get("walkthrough") for t in res4["plan"]["tasks"]))
+                # Echoed input tasks with NO teaching prose MUST be rejected as degraded (never falsely enriched!)
+                mode["behavior"] = "echoed_input_only_no_prose"
+                status5, res5 = _http_json(srv_url + "/v1/plans", {
+                    "manifest": ext.manifest,
+                    "excerpts": excerpts,
+                    "options": {"language_llm": "ja"},
+                })
+                self.assertEqual(status5, 200)
+                self.assertEqual(res5["plan"]["teaching_status"], "degraded")
+                self.assertEqual(res5["plan"]["rolling_enrichment"]["enriched_count"], 0)
+
+                # Echoed input "tasks"/"phases" alongside real "schema.tasks"/"schema.phases" MUST pick the real output!
+                mode["behavior"] = "echoed_input_plus_schema_tasks"
+                status6, res6 = _http_json(srv_url + "/v1/plans", {
+                    "manifest": ext.manifest,
+                    "excerpts": excerpts,
+                    "options": {"language_llm": "ja"},
+                })
+                self.assertEqual(status6, 200)
+                self.assertEqual(res6["cached"], False)
+                self.assertEqual(res6["plan"]["teaching_status"], "enriched")
+                self.assertTrue(any(p["name"].startswith("Giai doan ") for p in res6["plan"]["phases"]))
+                self.assertTrue(all(t["title"].startswith("Xay dung ") for t in res6["plan"]["tasks"]))
+                self.assertTrue(all(t["teaching"].get("walkthrough") for t in res6["plan"]["tasks"]))
             finally:
                 httpd.shutdown()
                 httpd.server_close()
