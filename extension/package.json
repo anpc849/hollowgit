@@ -130,19 +130,19 @@
           "group": "navigation@1"
         },
         {
-          "command": "hollowgit.openIsolatedTerminal",
+          "command": "hollowgit.toggleSettings",
           "when": "view == hollowgit.panel",
           "group": "navigation@2"
         },
         {
-          "command": "hollowgit.refreshRoadmap",
+          "command": "hollowgit.openIsolatedTerminal",
           "when": "view == hollowgit.panel",
-          "group": "navigation@3"
+          "group": "1_actions@1"
         },
         {
-          "command": "hollowgit.toggleSettings",
+          "command": "hollowgit.refreshRoadmap",
           "when": "view == hollowgit.panel",
-          "group": "navigation@4"
+          "group": "1_actions@2"
         }
       ]
     },
@@ -158,28 +158,24 @@
           "type": "string",
           "enum": [
             "vscode-lm",
-            "auto",
             "ollama",
             "lmstudio",
             "openrouter",
             "openai",
             "gemini",
-            "custom",
-            "off"
+            "custom"
           ],
           "enumDescriptions": [
             "VS Code Built-in AI (GitHub Copilot / vscode.lm — default, no API key required)",
-            "Auto (use stored API key or environment variables, else deterministic offline)",
             "Ollama (Local, Free — http://127.0.0.1:11434/v1, no API key required)",
             "LM Studio (Local, Free — http://127.0.0.1:1234/v1, no API key required)",
             "OpenRouter (BYOK)",
             "OpenAI (BYOK)",
             "Google Gemini OpenAI-compatible (BYOK)",
-            "Custom OpenAI-compatible endpoint",
-            "Off (100% deterministic offline mode)"
+            "Custom OpenAI-compatible endpoint"
           ],
           "default": "vscode-lm",
-          "description": "LLM provider for optional multi-language architecture and task walkthroughs."
+          "description": "Required LLM provider for HollowGit architecture and task teaching walkthroughs."
         },
         "hollowgit.llmModel": {
           "type": "string",

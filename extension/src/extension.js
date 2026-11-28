@@ -58,10 +58,67 @@ function createController(vscode, context, overrides = {}) {
     return vscodeLmModels;
   }
 
+  const ALLOWED_LLM_PROVIDERS = new Set(["vscode-lm", "ollama", "lmstudio", "openrouter", "openai", "gemini", "custom"]);
+
+  function currentLlmProvider() {
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const raw = (conf.get("llmProvider", "vscode-lm") || "vscode-lm").trim();
+    return ALLOWED_LLM_PROVIDERS.has(raw) ? raw : "vscode-lm";
+  }
+
+  async function checkLlmReady() {
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const provider = currentLlmProvider();
+    const baseUrl = (conf.get("llmBaseUrl", "") || "").trim();
+    const apiKey = (await secrets.get(SECRET_API_KEY)) || "";
+    hasApiKey = Boolean(apiKey);
+
+    if (provider === "vscode-lm") {
+      const models = await refreshVscodeLmModels();
+      if (!models.length) {
+        return {
+          ok: false,
+          provider,
+          reason: "No VS Code Built-in AI model detected. Sign in to GitHub Copilot (Free or Pro) or switch to Ollama / OpenRouter / OpenAI / Gemini in Settings.",
+        };
+      }
+      return { ok: true, provider, models };
+    }
+
+    if (provider === "openrouter" || provider === "openai" || provider === "gemini") {
+      const envKey = process.env.HOLLOWGIT_LLM_API_KEY
+        || (provider === "openrouter" ? (process.env.OPENROUTER_API_KEY || process.env.OPENROUTER_KEY) : "")
+        || (provider === "openai" ? process.env.OPENAI_API_KEY : "")
+        || (provider === "gemini" ? process.env.GEMINI_API_KEY : "");
+      if (!apiKey && !envKey) {
+        return {
+          ok: false,
+          provider,
+          reason: `An API key is required for "${provider}". Set your API key or switch to VS Code Built-in AI / Ollama in Settings.`,
+        };
+      }
+      return { ok: true, provider };
+    }
+
+    if (provider === "custom") {
+      if (!baseUrl && !process.env.HOLLOWGIT_LLM_BASE_URL) {
+        return {
+          ok: false,
+          provider,
+          reason: "Custom LLM provider requires a Base URL in Settings -> AI & Editor.",
+        };
+      }
+      return { ok: true, provider };
+    }
+
+    // Local free providers (ollama / lmstudio) have built-in loopback defaults and require no key.
+    return { ok: true, provider };
+  }
+
   async function buildLlmEnv() {
     const conf = vscode.workspace.getConfiguration("hollowgit");
     const env = {};
-    const provider = (conf.get("llmProvider", "vscode-lm") || "vscode-lm").trim();
+    const provider = currentLlmProvider();
     const model = (conf.get("llmModel", "") || "").trim();
     const baseUrl = (conf.get("llmBaseUrl", "") || "").trim();
     const apiKey = (await secrets.get(SECRET_API_KEY)) || "";
@@ -77,15 +134,15 @@ function createController(vscode, context, overrides = {}) {
       if (!lmWarnedMissing) {
         lmWarnedMissing = true;
         pushNotice({
-          level: "warning",
-          title: "VS Code Built-in AI unavailable",
-          detail: `${lmRes.reason} Falling back to deterministic mode.`,
+          level: "error",
+          title: "LLM Teaching is required",
+          detail: `${lmRes.reason} Sign in to Copilot or choose another LLM provider in Settings.`,
         });
       }
-      return { HOLLOWGIT_LLM_PROVIDER: "off" };
+      throw new Error(`LLM teaching is required: ${lmRes.reason}`);
     }
 
-    if (provider && provider !== "auto") env.HOLLOWGIT_LLM_PROVIDER = provider;
+    env.HOLLOWGIT_LLM_PROVIDER = provider;
     if (model) env.HOLLOWGIT_LLM_MODEL = model;
     if (baseUrl) env.HOLLOWGIT_LLM_BASE_URL = baseUrl;
     if (apiKey) env.HOLLOWGIT_LLM_API_KEY = apiKey;
@@ -112,6 +169,7 @@ function createController(vscode, context, overrides = {}) {
   let activeBlockIndex = 0;
   let lastPreflight = null;
   let settingsOpen = false;
+  let settingsTab = "ai";
   let autoTerminalOpened = false;
   let activeActivity = null;
   let notices = [];
@@ -232,8 +290,9 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "switchProjectDir") await switchProjectDir(msg.dir);
       else if (msg.type === "deleteProjectDir") await deleteProject(msg.dir);
       else if (msg.type === "toggleSettings") await toggleSettings();
-      else if (msg.type === "openSettings") await toggleSettings(true);
+      else if (msg.type === "openSettings") await toggleSettings(true, msg.tab);
       else if (msg.type === "closeSettings") await toggleSettings(false);
+      else if (msg.type === "setSettingsTab") setSettingsTab(msg.value);
       else if (msg.type === "setLanguageLlm") await setLanguageLlm(msg.value);
       else if (msg.type === "setLlmProvider") await setLlmProvider(msg.value);
       else if (msg.type === "setLlmApiKey") await setLlmApiKey();
@@ -311,7 +370,7 @@ function createController(vscode, context, overrides = {}) {
       autoOpenNextTask: conf.get("autoOpenNextTask", true),
       showTaskNotifications: conf.get("showTaskNotifications", true),
       languageLlm: currentLanguageLlm(),
-      llmProvider: conf.get("llmProvider", "vscode-lm") || "vscode-lm",
+      llmProvider: currentLlmProvider(),
       llmModel: conf.get("llmModel", "") || "",
       llmBaseUrl: conf.get("llmBaseUrl", "") || "",
       hasApiKey,
@@ -321,6 +380,7 @@ function createController(vscode, context, overrides = {}) {
       activity: activeActivity,
       notices: notices.slice(),
       settingsOpen,
+      settingsTab,
       ...extra,
     });
     updateStatusBars();
@@ -328,8 +388,18 @@ function createController(vscode, context, overrides = {}) {
     syncCustomTabContext();
   }
 
-  async function toggleSettings(forceState) {
+  function setSettingsTab(tab) {
+    const allowed = new Set(["ai", "projects", "system"]);
+    settingsTab = allowed.has(tab) ? tab : "ai";
+    syncSidebar();
+    return settingsTab;
+  }
+
+  async function toggleSettings(forceState, tab = null) {
     settingsOpen = typeof forceState === "boolean" ? forceState : !settingsOpen;
+    if (tab && ["ai", "projects", "system"].includes(tab)) {
+      settingsTab = tab;
+    }
     hasApiKey = Boolean(await secrets.get(SECRET_API_KEY));
     if (settingsOpen) {
       await refreshVscodeLmModels();
@@ -342,8 +412,7 @@ function createController(vscode, context, overrides = {}) {
   }
 
   async function setLlmProvider(provider) {
-    const allowed = new Set(["vscode-lm", "auto", "ollama", "lmstudio", "openrouter", "openai", "gemini", "custom", "off"]);
-    const next = allowed.has(provider) ? provider : "vscode-lm";
+    const next = ALLOWED_LLM_PROVIDERS.has(provider) ? provider : "vscode-lm";
     const conf = vscode.workspace.getConfiguration("hollowgit");
     if (typeof conf.update === "function") {
       await conf.update("llmProvider", next, true);
@@ -650,6 +719,17 @@ function createController(vscode, context, overrides = {}) {
   async function applyLanguageToRepo() {
     const ws = workspaceRoot();
     if (!ws || !lastRoadmap) return null;
+    const llmReady = await checkLlmReady();
+    if (!llmReady.ok) {
+      settingsOpen = true;
+      settingsTab = "ai";
+      pushNotice({
+        level: "error",
+        title: "LLM Teaching is required",
+        detail: llmReady.reason,
+      });
+      return null;
+    }
     const conf = vscode.workspace.getConfiguration("hollowgit");
     const languageLlm = currentLanguageLlm();
     const serverUrl = conf.get("serverUrl", "local") || "local";
@@ -688,6 +768,7 @@ function createController(vscode, context, overrides = {}) {
     });
     if (showNotification) {
       settingsOpen = true;
+      settingsTab = "system";
     }
     if (showNotification) {
       if (lastPreflight.ready) {
@@ -983,10 +1064,22 @@ function createController(vscode, context, overrides = {}) {
     if (!env.ready) {
       const missing = env.checks.filter((c) => c.required && !c.ok).map((c) => c.label).join(", ");
       settingsOpen = true;
+      settingsTab = "system";
       pushNotice({
         level: "error",
         title: `Missing required tools: ${missing}`,
-        detail: "Fix them in Settings -> Environment first.",
+        detail: "Fix them in Settings -> System first.",
+      });
+      return null;
+    }
+    const llmReady = await checkLlmReady();
+    if (!llmReady.ok) {
+      settingsOpen = true;
+      settingsTab = "ai";
+      pushNotice({
+        level: "error",
+        title: "LLM Teaching is required",
+        detail: llmReady.reason,
       });
       return null;
     }
@@ -1546,8 +1639,10 @@ function createController(vscode, context, overrides = {}) {
     dismissNotice,
     clearNoticeTimers,
     checkEnvironment,
+    checkLlmReady,
     refreshRoadmap,
     toggleSettings,
+    setSettingsTab,
     setLanguageLlm,
     setLlmProvider,
     setLlmApiKey,

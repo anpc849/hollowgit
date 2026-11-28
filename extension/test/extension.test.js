@@ -300,22 +300,30 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
   assert.equal(mainHtml.includes("Environment &amp; Isolation"), false);
   assert.equal(mainHtml.includes("Practice Projects"), false);
 
-  // Settings view: contains Astryx controls for language_llm (10 languages), Ghost Mode, Preview Lines, Env & Projects
-  const settingsHtml = renderSidebarHtml({ ...baseState, ghostLines: 10, settingsOpen: true });
+  // Settings view (3 compact tabs): AI & Editor, Projects, and System
+  const settingsAiHtml = renderSidebarHtml({ ...baseState, ghostLines: 10, settingsOpen: true, settingsTab: "ai" });
   assert.equal(LLM_LANGUAGES.length, 10);
-  assert.ok(settingsHtml.includes("language_llm"));
-  assert.ok(settingsHtml.includes("Ghost Code Mode"));
-  assert.ok(settingsHtml.includes("Ghost Preview Lines"));
-  assert.ok(settingsHtml.includes("10 lines"));
-  assert.ok(settingsHtml.includes("Tiếng Việt / Vietnamese (vi)"));
-  assert.ok(settingsHtml.includes("Environment &amp; Isolation"));
-  assert.ok(settingsHtml.includes("Isolated Repo Env"));
-  assert.ok(settingsHtml.includes("Python 3.12.3 (uv)"));
-  assert.ok(settingsHtml.includes("README.md (LLM)"));
-  assert.ok(settingsHtml.includes("python3-tk"));
-  assert.ok(settingsHtml.includes("Change Python"));
-  assert.ok(settingsHtml.includes("Practice Projects"));
-  assert.ok(settingsHtml.includes("Apply &quot;vi&quot; to Current Repo") || settingsHtml.includes('Apply "vi" to Current Repo'));
+  assert.equal(LLM_PROVIDERS.some((p) => p.id === "off"), false);
+  assert.ok(settingsAiHtml.includes("AI Teaching"));
+  assert.ok(settingsAiHtml.includes("Required"));
+  assert.ok(settingsAiHtml.includes("language_llm"));
+  assert.ok(settingsAiHtml.includes("Ghost Code Mode"));
+  assert.ok(settingsAiHtml.includes("Ghost Preview Lines"));
+  assert.ok(settingsAiHtml.includes("10 lines"));
+  assert.ok(settingsAiHtml.includes("Tiếng Việt / Vietnamese (vi)"));
+  assert.ok(settingsAiHtml.includes("Apply &quot;vi&quot; to Current Repo") || settingsAiHtml.includes('Apply "vi" to Current Repo'));
+
+  const settingsProjectsHtml = renderSidebarHtml({ ...baseState, settingsOpen: true, settingsTab: "projects" });
+  assert.ok(settingsProjectsHtml.includes("Practice Projects"));
+  assert.equal(settingsProjectsHtml.includes("Open New Repository"), false);
+
+  const settingsSystemHtml = renderSidebarHtml({ ...baseState, settingsOpen: true, settingsTab: "system" });
+  assert.ok(settingsSystemHtml.includes("Environment &amp; Isolation"));
+  assert.ok(settingsSystemHtml.includes("Isolated Repo Env"));
+  assert.ok(settingsSystemHtml.includes("Python 3.12.3 (uv)"));
+  assert.ok(settingsSystemHtml.includes("README.md (LLM)"));
+  assert.ok(settingsSystemHtml.includes("python3-tk"));
+  assert.ok(settingsSystemHtml.includes("Change Python"));
 });
 
 test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and milestone gates", async () => {
@@ -513,6 +521,15 @@ test("openRepo creates project subfolder (never nested) and reloads VS Code into
     });
 
     await ctrl.setLanguageLlm("vi");
+    // Mandatory LLM Teaching gate: blocks openRepo when vscode-lm has no available model, opening Settings -> AI
+    const blockedNoLlm = await ctrl.openRepo();
+    assert.equal(blockedNoLlm, null);
+    assert.equal(ctrl.sidebarProvider.state.settingsOpen, true);
+    assert.equal(ctrl.sidebarProvider.state.settingsTab, "ai");
+    assert.ok(ctrl.sidebarProvider.state.notices.some((n) => n.title.includes("LLM Teaching is required")));
+
+    // Once a valid LLM provider is ready (e.g. Ollama local), openRepo proceeds cleanly
+    await ctrl.setLlmProvider("ollama");
     const out = await ctrl.openRepo();
     const expectedSubfolder = path.join(practiceRoot, "PocketFlow");
     assert.equal(initWorkspaceArg, expectedSubfolder);
@@ -569,9 +586,10 @@ test("openRepo creates project subfolder (never nested) and reloads VS Code into
     delCtrl.ghostController.dispose();
     delCtrl.blockTeachingController.dispose();
 
-    // Settings SSR renders Delete button inside Practice Projects
+    // Settings SSR (Projects tab) renders Delete button inside Practice Projects
     const settingsHtml = renderSidebarHtml({
       settingsOpen: true,
+      settingsTab: "projects",
       projects: [{ dir: "/tmp/p1", folderName: "sample-good", repoLabel: "local/sample-good", passed: 1, total: 2, isCurrent: true }],
     });
     assert.ok(settingsHtml.includes("Practice Projects"));
@@ -895,7 +913,7 @@ test("Graduated / Free-Edit Mode pauses AST checks, clears Ghost/CodeLens, and r
 
     const mainHtml = renderSidebarHtml({ roadmap: gradRoadmap, detail: gradDetail, settingsOpen: false });
     assert.ok(mainHtml.includes("Completed — Free-Edit Mode"));
-    const settingsHtml = renderSidebarHtml({ roadmap: gradRoadmap, detail: gradDetail, settingsOpen: true });
+    const settingsHtml = renderSidebarHtml({ roadmap: gradRoadmap, detail: gradDetail, settingsOpen: true, settingsTab: "projects" });
     assert.ok(settingsHtml.includes("Resume Strict AST Checks"));
 
     let onSaveCalls = 0;
@@ -934,18 +952,27 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
   assert.equal(localProbe.ok, true);
   assert.ok(localProbe.detail.includes("Local-First"));
 
-  // 2. Settings view renders AI Provider (BYOK / Ollama) + Local-First status
+  // 2. Settings view renders AI Teaching (Required) on AI tab and Planning Mode on System tab
   assert.ok(LLM_PROVIDERS.some((p) => p.id === "ollama"));
-  const settingsHtml = renderSidebarHtml({
+  assert.equal(LLM_PROVIDERS.some((p) => p.id === "off"), false);
+  const settingsAiHtml = renderSidebarHtml({
     settingsOpen: true,
+    settingsTab: "ai",
     llmProvider: "ollama",
     hasApiKey: false,
     serverUrl: "local",
   });
-  assert.ok(settingsHtml.includes("AI Provider (BYOK / Local LLM)"));
-  assert.ok(settingsHtml.includes("Ollama (Local, Free)"));
-  assert.ok(settingsHtml.includes("Local-First (Zero Server)"));
-  assert.ok(settingsHtml.includes("no key needed"));
+  assert.ok(settingsAiHtml.includes("AI Teaching"));
+  assert.ok(settingsAiHtml.includes("Required"));
+  assert.ok(settingsAiHtml.includes("Ollama (Local, Free)"));
+  assert.ok(settingsAiHtml.includes("no key needed"));
+
+  const settingsSysHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "system",
+    serverUrl: "local",
+  });
+  assert.ok(settingsSysHtml.includes("Local-First"));
 
   // 3. SecretStorage stores API key out of workspace settings & injects env into bridge
   const secretMap = new Map();
