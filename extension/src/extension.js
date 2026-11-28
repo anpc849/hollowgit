@@ -1469,7 +1469,11 @@ function createController(vscode, context, overrides = {}) {
       diagnostics.updateForFile(ws, rel, res.checks || [], activeDetail ? activeDetail.directives : []);
 
       if (res.regressed && res.regressed.length) {
-        blockTeachingController.setErrorState(vscode.window.activeTextEditor);
+        blockTeachingController.setErrorState(
+          vscode.window.activeTextEditor,
+          res.checks || [],
+          activeDetail ? activeDetail.directives : [],
+        );
         pushNotice({
           level: "warning",
           title: `Edit regressed ${res.regressed.join(", ")}`,
@@ -1489,7 +1493,11 @@ function createController(vscode, context, overrides = {}) {
           });
         }
       } else if (Array.isArray(res.checks) && res.checks.some((c) => !c.ok)) {
-        blockTeachingController.setErrorState(vscode.window.activeTextEditor);
+        blockTeachingController.setErrorState(
+          vscode.window.activeTextEditor,
+          res.checks || [],
+          activeDetail ? activeDetail.directives : [],
+        );
       }
       if (currentTaskId) {
         await selectTask(currentTaskId, false, { preserveVisualState: true });
@@ -1591,7 +1599,17 @@ function createController(vscode, context, overrides = {}) {
     if (res.roadmap) lastRoadmap = res.roadmap;
     diagnostics.updateForFile(ws, relPath, res.checks || [], detailRes.detail.directives || []);
     if (res.task_passed) {
+      blockTeachingController.triggerPassFlash(vscode.window.activeTextEditor);
       await advanceAfterTaskPass(currentTaskId, relPath, res.roadmap);
+      return res;
+    }
+    if (Array.isArray(res.checks) && res.checks.some((c) => !c.ok)) {
+      blockTeachingController.setErrorState(
+        vscode.window.activeTextEditor,
+        res.checks || [],
+        detailRes.detail.directives || [],
+      );
+      await selectTask(currentTaskId, false, { preserveVisualState: true });
       return res;
     }
     await selectTask(currentTaskId, false);

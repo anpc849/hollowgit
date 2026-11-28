@@ -7,7 +7,12 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { validateGitHubUrl, validateSourceInput } = require("../src/urlValidator");
 const { createController } = require("../src/extension");
-const { computeGhostSuggestion, computeSmartTabAction, formatCompactHint } = require("../src/ghostText");
+const {
+  computeGhostSuggestion,
+  computeSmartTabAction,
+  findLineMismatches,
+  formatCompactHint,
+} = require("../src/ghostText");
 const { extractTeachingBlocks, resolveActiveBlock, formatInlinePill } = require("../src/blockTeaching");
 const { parseErrorLine } = require("../src/editorUX");
 const {
@@ -241,6 +246,53 @@ test("computeGhostSuggestion handles empty files, mid-line typing, comments, bla
   assert.ok(hint.length <= 48);
   assert.ok(hint.includes("ch.parallel.ai/mcp\""));
   assert.equal(hint.includes("ENDPOINT ="), false);
+
+  // Typo on a previous line (e.g. missing 's' in `LANGUAGES.item()`) must NOT cause the
+  // next line to repeat the same suggestion; it advances to `language_codes = []` AND
+  // flags ONLY the typo'd line in findLineMismatches.
+  const translateTarget = [
+    "from googletrans import Translator, LANGUAGES",
+    "translator = Translator()",
+    "",
+    "language_options = LANGUAGES.items()",
+    "language_codes = []",
+    "language_names = []",
+  ].join("\n");
+  const docWithTypo = [
+    "from googletrans import Translator, LANGUAGES",
+    "translator = Translator()",
+    "",
+    "language_options = LANGUAGES.item()",
+    "",
+  ];
+  const sNext = computeGhostSuggestion(docWithTypo, 4, 0, translateTarget, 2);
+  assert.equal(sNext.kind, "inline");
+  assert.equal(sNext.text, "language_codes = []\nlanguage_names = []");
+  assert.equal(sNext.targetLineNumber, 5);
+
+  const mismatches = findLineMismatches(docWithTypo, translateTarget, 4);
+  assert.equal(mismatches.length, 1);
+  assert.equal(mismatches[0].docLine0, 3);
+  assert.equal(mismatches[0].targetLine, "language_options = LANGUAGES.items()");
+
+  // Typing a valid prefix on the active cursor line is NOT flagged as a mismatch
+  const docTypingPrefix = [
+    "from googletrans import Translator, LANGUAGES",
+    "translator = Translator()",
+    "",
+    "language_options = LANG",
+  ];
+  assert.equal(findLineMismatches(docTypingPrefix, translateTarget, 3).length, 0);
+
+  // Fixing the typo clears all mismatches immediately
+  const docFixed = [
+    "from googletrans import Translator, LANGUAGES",
+    "translator = Translator()",
+    "",
+    "language_options = LANGUAGES.items()",
+    "",
+  ];
+  assert.equal(findLineMismatches(docFixed, translateTarget, 4).length, 0);
 });
 
 test("Unified sidebar keeps main view clean and moves Env + Projects + language_llm into Settings", () => {
@@ -1405,14 +1457,53 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       assert.ok(threads[0].comments[0].body.value.includes("Dispatch matching handler"));
       assert.ok(threads[0].comments[0].body.value.includes("Prefer dict lookup"));
 
-      // Save error switches wrapper to red "error" palette AND preserves it across post-save selectTask()
+      // Save error keeps the outer block wrapper calm blue (NEVER paints the whole block red!)
+      // and highlights ONLY the exact failing line (line 2 -> 0-based index 1) in red!
       await ctrl.handleDocumentSaved({ uri: { fsPath: targetFile } });
-      assert.equal(bt.visualState, "error");
-      assert.equal(decorationsByType.get(bt.palettes.error.top).length, 1);
-
-      // Editing clears error back to active blue
-      bt.clearErrorOnEdit(editor);
       assert.equal(bt.visualState, "active");
+      assert.equal(decorationsByType.get(bt.palettes.error.top).length, 0);
+      assert.equal(decorationsByType.get(bt.palettes.active.top).length, 1);
+      const saveErrLines = decorationsByType.get(bt.errorLineDecoration);
+      assert.equal(saveErrLines.length, 1);
+      assert.equal(saveErrLines[0].range.start.line, 1);
+
+      // Live typo detection: typing a single typo on line 2 (`def regiser(p, fn):`) while cursor
+      // is on line 3 highlights ONLY line 2 in red (with inline hint) and keeps block wrapper blue!
+      editor.document = makeMockDocument(targetFile, [
+        "ROUTES = {}",
+        "def regiser(p, fn):",
+        "    ROUTES[p] = fn",
+        "",
+        "def dispatch(p):",
+        "    if p not in ROUTES:",
+        "        raise KeyError(p)",
+        "    return ROUTES[p]()",
+      ]);
+      editor.selection = new vscode.Selection(new vscode.Position(2, 4), new vscode.Position(2, 4));
+      bt.clearErrorOnEdit(editor);
+      assert.notEqual(bt.visualState, "error");
+      assert.equal(decorationsByType.get(bt.palettes.error.top).length, 0);
+      const liveErrLines = decorationsByType.get(bt.errorLineDecoration);
+      assert.equal(liveErrLines.length, 1);
+      assert.equal(liveErrLines[0].range.start.line, 1);
+      const liveErrHints = decorationsByType.get(bt.errorLineHintDecoration);
+      assert.equal(liveErrHints.length, 1);
+      assert.equal(liveErrHints[0].range.start.line, 1);
+
+      // Fixing the typo clears per-line red highlight immediately!
+      editor.document = makeMockDocument(targetFile, [
+        "ROUTES = {}",
+        "def register(p, fn):",
+        "    ROUTES[p] = fn",
+        "",
+        "def dispatch(p):",
+        "    if p not in ROUTES:",
+        "        raise KeyError(p)",
+        "    return ROUTES[p]()",
+      ]);
+      bt.clearErrorOnEdit(editor);
+      assert.equal(decorationsByType.get(bt.errorLineDecoration).length, 0);
+      assert.equal(decorationsByType.get(bt.errorLineHintDecoration).length, 0);
 
       // Sidebar -> Editor sync: jumpToBlock moves selection, reveals range, and pulses wrapper
       await ctrl.jumpToBlock({ taskId: "t_1", startLine: 1, blockIndex: 0 });

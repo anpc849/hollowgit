@@ -1,6 +1,8 @@
 "use strict";
 
 const path = require("path");
+const { parseErrorLine } = require("./editorUX");
+const { findLineMismatches, formatCompactHint } = require("./ghostText");
 
 /**
  * Extract ordered 1-based teaching blocks for the active task.
@@ -212,7 +214,8 @@ class BlockTeachingController {
     this.activeDetail = null;
     this.blocks = [];
     this.activeBlockIndex = 0;
-    this.visualState = "active"; // "active" | "pulse" | "error" | "pass"
+    this.visualState = "active"; // "active" | "pulse" | "pass"
+    this.saveErrorLines = new Map(); // 0-based line -> diagnostic message from last save/check
     this._stateTimer = null;
     this._lastTargetKey = "";
     this._pinnedBlockIndex = null;
@@ -240,6 +243,28 @@ class BlockTeachingController {
     const createDec = (opts) => (vscode.window && typeof vscode.window.createTextEditorDecorationType === "function"
       ? vscode.window.createTextEditorDecorationType(opts)
       : { opts, dispose() {} });
+
+    const fitBox = "box-sizing: border-box; max-width: calc(100% - 14px);";
+
+    this.errorLineDecoration = createDec({
+      isWholeLine: true,
+      backgroundColor: "rgba(239, 68, 68, 0.16)",
+      borderWidth: "0 0 0 3px",
+      borderStyle: "solid",
+      borderColor: "rgba(239, 68, 68, 0.92)",
+      borderRadius: `2px; ${fitBox}`,
+      overviewRulerColor: "rgba(239, 68, 68, 0.9)",
+      overviewRulerLane: vscode.OverviewRulerLane ? vscode.OverviewRulerLane.Right : 4,
+    });
+
+    this.errorLineHintDecoration = createDec({
+      after: {
+        color: new vscode.ThemeColor("editorError.foreground"),
+        fontStyle: "italic",
+        margin: "0 0 0 14px",
+      },
+      rangeBehavior: vscode.DecorationRangeBehavior ? vscode.DecorationRangeBehavior.ClosedClosed : 1,
+    });
 
     this.completedRail = createDec({
       isWholeLine: true,
@@ -278,6 +303,7 @@ class BlockTeachingController {
     if (changedTask || !preserveState) {
       this.activeBlockIndex = 0;
       this.visualState = "active";
+      this.saveErrorLines.clear();
       this._pinnedBlockIndex = null;
       this._pinnedCursorLine0 = null;
       this._clearStateTimer();
@@ -322,6 +348,9 @@ class BlockTeachingController {
   triggerPulse(editor, state = "pulse", durationMs = 360) {
     this._clearStateTimer();
     this.visualState = state;
+    if (state === "pass") {
+      this.saveErrorLines.clear();
+    }
     this.refresh(editor || (this.vscode.window && this.vscode.window.activeTextEditor));
     if (durationMs > 0) {
       this._stateTimer = setTimeout(() => {
@@ -337,15 +366,30 @@ class BlockTeachingController {
     }
   }
 
-  setErrorState(editor) {
+  setErrorState(editor, checks = [], directives = []) {
     this._clearStateTimer();
-    this.visualState = "error";
+    // Keep the outer block wrapper calm blue; highlight ONLY the exact failing line(s) in red.
+    this.visualState = "active";
+    this.saveErrorLines.clear();
+    const failed = Array.isArray(checks) ? checks.filter((c) => c && !c.ok && c.type !== "exec") : [];
+    for (const chk of failed) {
+      let line0 = null;
+      if (/line\s+\d+/i.test(String(chk.detail || ""))) {
+        line0 = parseErrorLine(chk.detail, 0);
+      } else if (chk.type === "directive_match" && Array.isArray(directives) && directives.length) {
+        line0 = Math.max(0, (directives[0].line || 1) - 1);
+      }
+      if (line0 !== null) {
+        this.saveErrorLines.set(line0, `[${chk.type}] ${chk.detail}`);
+      }
+    }
     this.refresh(editor || (this.vscode.window && this.vscode.window.activeTextEditor));
   }
 
   clearErrorOnEdit(editor) {
     this._pinnedBlockIndex = null;
     this._pinnedCursorLine0 = null;
+    this.saveErrorLines.clear();
     if (this.visualState === "error") {
       this.visualState = "active";
     }
@@ -378,6 +422,8 @@ class BlockTeachingController {
       editor.setDecorations(palette.mid, []);
       editor.setDecorations(palette.bot, []);
     }
+    editor.setDecorations(this.errorLineDecoration, []);
+    editor.setDecorations(this.errorLineHintDecoration, []);
     editor.setDecorations(this.completedRail, []);
     editor.setDecorations(this.pillDecoration, []);
   }
@@ -538,6 +584,68 @@ class BlockTeachingController {
     }
     editor.setDecorations(this.completedRail, completedOpts);
 
+    // Per-line red highlight ONLY on lines that actually have a typo or failed save check,
+    // keeping the surrounding teaching block wrapper calm blue!
+    const errorLinesMap = new Map(); // line0 -> { hoverText, hintText }
+    const taskStatus = this.activeDetail && this.activeDetail.status;
+    if (this.visualState !== "pass" && taskStatus !== "passed") {
+      const expectedPrefix = this.activeDetail && this.activeDetail.expected_prefix;
+      if (expectedPrefix) {
+        const docLines = [];
+        for (let i = 0; i < doc.lineCount; i += 1) {
+          docLines.push(doc.lineAt(i).text);
+        }
+        const liveMismatches = findLineMismatches(docLines, expectedPrefix, cursorLine0);
+        for (const m of liveMismatches) {
+          if (m.docLine0 < 0 || m.docLine0 >= doc.lineCount) continue;
+          const hoverText = m.targetLine
+            ? `**HollowGit · Line ${m.docLine0 + 1} differs from target (L${m.targetLineNumber})**\n\n\`\`\`\n${m.targetLine}\n\`\`\``
+            : `**HollowGit · Unexpected line ${m.docLine0 + 1}**`;
+          const hintText = m.targetLine
+            ? formatCompactHint(m.typedLine, m.targetLine, m.targetLineNumber, 46)
+            : "";
+          errorLinesMap.set(m.docLine0, { hoverText, hintText });
+        }
+      }
+      for (const [ln0, msg] of this.saveErrorLines.entries()) {
+        if (ln0 < 0 || ln0 >= doc.lineCount) continue;
+        const existing = errorLinesMap.get(ln0);
+        if (existing) {
+          existing.hoverText = `${existing.hoverText}\n\n${msg}`;
+        } else {
+          errorLinesMap.set(ln0, {
+            hoverText: `**HollowGit · Line ${ln0 + 1} check failed**\n\n${msg}`,
+            hintText: "",
+          });
+        }
+      }
+    }
+
+    const errorLineOpts = [];
+    const errorHintOpts = [];
+    const pillLine0 = visibleStartLine0 !== cursorLine0 ? visibleStartLine0 : -1;
+    for (const [ln0, info] of errorLinesMap.entries()) {
+      const errHover = typeof this.vscode.MarkdownString === "function"
+        ? new this.vscode.MarkdownString(info.hoverText)
+        : info.hoverText;
+      errorLineOpts.push({ range: mkLineRange(ln0), hoverMessage: errHover });
+      // Show a compact inline hint on non-cursor wrong lines (never collide with Ghost Text
+      // on cursorLine0 or the block header pill on visibleStartLine0).
+      if (info.hintText && ln0 !== cursorLine0 && ln0 !== pillLine0) {
+        const lineText = doc.lineAt(ln0).text;
+        const endPos = new this.vscode.Position(ln0, lineText.length);
+        errorHintOpts.push({
+          range: new this.vscode.Range(endPos, endPos),
+          hoverMessage: errHover,
+          renderOptions: {
+            after: { contentText: info.hintText },
+          },
+        });
+      }
+    }
+    editor.setDecorations(this.errorLineDecoration, errorLineOpts);
+    editor.setDecorations(this.errorLineHintDecoration, errorHintOpts);
+
     // Compact inline pill on the block header line ONLY when cursor is on a different line,
     // so Ghost Text on the cursor line stays 100% unobstructed!
     // Budget pill length dynamically based on header line length & editor.wordWrap so it never
@@ -575,6 +683,7 @@ class BlockTeachingController {
     this.blocks = [];
     this.activeBlockIndex = 0;
     this.visualState = "active";
+    this.saveErrorLines.clear();
     this._lastTargetKey = "";
     this._pinnedBlockIndex = null;
     this._pinnedCursorLine0 = null;
@@ -595,6 +704,8 @@ class BlockTeachingController {
       palette.mid.dispose();
       palette.bot.dispose();
     }
+    this.errorLineDecoration.dispose();
+    this.errorLineHintDecoration.dispose();
     this.completedRail.dispose();
     this.pillDecoration.dispose();
   }

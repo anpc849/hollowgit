@@ -8,6 +8,263 @@ function looseNormalise(line) {
     .replace(/\s+/g, " ");
 }
 
+const DIRECTIVE_COMMENT_RE = /^#\s*(?:noqa|type:|pragma:|pylint:|fmt:|isort:|ruff:|pyright:)/i;
+
+function isCommentOnlyLine(trimmed) {
+  if (!trimmed) return false;
+  if (trimmed.startsWith("#")) {
+    return !DIRECTIVE_COMMENT_RE.test(trimmed);
+  }
+  return trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("* ");
+}
+
+function stripTrailingComment(line) {
+  const s = String(line || "");
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+    } else if (ch === "#") {
+      const before = s.slice(0, i);
+      return before.trim() ? before : s;
+    } else if (ch === "/" && s[i + 1] === "/") {
+      const before = s.slice(0, i);
+      return before.trim() ? before : s;
+    }
+  }
+  return s;
+}
+
+function canonicalTokenNorm(line) {
+  const base = looseNormalise(stripTrailingComment(line));
+  if (!base) return "";
+  return base
+    .replace(/\s*([=+\-*/%<>!&|^~:,()[\]{}])\s*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function levenshteinDistance(a, b) {
+  const s1 = String(a || "").slice(0, 200);
+  const s2 = String(b || "").slice(0, 200);
+  const m = s1.length;
+  const n = s2.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Array(n + 1);
+  let curr = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const c1 = s1.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = c1 === s2.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n];
+}
+
+function leadingAnchor(normLine) {
+  const s = String(normLine || "");
+  const assign = s.match(/^([A-Za-z_][\w.]*)\s*(?:=|\+=|-=|\*=|\/=)/);
+  if (assign) return `assign:${assign[1]}`;
+  const decl = s.match(/^(?:async\s+)?(def|class|function)\s+([A-Za-z_]\w*)/);
+  if (decl) return `${decl[1]}:${decl[2]}`;
+  const imp = s.match(/^(from\s+[A-Za-z_][\w.]*\s+import|import\s+[A-Za-z_][\w.]*)/);
+  if (imp) return `imp:${imp[1]}`;
+  return "";
+}
+
+function linesMatchExactlyOrLoosely(typedRaw, targetRaw) {
+  const trimmed = String(typedRaw || "").trim();
+  const targetTrimmed = String(targetRaw || "").trim();
+  if (targetTrimmed === trimmed) return true;
+  const normTyped = looseNormalise(typedRaw);
+  const normTarget = looseNormalise(targetRaw);
+  if (normTarget === normTyped) return true;
+  const canonTyped = canonicalTokenNorm(typedRaw);
+  const canonTarget = canonicalTokenNorm(targetRaw);
+  return Boolean(canonTyped && canonTarget && canonTyped === canonTarget);
+}
+
+function fuzzyLineSimilarity(typedRaw, targetRaw) {
+  const normTyped = looseNormalise(typedRaw);
+  const normTarget = looseNormalise(targetRaw);
+  if (!normTyped || !normTarget) return 0;
+  if (isCommentOnlyLine(normTyped) !== isCommentOnlyLine(normTarget)) return 0;
+
+  const maxLen = Math.max(normTyped.length, normTarget.length);
+  let score = 1 - (levenshteinDistance(normTyped, normTarget) / maxLen);
+
+  // Incomplete prefix attempt (e.g. user pressed Enter halfway through a line).
+  if (normTyped.length >= 6 && normTarget.startsWith(normTyped)) {
+    score = Math.max(score, 0.78);
+  }
+  // Same assignment variable / function or class declaration / import statement.
+  const a1 = leadingAnchor(normTyped);
+  const a2 = leadingAnchor(normTarget);
+  if (a1 && a1 === a2) {
+    score = Math.max(score, 0.72);
+  }
+  return score;
+}
+
+function isPrefixOfTarget(typedRaw, targetRaw) {
+  const t = String(typedRaw || "");
+  const tgt = String(targetRaw || "");
+  if (!t.trim()) return true;
+  if (tgt.startsWith(t)) return true;
+  if (tgt.trimStart().startsWith(t.trimStart())) return true;
+  const normT = looseNormalise(t);
+  const normTgt = looseNormalise(tgt);
+  return Boolean(normT && normTgt.startsWith(normT));
+}
+
+/**
+ * Align typed document lines against target lines.
+ *
+ * - Exact / AST-loose matches advance `tPtr` with zero mismatch.
+ * - Extra user comments and blank lines are ignored cleanly.
+ * - Fuzzy typo attempts (e.g. `LANGUAGES.item()` vs `LANGUAGES.items()`) advance `tPtr`
+ *   past that target line (so the next line does NOT repeat the same suggestion!) while
+ *   recording the exact document line in `mismatches` for per-line red highlighting.
+ */
+function alignLinesWithTarget(docLines, targetLines, upToLineExclusive, { activeCursorLine0 = -1 } = {}) {
+  let tPtr = 0;
+  const mismatches = [];
+  const limitDoc = Math.max(0, Math.min(upToLineExclusive, docLines.length));
+
+  const nextNonBlankTarget = (fromIdx, maxSpan = 4) => {
+    const end = Math.min(targetLines.length, fromIdx + maxSpan);
+    for (let k = fromIdx; k < end; k++) {
+      if (targetLines[k].trim() !== "") return k;
+    }
+    return -1;
+  };
+
+  for (let i = 0; i < limitDoc && tPtr < targetLines.length; i++) {
+    const raw = docLines[i] || "";
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (targetLines[tPtr].trim() === "") {
+        tPtr += 1;
+      }
+      continue;
+    }
+
+    // 1. Exact or AST-equivalent loose match within lookahead window.
+    let matchedAt = -1;
+    const exactLimit = Math.min(targetLines.length, tPtr + 6);
+    for (let k = tPtr; k < exactLimit; k++) {
+      if (linesMatchExactlyOrLoosely(raw, targetLines[k])) {
+        matchedAt = k;
+        break;
+      }
+    }
+    if (matchedAt >= 0) {
+      tPtr = matchedAt + 1;
+      continue;
+    }
+
+    // 2. User-added ordinary comment when upcoming target line is code -> ignore gracefully.
+    const nextCodeK = nextNonBlankTarget(tPtr, 4);
+    if (isCommentOnlyLine(trimmed) && (nextCodeK < 0 || !isCommentOnlyLine(targetLines[nextCodeK].trim()))) {
+      continue;
+    }
+
+    // 3. If this is the active line currently being typed and it is still a valid prefix
+    //    of the next target code line, do NOT mark it as a mismatch!
+    if (i === activeCursorLine0 && nextCodeK >= 0 && isPrefixOfTarget(raw, targetLines[nextCodeK])) {
+      tPtr = nextCodeK + 1;
+      continue;
+    }
+
+    // 4. Fuzzy match for a typo'd attempt at an upcoming target line so we advance past it
+    //    instead of repeating the same suggestion on the following line.
+    let bestK = -1;
+    let bestScore = 0;
+    const fuzzyStart = nextCodeK >= 0 ? nextCodeK : tPtr;
+    const fuzzyLimit = Math.min(targetLines.length, fuzzyStart + 3);
+    for (let k = fuzzyStart; k < fuzzyLimit; k++) {
+      if (targetLines[k].trim() === "") continue;
+      const sc = fuzzyLineSimilarity(raw, targetLines[k]);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestK = k;
+      }
+    }
+
+    const bestTarget = bestK >= 0 ? targetLines[bestK] : "";
+    const maxLen = Math.max(looseNormalise(raw).length, looseNormalise(bestTarget).length);
+    const threshold = maxLen <= 8 ? 0.60 : 0.55;
+
+    // Lookahead guard: don't steal targetLines[bestK] if a line right below already matches it cleanly.
+    let matchedBelow = false;
+    if (bestK >= 0 && bestScore >= threshold) {
+      const lookBelowEnd = Math.min(docLines.length, i + 4);
+      for (let j = i + 1; j < lookBelowEnd; j++) {
+        if (docLines[j] && docLines[j].trim() && linesMatchExactlyOrLoosely(docLines[j], targetLines[bestK])) {
+          matchedBelow = true;
+          break;
+        }
+      }
+    }
+
+    if (bestK >= 0 && bestScore >= threshold && !matchedBelow) {
+      mismatches.push({
+        docLine0: i,
+        targetLineIndex: bestK,
+        targetLineNumber: bestK + 1,
+        targetLine: targetLines[bestK],
+        typedLine: raw,
+        kind: "typo",
+      });
+      tPtr = bestK + 1;
+    } else if (nextCodeK >= 0) {
+      mismatches.push({
+        docLine0: i,
+        targetLineIndex: nextCodeK,
+        targetLineNumber: nextCodeK + 1,
+        targetLine: targetLines[nextCodeK],
+        typedLine: raw,
+        kind: "mismatch",
+      });
+    }
+  }
+
+  return { tPtr, mismatches };
+}
+
+/**
+ * Find specific 0-based document lines that diverge from `expectedPrefix` (for per-line red error highlighting).
+ */
+function findLineMismatches(docLines, expectedPrefix, activeCursorLine0 = -1) {
+  const targetLines = splitTargetLines(expectedPrefix);
+  if (!targetLines.length || (targetLines.length === 1 && targetLines[0] === "")) {
+    return [];
+  }
+  const { mismatches } = alignLinesWithTarget(docLines, targetLines, docLines.length, { activeCursorLine0 });
+  return mismatches;
+}
+
 const AUTO_CLOSED_TRAILING_RE = /^["'`)}\]:,;]+$/;
 
 function containsCharsInOrder(haystack, needle) {
@@ -79,31 +336,10 @@ function computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix,
     return null;
   }
 
-  // Advance target pointer across lines already typed above the cursor.
-  let tPtr = 0;
+  // Advance target pointer across lines already typed above the cursor (including typo'd
+  // near-matches so the next line advances instead of repeating the same suggestion).
   const safeCursorLine = Math.max(0, Math.min(cursorLine, docLines.length - 1));
-  for (let i = 0; i < safeCursorLine && tPtr < targetLines.length; i++) {
-    const raw = docLines[i] || "";
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      if (targetLines[tPtr].trim() === "") {
-        tPtr += 1;
-      }
-      continue;
-    }
-    const normTyped = looseNormalise(raw);
-    let matchedAt = -1;
-    const limit = Math.min(targetLines.length, tPtr + 6);
-    for (let k = tPtr; k < limit; k++) {
-      if (targetLines[k].trim() === trimmed || looseNormalise(targetLines[k]) === normTyped) {
-        matchedAt = k;
-        break;
-      }
-    }
-    if (matchedAt >= 0) {
-      tPtr = matchedAt + 1;
-    }
-  }
+  let { tPtr } = alignLinesWithTarget(docLines, targetLines, safeCursorLine);
 
   const currentDocLine = docLines[safeCursorLine] || "";
   // Allow cursor either at line end OR immediately before VS Code auto-closed
@@ -556,4 +792,11 @@ class GhostTextController {
   }
 }
 
-module.exports = { computeGhostSuggestion, computeSmartTabAction, formatCompactHint, GhostTextController };
+module.exports = {
+  alignLinesWithTarget,
+  computeGhostSuggestion,
+  computeSmartTabAction,
+  findLineMismatches,
+  formatCompactHint,
+  GhostTextController,
+};
