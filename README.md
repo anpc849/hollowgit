@@ -27,7 +27,7 @@ If I ask to contribute, follow CONTRIBUTING.md.
 
 ## Demo
 
-[![HollowGit guiding a coding task in VS Code](assets/hollowgit-demo.jpg)](assets/hollowgit-demo.mp4)
+https://github.com/user-attachments/assets/db8bb61f-650b-48eb-8d50-966a1cb41f35
 
 [Download the demo (MP4, 1:22)](assets/hollowgit-demo.mp4?raw=true)
 
