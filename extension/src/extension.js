@@ -310,6 +310,7 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "setAutoOpenNextTask") await setAutoOpenNextTask(msg.value);
       else if (msg.type === "setShowTaskNotifications") await setShowTaskNotifications(msg.value);
       else if (msg.type === "applyLanguageToRepo") await applyLanguageToRepo();
+      else if (msg.type === "retryMissingTeaching") await retryMissingTeaching();
       else if (msg.type === "resumeStrictMode") await setSessionMode("strict");
       else if (msg.type === "resetRepoProgress") await resetRepoProgress();
     } catch (err) {
@@ -716,6 +717,91 @@ function createController(vscode, context, overrides = {}) {
     return enabled;
   }
 
+  function formatDegradedTeachingDetail(roadmap) {
+    const warnings = (roadmap && Array.isArray(roadmap.warnings)) ? roadmap.warnings : [];
+    const llmWarnings = warnings.filter(
+      (w) => w && ["W_TEACHING_DEGRADED", "W_LLM_FALLBACK"].includes(w.code) && w.message,
+    );
+    const baseMsg = (llmWarnings.length ? llmWarnings : warnings)
+      .map((w) => w && w.message)
+      .filter(Boolean)
+      .join("; ");
+    const roll = roadmap && roadmap.rolling_enrichment ? roadmap.rolling_enrichment : null;
+    if (roll && roll.pending_count > 0) {
+      const counts = `${roll.enriched_count}/${roll.total_tasks} tasks enriched (${roll.pending_count} remaining)`;
+      return baseMsg ? `${counts} — ${baseMsg}` : counts;
+    }
+    return baseMsg || "Some tasks fell back to deterministic prose. Retry only the missing tasks.";
+  }
+
+  async function retryMissingTeaching() {
+    const ws = workspaceRoot();
+    if (!ws || !lastRoadmap) return null;
+    const llmReady = await checkLlmReady();
+    if (!llmReady.ok) {
+      settingsOpen = true;
+      settingsTab = "ai";
+      pushNotice({
+        level: "error",
+        title: "LLM Teaching is required",
+        detail: llmReady.reason,
+      });
+      return null;
+    }
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const serverUrl = conf.get("serverUrl", "local") || "local";
+    const taskFn = () => bridge.enrichNext({
+      workspace: ws,
+      startTaskId: currentTaskId,
+      windowSize: PREGEN_WINDOW,
+      serverUrl,
+      forceRefresh: false,
+    });
+    const res = await withSidebarActivity(
+      "Retrying missing LLM tasks",
+      "Enriching only tasks that failed or are still pending (keeping completed tasks)...",
+      taskFn,
+    );
+    if (res && res.roadmap) {
+      lastRoadmap = res.roadmap;
+    }
+    if (currentTaskId) {
+      const detailRes = await bridge.getTaskDetail(ws, currentTaskId);
+      activeDetail = detailRes.detail;
+      ghostController.setTaskTarget(activeDetail);
+      if (!isGraduated()) {
+        blockTeachingController.setTaskTarget(activeDetail, { editor: vscode.window.activeTextEditor });
+      }
+    }
+    syncSidebar();
+    const enrichedCount = Number(res && res.enriched_count) || 0;
+    const roll = lastRoadmap && lastRoadmap.rolling_enrichment ? lastRoadmap.rolling_enrichment : null;
+    const stillPending = roll ? Number(roll.pending_count) || 0 : 0;
+    if (enrichedCount > 0 && stillPending === 0) {
+      pushNotice({
+        level: "success",
+        title: `Enriched ${enrichedCount} missing task(s)`,
+        detail: "All tasks now have LLM Mentor Guides.",
+      });
+    } else if (enrichedCount > 0) {
+      pushNotice({
+        level: "info",
+        title: `Enriched ${enrichedCount} task(s) (${stillPending} remaining)`,
+        action: { label: "Retry Missing Tasks", payload: { type: "retryMissingTeaching" } },
+      });
+    } else {
+      pushNotice({
+        level: "warning",
+        title: "No additional tasks were enriched",
+        detail: formatDegradedTeachingDetail(lastRoadmap),
+        action: stillPending > 0
+          ? { label: "Retry Missing Tasks", payload: { type: "retryMissingTeaching" } }
+          : null,
+      });
+    }
+    return res;
+  }
+
   async function applyLanguageToRepo() {
     const ws = workspaceRoot();
     if (!ws || !lastRoadmap) return null;
@@ -757,11 +843,15 @@ function createController(vscode, context, overrides = {}) {
     }
     settingsOpen = false;
     if (lastRoadmap && lastRoadmap.teaching_status !== "enriched") {
-      const warnMsg = (lastRoadmap.warnings || []).map((w) => w.message).filter(Boolean).join("; ");
+      const roll = lastRoadmap.rolling_enrichment || null;
+      const hasPending = !roll || Number(roll.pending_count) > 0;
       pushNotice({
         level: "warning",
         title: `LLM teaching degraded (${lastRoadmap.teaching_status || "deterministic"})`,
-        detail: warnMsg || "Check HollowGit Output panel or switch LLM provider/model in Settings.",
+        detail: formatDegradedTeachingDetail(lastRoadmap),
+        action: hasPending
+          ? { label: "Retry Missing Tasks", payload: { type: "retryMissingTeaching" } }
+          : null,
       });
     } else {
       pushNotice({
@@ -1164,11 +1254,15 @@ function createController(vscode, context, overrides = {}) {
       ? ` · isolated venv ready (${lastRoadmap.session.repo_env.creator})`
       : "";
     if (lastRoadmap && lastRoadmap.teaching_status && lastRoadmap.teaching_status !== "enriched") {
-      const warnMsg = (lastRoadmap.warnings || []).map((w) => w.message).filter(Boolean).join("; ");
+      const roll = lastRoadmap.rolling_enrichment || null;
+      const hasPending = !roll || Number(roll.pending_count) > 0;
       pushNotice({
         level: "warning",
         title: `Opened ${path.basename(targetDir)} (LLM teaching degraded)`,
-        detail: warnMsg || "Click Apply language in Settings -> AI & Editor to retry LLM teaching.",
+        detail: formatDegradedTeachingDetail(lastRoadmap),
+        action: hasPending
+          ? { label: "Retry Missing Tasks", payload: { type: "retryMissingTeaching" } }
+          : null,
       });
     } else {
       pushNotice({
@@ -1703,6 +1797,7 @@ function createController(vscode, context, overrides = {}) {
     setSessionMode,
     resetRepoProgress,
     applyLanguageToRepo,
+    retryMissingTeaching,
     openRepo,
     switchProject,
     switchProjectDir,

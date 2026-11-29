@@ -1129,6 +1129,26 @@ export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {}
                 />
               ) : null}
 
+              {roadmap
+                && roadmap.teaching_status === "degraded"
+                && roadmap.rolling_enrichment
+                && roadmap.rolling_enrichment.pending_count > 0
+                && !prefetching ? (
+                <Banner
+                  status="warning"
+                  title={`${roadmap.rolling_enrichment.pending_count} task(s) missing AI Mentor Guide`}
+                  description={`${roadmap.rolling_enrichment.enriched_count}/${roadmap.rolling_enrichment.total_tasks} tasks already enriched. Retry only the missing tasks without regenerating completed ones.`}
+                  endContent={(
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      label="Retry Missing"
+                      onClick={() => onAction({ type: "retryMissingTeaching" })}
+                    />
+                  )}
+                />
+              ) : null}
+
               {roadmap && roadmap.progress && roadmap.progress.graduated ? (
                 <Banner
                   status="success"

@@ -1562,6 +1562,19 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       // Inactive step stays compact (does NOT expand line_notes for non-active steps)
       assert.equal(mainHtml.includes("Stores path-to-handler mappings."), false);
 
+      // Degraded roadmap with pending tasks shows a 1-click "Retry Missing" banner (never regenerates completed tasks)
+      const degradedHtml = renderSidebarHtml({
+        roadmap: {
+          ...sampleRoadmap,
+          teaching_status: "degraded",
+          rolling_enrichment: { enriched_count: 1, total_tasks: 3, pending_count: 2 },
+        },
+        detail: sampleDetail,
+        settingsOpen: false,
+      });
+      assert.ok(degradedHtml.includes("2 task(s) missing AI Mentor Guide"));
+      assert.ok(degradedHtml.includes("Retry Missing"));
+
       const settingsHtml = renderSidebarHtml({
         roadmap: sampleRoadmap,
         detail: sampleDetail,

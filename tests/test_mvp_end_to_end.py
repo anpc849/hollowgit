@@ -636,6 +636,92 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                                     ]
                                 },
                             })
+                    elif mode["behavior"] == "truncated_then_targeted_retry":
+                        if "readme_content" in user_msg:
+                            content = json.dumps({"readme_context": {"summary": "Truncated recovery repo"}})
+                        elif "phases" in user_msg:
+                            content = json.dumps({
+                                "phases": [
+                                    {"id": p["id"], "name": f"Phase {p['default_name']}", "summary": "OK"}
+                                    for p in user_msg["phases"]
+                                ]
+                            })
+                        else:
+                            req_tasks = user_msg.get("tasks", [])
+                            mode.setdefault("task_call_ids", []).append([t["id"] for t in req_tasks])
+                            # First multi-task call returns TRUNCATED JSON inside an unclosed ```json fence:
+                            # task 0 is complete, task 1 is cut off mid-string!
+                            if not mode.get("truncated_once") and len(req_tasks) >= 2:
+                                mode["truncated_once"] = True
+                                first_ok = json.dumps({
+                                    "id": req_tasks[0]["id"],
+                                    "title": f"Salvaged {req_tasks[0]['path']}",
+                                    "goal": f"Salvaged goal for {req_tasks[0]['path']}",
+                                    "why_here": "Early module.",
+                                    "walkthrough": [{
+                                        "path": req_tasks[0]["path"],
+                                        "start_line": req_tasks[0]["start_line"],
+                                        "end_line": req_tasks[0]["end_line"],
+                                        "title": "Salvaged step",
+                                        "text": "First, we start with this module.",
+                                    }],
+                                })
+                                content = (
+                                    '```json\n{"tasks": ['
+                                    + first_ok
+                                    + f', {{"id": "{req_tasks[1]["id"]}", "title": "Cut off mid-stream'
+                                )
+                            else:
+                                content = json.dumps({
+                                    "tasks": [
+                                        {
+                                            "id": t["id"],
+                                            "title": f"Retried {t['path']}",
+                                            "goal": f"Goal for {t['path']}",
+                                            "why_here": "Fits order.",
+                                            "walkthrough": [{
+                                                "path": t["path"],
+                                                "start_line": t["start_line"],
+                                                "end_line": t["end_line"],
+                                                "title": "Step 1",
+                                                "text": "Guided explanation.",
+                                            }],
+                                        }
+                                        for t in req_tasks
+                                    ]
+                                })
+                    elif mode["behavior"] == "split_on_multi_task":
+                        if "readme_content" in user_msg:
+                            content = json.dumps({"readme_context": {"summary": "Split recovery repo"}})
+                        elif "phases" in user_msg:
+                            content = json.dumps({
+                                "phases": [
+                                    {"id": p["id"], "name": f"Split {p['default_name']}", "summary": "OK"}
+                                    for p in user_msg["phases"]
+                                ]
+                            })
+                        else:
+                            req_tasks = user_msg.get("tasks", [])
+                            if len(req_tasks) >= 2:
+                                # Simulate model always truncating multi-task batches before task 1 completes
+                                content = '{"tasks": [{"id": "cut_off'
+                            else:
+                                t = req_tasks[0]
+                                content = json.dumps({
+                                    "tasks": [{
+                                        "id": t["id"],
+                                        "title": f"Single {t['path']}",
+                                        "goal": f"Single-task goal for {t['path']}",
+                                        "why_here": "Recovered via split.",
+                                        "walkthrough": [{
+                                            "path": t["path"],
+                                            "start_line": t["start_line"],
+                                            "end_line": t["end_line"],
+                                            "title": "Single step",
+                                            "text": "Recovered cleanly.",
+                                        }],
+                                    }]
+                                })
                     elif mode["behavior"] == "loose_schema_and_task_id":
                         if "readme_content" in user_msg:
                             content = "Here is the JSON:\n```json\n" + json.dumps({
@@ -820,6 +906,37 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                 first_wt = res6["plan"]["tasks"][0]["teaching"]["walkthrough"][0]
                 self.assertEqual(first_wt.get("title"), "Khoi tao khoi lenh")
                 self.assertEqual(first_wt["line_notes"][0]["symbol"], "main_sym")
+
+                # Truncated JSON salvage: task #1 is salvaged from truncated batch and NEVER re-sent in retry!
+                mode["behavior"] = "truncated_then_targeted_retry"
+                mode["truncated_once"] = False
+                mode["task_call_ids"] = []
+                status7, res7 = _http_json(srv_url + "/v1/plans", {
+                    "manifest": ext.manifest,
+                    "excerpts": excerpts,
+                    "options": {"language_llm": "ko"},
+                })
+                self.assertEqual(status7, 200)
+                self.assertEqual(res7["plan"]["teaching_status"], "enriched")
+                self.assertEqual(res7["plan"]["rolling_enrichment"]["pending_count"], 0)
+                self.assertGreaterEqual(res7["llm_stats"]["repairs"], 1)
+                # Confirm the salvaged task was NOT re-requested in any subsequent retry call!
+                salvaged_titles = [t["id"] for t in res7["plan"]["tasks"] if t["title"].startswith("Salvaged ")]
+                self.assertEqual(len(salvaged_titles), 1)
+                salvaged_id = salvaged_titles[0]
+                calls_containing_salvaged = [ids for ids in mode["task_call_ids"] if salvaged_id in ids]
+                self.assertEqual(len(calls_containing_salvaged), 1)
+
+                # Adaptive batch split: when multi-task batches always truncate, splitting recovers 100% of tasks!
+                mode["behavior"] = "split_on_multi_task"
+                status8, res8 = _http_json(srv_url + "/v1/plans", {
+                    "manifest": ext.manifest,
+                    "excerpts": excerpts,
+                    "options": {"language_llm": "de"},
+                })
+                self.assertEqual(status8, 200)
+                self.assertEqual(res8["plan"]["teaching_status"], "enriched")
+                self.assertTrue(all(t["title"].startswith("Single ") for t in res8["plan"]["tasks"]))
             finally:
                 httpd.shutdown()
                 httpd.server_close()

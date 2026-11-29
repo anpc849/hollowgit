@@ -33,7 +33,7 @@ from hollowgit.core.venv_mgr import sanitize_python_spec
 
 PREGEN_WINDOW = 10
 PREFETCH_THRESHOLD = 4
-BATCH_SIZE = 5
+BATCH_SIZE = 3
 MAX_BATCH_WINDOW = 10
 BATCH_TIMEOUT_S = 30.0
 MAX_EXCERPT_TOTAL_BYTES = 260_000
@@ -543,40 +543,98 @@ def _sanitise_readme_context(raw: dict, source_path: str, extracted_by: str) -> 
     }
 
 
+def _strip_json_trailing_commas(text: str) -> str:
+    return re.sub(r",\s*([}\]])", r"\1", text)
+
+
+def _salvage_truncated_array(text: str, key: str) -> list[dict]:
+    """Recover every complete JSON object from a truncated ``{"<key>": [{...}, {...}, <cut>`` response.
+
+    Uses Python's own ``json.JSONDecoder().raw_decode`` so valid task/phase objects generated
+    before an output-token cutoff are preserved instead of discarded.
+    """
+    m = re.search(rf'"{re.escape(key)}"\s*:\s*\[', text)
+    if m:
+        pos = m.end()
+    else:
+        arr_start = text.find("[")
+        if arr_start < 0:
+            return []
+        pos = arr_start + 1
+
+    decoder = json.JSONDecoder()
+    salvaged: list[dict] = []
+    n = len(text)
+    while pos < n:
+        while pos < n and text[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= n or text[pos] == "]":
+            break
+        if text[pos] != "{":
+            # Stop cleanly if we reached a non-object tail.
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(text, pos)
+        except ValueError:
+            break
+        if isinstance(obj, dict):
+            salvaged.append(obj)
+        pos = end_pos
+    return salvaged
+
+
 def _extract_json_object(text: str) -> dict | None:
     stripped = (text or "").strip()
     if not stripped:
         return None
-    # Prefer fenced ```json ... ``` blocks even when surrounded by commentary.
+    # Prefer fenced ```json ... ``` blocks even when surrounded by commentary,
+    # AND strip an unclosed leading ```json fence if the response was truncated mid-output.
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", stripped, re.IGNORECASE)
     if fence_match:
         stripped = fence_match.group(1).strip()
-    try:
-        parsed = json.loads(stripped)
-        if isinstance(parsed, dict):
-            return parsed
-        if isinstance(parsed, list):
-            return {"tasks": parsed}
-    except ValueError:
-        pass
-    start_obj = stripped.find("{")
-    end_obj = stripped.rfind("}")
-    if start_obj >= 0 and end_obj > start_obj:
+    else:
+        open_fence = re.match(r"^```(?:json)?\s*", stripped, re.IGNORECASE)
+        if open_fence:
+            stripped = stripped[open_fence.end() :].strip()
+
+    for candidate_src in (stripped, _strip_json_trailing_commas(stripped)):
         try:
-            parsed = json.loads(stripped[start_obj : end_obj + 1])
+            parsed = json.loads(candidate_src)
             if isinstance(parsed, dict):
                 return parsed
-        except ValueError:
-            pass
-    start_arr = stripped.find("[")
-    end_arr = stripped.rfind("]")
-    if start_arr >= 0 and end_arr > start_arr:
-        try:
-            parsed = json.loads(stripped[start_arr : end_arr + 1])
             if isinstance(parsed, list):
                 return {"tasks": parsed}
         except ValueError:
             pass
+        start_obj = candidate_src.find("{")
+        end_obj = candidate_src.rfind("}")
+        if start_obj >= 0 and end_obj > start_obj:
+            try:
+                parsed = json.loads(candidate_src[start_obj : end_obj + 1])
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+        start_arr = candidate_src.find("[")
+        end_arr = candidate_src.rfind("]")
+        if start_arr >= 0 and end_arr > start_arr:
+            try:
+                parsed = json.loads(candidate_src[start_arr : end_arr + 1])
+                if isinstance(parsed, list):
+                    return {"tasks": parsed}
+            except ValueError:
+                pass
+
+    # Last-resort salvage for responses truncated mid-JSON (e.g. output-token cap hit on task #3 of #5).
+    for key in ("tasks", "phases"):
+        if f'"{key}"' in stripped:
+            salvaged = _salvage_truncated_array(stripped, key)
+            if salvaged:
+                return {key: salvaged}
+    if stripped.lstrip().startswith("["):
+        salvaged = _salvage_truncated_array(stripped, "tasks")
+        if salvaged:
+            return {"tasks": salvaged}
     return None
 
 
@@ -892,9 +950,18 @@ def apply_task_enrichment_updates(plan: dict, updates: dict[str, dict]) -> list[
 
     if applied:
         prev_window = (plan.get("rolling_enrichment") or {}).get("window_size", PREGEN_WINDOW)
-        plan["rolling_enrichment"] = compute_rolling_summary(plan, window_size=prev_window)
+        rolling = compute_rolling_summary(plan, window_size=prev_window)
+        plan["rolling_enrichment"] = rolling
         if plan.get("teaching_status") == "deterministic":
             plan["teaching_status"] = "enriched"
+        elif plan.get("teaching_status") == "degraded":
+            window_target = min(rolling["window_size"], rolling["total_tasks"])
+            if rolling["pending_count"] == 0 or rolling["enriched_count"] >= window_target:
+                plan["teaching_status"] = "enriched"
+                plan["warnings"] = [
+                    w for w in (plan.get("warnings") or [])
+                    if isinstance(w, dict) and w.get("code") not in {"W_TEACHING_DEGRADED", "W_LLM_FALLBACK"}
+                ]
     return applied
 
 
@@ -1041,7 +1108,6 @@ class OpenAICompatibleEnricher:
         }
         if compact_readme_ctx:
             task_req_obj["readme_context"] = compact_readme_ctx
-        req_payload = json.dumps(task_req_obj, ensure_ascii=False)
 
         calls = 0
         in_tokens = 0
@@ -1049,53 +1115,7 @@ class OpenAICompatibleEnricher:
         repairs = 0
         warnings: list[str] = []
         updates: dict[str, dict] = {}
-
-        try:
-            content, ci, co = self._call_chat(task_sys_prompt, req_payload)
-            calls += 1
-            in_tokens += ci
-            out_tokens += co
-            parsed = _extract_json_object(content)
-            task_list = _extract_items_list(parsed, "tasks")
-            if not task_list or not any(_has_output_teaching_fields(it, "tasks") for it in task_list if isinstance(it, dict)):
-                repairs += 1
-                content, ci, co = self._call_chat(
-                    task_sys_prompt,
-                    json.dumps({
-                        **task_req_obj,
-                        "repair": (
-                            "Previous response was invalid or lacked teaching prose (goal/why_here/walkthrough). "
-                            "Return ONLY {\"tasks\": [...]} with title, goal, why_here, walkthrough, and senior_tradeoffs "
-                            "for EVERY requested task id. Do NOT echo input fields."
-                        ),
-                    }, ensure_ascii=False),
-                )
-                calls += 1
-                in_tokens += ci
-                out_tokens += co
-                parsed = _extract_json_object(content)
-                task_list = _extract_items_list(parsed, "tasks")
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
-            warnings.append(f"teaching batch {batch_label} failed: {exc}")
-            return {
-                "updates": updates,
-                "calls": calls,
-                "in_tokens": in_tokens,
-                "out_tokens": out_tokens,
-                "repairs": repairs,
-                "warnings": warnings,
-            }
-
-        if not task_list:
-            warnings.append(f"teaching batch {batch_label} returned invalid or empty JSON; kept deterministic fallback")
-            return {
-                "updates": updates,
-                "calls": calls,
-                "in_tokens": in_tokens,
-                "out_tokens": out_tokens,
-                "repairs": repairs,
-                "warnings": warnings,
-            }
+        last_exc: Exception | None = None
 
         by_tid = {t["id"]: t for t in subbatch}
         # Map unique file path -> task id for models that echo path instead of opaque task id.
@@ -1124,7 +1144,8 @@ class OpenAICompatibleEnricher:
                     return candidate
             return None
 
-        def _collect(items_list: list, expected_order: list[str]) -> None:
+        def _collect(items_list: list, expected_order: list[str]) -> int:
+            added = 0
             valid_dicts = [it for it in items_list if isinstance(it, dict)]
             for idx, item in enumerate(valid_dicts):
                 tid = _resolve_tid(item, idx, len(valid_dicts), expected_order)
@@ -1132,30 +1153,89 @@ class OpenAICompatibleEnricher:
                     continue
                 sanitised = _sanitise_task_update(by_tid[tid], item, bounded_excerpts)
                 if sanitised is not None:
+                    if tid not in updates:
+                        added += 1
                     updates[tid] = sanitised
+            return added
 
-        _collect(task_list, [t["id"] for t in subbatch])
-
-        # If the LLM omitted some task IDs in this sub-batch, retry just the missing ones once.
-        missing_items = [bi for bi in batch_items if bi["id"] not in updates]
-        if missing_items:
-            retry_obj = {**task_req_obj, "tasks": missing_items}
-            retry_payload = json.dumps(retry_obj, ensure_ascii=False)
+        def _attempt(items_subset: list[dict], *, repair_note: str = "") -> int:
+            nonlocal calls, in_tokens, out_tokens, last_exc
+            if not items_subset:
+                return 0
+            payload_obj = {**task_req_obj, "tasks": items_subset}
+            if repair_note:
+                payload_obj["repair"] = repair_note
             try:
-                repairs += 1
-                r_content, ci, co = self._call_chat(task_sys_prompt, retry_payload)
+                resp_content, ci, co = self._call_chat(task_sys_prompt, json.dumps(payload_obj, ensure_ascii=False))
                 calls += 1
                 in_tokens += ci
                 out_tokens += co
-                r_parsed = _extract_json_object(r_content)
-                r_list = _extract_items_list(r_parsed, "tasks")
-                if r_list:
-                    _collect(r_list, [bi["id"] for bi in missing_items])
+                parsed = _extract_json_object(resp_content)
+                t_list = _extract_items_list(parsed, "tasks")
+                if not t_list:
+                    return 0
+                return _collect(t_list, [bi["id"] for bi in items_subset])
             except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
-                warnings.append(f"teaching batch {batch_label} missing-task retry failed: {exc}")
+                last_exc = exc
+                return 0
 
-        if not updates and subbatch:
-            warnings.append(f"teaching batch {batch_label} matched 0 of {len(subbatch)} requested task(s)")
+        # 1. Initial call for the sub-batch (automatically salvages complete tasks from truncated JSON!).
+        _attempt(batch_items)
+
+        # 2. Surgical retry ONLY for missing tasks — never regenerate tasks that already succeeded!
+        missing_items = [bi for bi in batch_items if bi["id"] not in updates]
+        if missing_items:
+            if not updates and len(missing_items) > 1:
+                # Full batch failed or truncated before task 1 finished -> split into smaller halves
+                # so each response stays well within model output-token limits.
+                mid = len(missing_items) // 2
+                for half in (missing_items[:mid], missing_items[mid:]):
+                    if not half:
+                        continue
+                    repairs += 1
+                    _attempt(
+                        half,
+                        repair_note=(
+                            "Return ONLY compact valid JSON {\"tasks\": [...]} with title, goal, why_here, "
+                            "walkthrough, and senior_tradeoffs for ONLY these requested task id(s). "
+                            "Keep walkthrough steps concise so the JSON is never truncated."
+                        ),
+                    )
+            else:
+                # Partial success (some tasks already salvaged/enriched!) or single-task batch:
+                # retry ONLY the remaining missing task(s).
+                repairs += 1
+                _attempt(
+                    missing_items,
+                    repair_note=(
+                        "Return ONLY compact valid JSON {\"tasks\": [...]} for these remaining task id(s) "
+                        "with title, goal, why_here, walkthrough, and senior_tradeoffs. Do NOT echo input fields."
+                    ),
+                )
+
+        # 3. Final 1-by-1 surgical fallback ONLY for any task(s) still missing from a multi-task batch.
+        still_missing = [bi for bi in batch_items if bi["id"] not in updates]
+        if still_missing and len(batch_items) > 1 and last_exc is None:
+            for single in still_missing[:3]:
+                repairs += 1
+                _attempt(
+                    [single],
+                    repair_note=(
+                        "Return ONLY valid JSON {\"tasks\": [{...}]} for this single task id. "
+                        "Keep walkthrough concise (3-6 steps) so the JSON ends cleanly."
+                    ),
+                )
+
+        remaining_count = sum(1 for bi in batch_items if bi["id"] not in updates)
+        if remaining_count > 0:
+            if last_exc is not None and not updates:
+                warnings.append(f"teaching batch {batch_label} failed: {last_exc}")
+            elif not updates:
+                warnings.append(f"teaching batch {batch_label} returned invalid or empty JSON; kept deterministic fallback")
+            else:
+                warnings.append(
+                    f"teaching batch {batch_label}: {remaining_count}/{len(subbatch)} task(s) kept deterministic fallback"
+                )
 
         return {
             "updates": updates,
@@ -1209,7 +1289,7 @@ class OpenAICompatibleEnricher:
 
         subbatches = [batch_tasks[i : i + BATCH_SIZE] for i in range(0, len(batch_tasks), BATCH_SIZE)]
         results_by_idx: dict[int, dict] = {}
-        max_workers = min(2, len(subbatches))
+        max_workers = min(3, len(subbatches))
         if max_workers <= 1:
             results_by_idx[0] = self._enrich_single_subbatch(
                 subbatches[0],
