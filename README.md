@@ -1,141 +1,133 @@
 # HollowGit
 
-> **Rebuild real open-source repositories by hand — task by task, in dependency-first order — so you keep your engineering intuition sharp in the AI era.**
+<div align="center">
 
-HollowGit is an **open-source community project** (licensed under **GNU AGPL v3.0**) that turns any public GitHub repository into a structured, hands-on reconstruction curriculum right inside **VS Code** (and compatible forks like Cursor, Windsurf, and VSCodium).
+**For those who still want to write code in the age of vibe coding.**
 
-Instead of passively reading generated summaries or letting AI autocomplete entire files for you, HollowGit reconstructs how senior engineers actually build a codebase: it analyses the repository's import dependency graph, git history, and AST structure, then guides you to type the codebase back into existence with inline Ghost Code, AST+closure verification, isolated virtual environments, and consent-gated local test milestones.
+[![CI](https://github.com/anpc849/hollowgit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/anpc849/hollowgit/actions/workflows/ci.yml)
+[![License AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
 
----
+[Quickstart](#quickstart) · [Using HollowGit](#using-hollowgit) · [Contributing](CONTRIBUTING.md) · [Support](#support)
 
-## Why HollowGit?
+</div>
 
-AI coding assistants make it effortless to generate code — and dangerously easy to lose touch with how real software systems are structured, wired together, and debugged from scratch.
+## For Agents
 
-Because HollowGit learns from public open-source repositories built by the global developer community, HollowGit itself is published as a free, open-source community tool under **AGPL-3.0-only** so future generations of developers can always practice real software engineering without paywalls or closed-source lock-in.
+Copy this prompt and paste it into your AI coding agent.
 
----
+```text
+Help me get started with HollowGit from https://github.com/anpc849/hollowgit.
 
-## Key Features
+Clone the repo and follow the README to install HollowGit for my system, run the quickstart, and show me how to start practicing in VS Code.
 
-- **Dependency-First + Git-History Task Planning**: Computes a deterministic topological build order using tree-sitter import extraction, Tarjan strongly-connected-component (SCC) cycle breaking, git birth-history tie-breaking, and source-order AST splitting for large files (>400 lines).
-- **Strict AST+Closure Verification**: Compares your code against the target repository via tree-sitter AST matching — ignoring whitespace, formatting, ordinary comments, and Python PEP 257 docstrings while strictly enforcing runtime code and pragma/linter directives (`# noqa`, `# type: ignore`, etc.).
-- **Multi-Slice Prefix Validation**: Large files split into multiple tasks validate earlier slices by AST prefix, so typing later sections below never falsely regresses completed tasks.
-- **Copilot-Style Inline Ghost Code & Hints**: Shows multi-line inline Ghost Code, auto-closed delimiter handling, compact typo hints with hover diffs, native CodeLens status banners, and Diagnostics directly in VS Code.
-- **Automatic Per-Repo Environment Isolation**: Detects required Python versions (`.python-version`, `pyproject.toml`, `README.md`, etc.), creates an isolated `.hollowgit/venv` per practice project, configures VS Code's Python interpreter, and isolates Copilot while you are actively learning.
-- **Consent-Gated Local Milestones**: Runs the target repository's real test suite locally inside your learner workspace only after explicit Workspace Trust and modal user approval.
-- **Graduated Free-Edit Mode**: Upon reaching 100% completion, HollowGit automatically pauses strict AST regression checks and restores your normal editor settings so you can freely refactor and extend your finished project.
-- **Multi-Language Rolling LLM Mentor Guides (VS Code Built-in AI, Local LLM & BYOK)**: Enriches phases, step-by-step code walkthroughs, and per-line symbol notes in 10 languages (`en`, `vi`, `zh`, `ja`, `ko`, `es`, `fr`, `de`, `pt`, `hi`) in fast **10-task rolling windows** (concurrent initial window + background prefetch) using **VS Code Built-in AI (`vscode.lm` — e.g. GitHub Copilot Free/Pro)**, **Ollama / LM Studio** (100% free local models), or your own API key (**OpenRouter**, **OpenAI**, **Google Gemini**, or any OpenAI-compatible endpoint). The CLI also supports offline `--teaching-mode deterministic`.
-
----
-
-## Architecture
-
-HollowGit is designed to run **locally on your machine** (with an optional self-hostable HTTP planning server for classrooms, study groups, or teams):
-
-- **`hollowgit/core/`** — Deterministic AST-only pipeline: git-blob manifest extraction (`manifest.py`, `gitio.py`), file classification (`classify.py`), tree-sitter parsers (`parsers.py`), dependency graph + Tarjan SCC ordering + file splitting (`plan.py`), hostile-manifest & plan validation (`validate.py`), per-repo virtualenv manager (`venv_mgr.py`), and streaming-capped milestone executor (`milestones.py`).
-- **`hollowgit/server/`** — Local / self-hostable `aicore` HTTP server (`GET /health`, `POST /v1/plans`, `GET /v1/plans/<plan_id>`). Never clones repositories and never executes `git`. Includes SQLite content-keyed caching (`cache.py`), optional GitHub REST Trees verification (`github_verify.py`), and optional BYOK LLM phase/task teaching enrichment (`llm_teaching.py`).
-- **`hollowgit/client/`** — Local client engine (`session.py`, `storage.py`, `url_check.py`, `bridge.py`): strict public GitHub URL validation, safe `--no-checkout` partial cloning, local plan hydration against `blob_oid`, hash-verified provisioning of non-authorable assets/configs, save-time AST/directive checking, downstream regression re-locking, and JSON CLI bridge for editors.
-- **`extension/`** — VS Code extension powered by React 19 + Meta Astryx (`@astryxdesign/core`) with VS Code theme integration (compatible with VS Code, Cursor, Windsurf, VSCodium, and Remote-WSL).
-
----
-
-## Quick Start
-
-### Prerequisites
-
-- Python `>= 3.11`
-- `git`
-- Node.js (only needed if packaging/testing the VS Code extension)
-- Optional: [`uv`](https://docs.astral.sh/uv/) for fast per-repo Python version management
-
-### 1. Install HollowGit Locally
-
-```bash
-git clone https://github.com/<your-org-or-user>/hollowgit.git
-cd hollowgit
-
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
+If I ask to contribute, follow CONTRIBUTING.md.
 ```
 
-### 2. Build & Install the VS Code Extension (Local-First — Zero Server Needed)
+---
+
+## Overview
+
+In the age of vibe coding, you can go from an idea to a working codebase with over 1,000 lines of code in minutes. I’m not a vibe coding hater. To be honest, I built most of HollowGit with AI coding agents.
+
+Maybe you still want to write code yourself because you think that skill will matter in the future. Or maybe you just want to understand what happens under the hood and get a little better at writing code with each project. Whatever your reason, you’re in the right place.
+
+HollowGit helps you do that by guiding you through rebuilding an open-source project in VS Code, one verified task at a time.
+
+- **Verified practice.** Syntax-tree checks tolerate formatting and ordinary comments while checking executable code and directives. Earlier sections of a split file are verified against their own prefixes.
+- **Guided editing.** The sidebar roadmap, inline hints, and editor diagnostics help you find the next task or see where your code differs from the target.
+- **Isolated milestones.** Python practice projects get their own virtual environment. Running project tests or installing dependencies requires Workspace Trust and your explicit approval.
+- **Free-Edit Mode.** Completing the roadmap pauses strict checks so you can extend the project. A circular reveal and an optional sound mark the completion of an individual file.
+
+## Quickstart
+
+You need Git and Python 3.11 or newer. To build the extension, use Node.js 26 LTS and VS Code with the `code` command available. Run the Ubuntu commands inside WSL if you use VS Code Remote-WSL.
+
+```sh
+git clone https://github.com/anpc849/hollowgit.git
+cd hollowgit
+```
+
+### Ubuntu or WSL
 
 ```bash
-npm --prefix extension install
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/python -m hollowgit start sample:good --workspace ../hollowgit-demo --teaching-mode deterministic
+.venv/bin/python -m hollowgit status --workspace ../hollowgit-demo
+```
+
+### Windows PowerShell
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -m hollowgit start sample:good --workspace ..\hollowgit-demo --teaching-mode deterministic
+.\.venv\Scripts\python.exe -m hollowgit status --workspace ..\hollowgit-demo
+```
+
+The built-in sample creates a seven-task roadmap in a new practice directory. This quickstart uses local planning and deterministic teaching, so it runs without an API key.
+
+### Install the VS Code extension
+
+From the repository root, run these commands in either shell:
+
+```sh
+npm --prefix extension ci
 npm --prefix extension run package
 code --install-extension extension/hollowgit-0.1.0.vsix --force
 ```
 
-1. In VS Code **User Settings** (application-scoped for security), set `hollowgit.pythonPath` to your virtualenv's Python binary (Linux/macOS: `<path-to-hollowgit>/.venv/bin/python`; Windows: `<path-to-hollowgit>\.venv\Scripts\python.exe`).
-2. Click the **HollowGit** book icon in the Activity Bar (or run **`HollowGit: Open Repository`** from the Command Palette) and paste a public GitHub repository URL (or `/tree/<branch>/<subfolder>`, or `sample:good`). By default, HollowGit runs **in-process (`hollowgit.serverUrl = "local"`)** with no background server required.
-3. Click the gear icon (**Settings**) in the HollowGit sidebar to select your AI teaching provider: **VS Code Built-in AI (`vscode.lm` / GitHub Copilot Free or Pro — default)**, **Ollama / LM Studio** (100% free local models, no API key needed), or a BYOK API key (**OpenRouter**, **OpenAI**, **Google Gemini**, **Custom** — stored securely in VS Code `SecretStorage`, never in workspace files).
+1. Set `hollowgit.pythonPath` in VS Code **User Settings** to the absolute path of `.venv/bin/python` on Ubuntu or WSL, or `.venv\Scripts\python.exe` on native Windows.
+2. Run **Developer: Reload Window** and open the HollowGit sidebar. In Remote-WSL, install and configure the extension in the WSL environment.
+3. Use the path printed by the packaging command if the VSIX filename changes. Run `npm --prefix extension run package` again after source changes to refresh the installable file.
 
-### 3. CLI Usage (Optional Terminal Workflow & Self-Hosted Server)
+## Using HollowGit
 
-```bash
-# Initialize and work directly in Local-First mode (no server needed!)
-hollowgit start sample:good --workspace /tmp/hg-demo
-hollowgit status --workspace /tmp/hg-demo
-hollowgit show --workspace /tmp/hg-demo
-hollowgit check --workspace /tmp/hg-demo
+1. Run **HollowGit: Open Repository**, choose a practice folder, and enter a public GitHub repository URL or a link to a subfolder.
+2. Open an unlocked task from the roadmap. Type the code yourself, use the inline hints when needed, and save to check your work.
+3. When a milestone is ready, review the command before approving it. HollowGit runs it in the learner workspace with a timeout and an output limit.
+4. To mute completion sounds, open **HollowGit → Settings → System → File completion sound**.
 
-# Optional: enable Local LLM (Ollama) or BYOK from shell env
-# export HOLLOWGIT_LLM_PROVIDER="ollama"
-# export OPENROUTER_API_KEY="your-key-here"
+The extension uses local planning by default. For AI teaching, choose **VS Code Built-in AI** or **Custom OpenAI-Compatible** in the sidebar's **Settings → AI** tab. A custom endpoint can be local, such as Ollama or LM Studio, or a hosted provider. Optional API keys entered in VS Code are stored in SecretStorage.
 
-# Optional: run self-hosted HTTP server for classrooms / study groups
-hollowgit server --port 8787
-```
+The CLI also supports `show` and `check` for a practice workspace. Run `python -m hollowgit --help` with the installed interpreter for the full command list. An optional self-hosted planner is available through `python -m hollowgit server --port 8787`.
 
----
+## Architecture
 
-## Development & Verification
+| Area | Responsibility |
+| --- | --- |
+| [`hollowgit/core/`](hollowgit/core/) | Git manifests, syntax trees, task ordering, plan validation, isolated environments, and milestone execution. |
+| [`hollowgit/client/`](hollowgit/client/) | Repository ingestion, local session state, file verification, and the JSON CLI bridge. |
+| [`hollowgit/server/`](hollowgit/server/) | Planning service, SQLite cache, and optional AI teaching. |
+| [`extension/`](extension/) | VS Code commands, the React/Astryx sidebar, inline hints, and editor feedback. |
 
-```bash
-# Lint Python source & tests
-ruff check hollowgit tests
+## Contributing
 
-# Run Python end-to-end & unit test suite
-pytest -v
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, local verification, and the pull request process. GitHub Actions runs tests and checks the packaged extension on Ubuntu and Windows.
 
-# Run VS Code extension unit tests
-npm --prefix extension test
+## Star History
 
-# Optional live smoke test against real GitHub & OpenRouter (requires network & OPENROUTER_API_KEY)
-python tests/live_verify.py
-```
+<a href="https://www.star-history.com/?repos=anpc849%2Fhollowgit">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=anpc849/hollowgit&amp;type=date&amp;theme=dark">
+    <img src="https://api.star-history.com/chart?repos=anpc849/hollowgit&amp;type=date" alt="HollowGit GitHub stars over time">
+  </picture>
+</a>
 
----
+## Support
 
-## Acknowledgments & Reference Codebases
+**If you find this project helpful and would like to support its development, consider buying me a coffee!** ☕
 
-HollowGit's architecture was designed after an empirical study of four open-source (MIT-licensed) repository-analysis and tutorial-generation projects. We are grateful to their authors for sharing their work openly with the community:
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/huangan)
 
-1. [**PocketFlow-Tutorial-Codebase-Knowledge**](https://github.com/The-Pocket/PocketFlow-Tutorial-Codebase-Knowledge) (MIT — Zachary Huang / The-Pocket)
-   - Inspired HollowGit's staged pedagogical presentation (high-level phases → architectural relationships → step-by-step task walkthroughs), while empirically demonstrating why whole-repo LLM prompts without AST/import graphs or token budgets break down on larger repositories.
-2. [**Codebase-to-Tutorial**](https://github.com/subhadeeproy3902/Codebase-to-Tutorial) (MIT — fork of PocketFlow-Tutorial-Codebase-Knowledge)
-   - Served as our canonical empirical case study for detecting tool-generated documentation corpora (`Generated by ...` markers) and tracking mass directory rename chains (`output/* -> docs/*`) during git-history mining so generated files never pollute task ordering.
-3. [**codeflow**](https://github.com/braedonsaunders/codeflow) (MIT — Braedon Saunders)
-   - Inspired HollowGit's deterministic static-analysis backbone: upfront filtering of vendored/binary/lockfile trees before reading content, tree-sitter import/call-graph extraction, explicit parser provenance reporting, and honest degradation warnings.
-4. [**gitdiagram**](https://github.com/ahmedkhaleel2004/gitdiagram) (MIT — Ahmed Khaleel)
-   - Inspired HollowGit's bounded-context fair-share excerpt budgeting, evidence-grounded LLM output contracts with strict JSON validation and bounded single-step repair, deterministic compilation of structural outputs, and explicit prompt-injection framing for untrusted repository text.
+You can also support the project via MoMo.
 
-HollowGit builds on these lessons with its own core focus: **interactive, AST-verified code reconstruction from scratch** using dependency-first topological ordering, git birth-history tie-breaking, Tarjan SCC cycle cuts, source-order AST file splitting, inline Ghost Code, and consent-gated local test milestones.
+<img src="assets/momo-qr.jpg" alt="MoMo QR code" width="240">
 
----
+## Acknowledgments
 
-## Roadmap
-
-See [todo.md](todo.md) for the current open-source community roadmap (including 10-task rolling pre-generation for large repositories, zero-server local-first mode, Ollama / OpenAI-compatible BYOK providers, and PyPI / VS Code Marketplace / Open VSX distribution).
-
----
+HollowGit draws on ideas from [PocketFlow-Tutorial-Codebase-Knowledge](https://github.com/The-Pocket/PocketFlow-Tutorial-Codebase-Knowledge) and [Codebase-to-Tutorial](https://github.com/subhadeeproy3902/Codebase-to-Tutorial) for teaching and repository analysis, [codeflow](https://github.com/braedonsaunders/codeflow) for deterministic static analysis, and [gitdiagram](https://github.com/ahmedkhaleel2004/gitdiagram) for bounded, evidence-grounded repository context.
 
 ## License
 
-HollowGit is licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** — see [LICENSE](LICENSE) for the full text.
-
-We chose **AGPL-3.0** deliberately so that HollowGit remains **free, open, and community-owned**:
-- Students, individual developers, educators, and engineers learning on their own machines can freely use, study, modify, and share HollowGit.
-- Anyone who modifies HollowGit or hosts it as a network/SaaS service must release their complete corresponding source code under **AGPL-3.0** as well — preventing HollowGit from being absorbed into a closed-source commercial product.
+HollowGit is available under the [GNU Affero General Public License v3.0 only](LICENSE).

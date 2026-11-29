@@ -1,27 +1,16 @@
-# HollowGit VS Code Extension
+# HollowGit for VS Code
 
-Open-source VS Code extension (licensed under **GNU AGPL v3.0**) for reconstructing public GitHub repositories by hand — task by task — with inline Ghost Code, AST+closure verification, isolated per-repo virtual environments, rolling 10-task LLM enrichment, and consent-gated local milestones.
+Rebuild open-source repositories by hand with a task roadmap, inline Ghost Code, and save-time verification. HollowGit plans projects locally by default.
 
-Compatible with VS Code, Cursor, Windsurf, VSCodium, and Remote-WSL (`"extensionKind": ["workspace"]`).
+## Setup
 
-## Setup (Local-First — Zero Server Required)
+1. Install HollowGit from the [source repository and Quickstart](https://github.com/anpc849/hollowgit#quickstart).
+2. From the repository root, run `npm --prefix extension ci` and `npm --prefix extension run package`. Install the resulting file with `code --install-extension extension/hollowgit-0.1.0.vsix --force`.
+3. Set `hollowgit.pythonPath` in VS Code User Settings to the absolute path of the HollowGit virtual environment interpreter. Use `.venv\Scripts\python.exe` on native Windows or `.venv/bin/python` on Ubuntu and WSL. Build and install inside WSL for Remote-WSL.
+4. Run **Developer: Reload Window**, open the HollowGit sidebar, and use **HollowGit: Open Repository**. Choose an AI teaching provider in **Settings → AI** if needed.
 
-1. Install the `hollowgit` Python package in a local virtual environment:
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   pip install -e .
-   ```
-2. Package and install this `.vsix` extension (or launch via `--extensionDevelopmentPath=./extension`):
-   ```bash
-   npm --prefix extension install
-   npm --prefix extension run package
-   code --install-extension extension/hollowgit-0.1.0.vsix --force
-   ```
-3. In VS Code **User Settings**, set `hollowgit.pythonPath` to your virtualenv Python interpreter (Linux/macOS: `<path-to-hollowgit>/.venv/bin/python`; Windows: `<path-to-hollowgit>\.venv\Scripts\python.exe`).
-4. Click the **HollowGit** icon in the Activity Bar and run **HollowGit: Open Repository** with any public GitHub URL (or `/tree/<branch>/<subfolder>`) — no background server required!
-5. Open the gear icon (**Settings**) inside the HollowGit panel to pick **VS Code Built-in AI (`vscode.lm` / GitHub Copilot — default)**, **Ollama / LM Studio** (free local models, no API key needed), or any BYOK provider (**OpenRouter**, **OpenAI**, **Google Gemini**, **Custom** — API keys are stored securely in VS Code `SecretStorage`).
+Run the packaging command again after editing the extension to update the VSIX. Use **Settings → System → File completion sound** to control the completion sound.
 
 ## License
 
-GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See the `LICENSE` file in the repository root.
+[GNU Affero General Public License v3.0 only](https://github.com/anpc849/hollowgit/blob/main/LICENSE).
