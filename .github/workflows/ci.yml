@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  UV_OFFLINE: "1"
+  UV_PYTHON_DOWNLOADS: never
+
+jobs:
+  python:
+    name: Python ${{ matrix.python }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install HollowGit and test dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Lint Python sources, tests, and CI helpers
+        run: python -m ruff check hollowgit tests .github/scripts
+      - name: Run Python tests
+        run: python -m pytest -q
+      - name: Verify the deterministic quickstart
+        run: python .github/scripts/verify_ci.py quickstart
+
+  extension:
+    name: Extension and VSIX / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install locked npm dependencies
+        run: npm --prefix extension ci
+      - name: Build the webview and run extension tests
+        run: npm --prefix extension test
+      - name: Build the installable extension
+        run: npm --prefix extension run package
+      - name: Verify the VSIX contents and version
+        run: python .github/scripts/verify_ci.py vsix
+
+  hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Check for tracked local files and build outputs
+        run: python .github/scripts/verify_ci.py tracked-files
+      - name: Scan added commits for secrets
+        shell: bash
+        env:
+          SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SCAN_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$archive" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+
+          range="$SCAN_HEAD"
+          if [[ "$SCAN_BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${SCAN_BASE}^{commit}" 2>/dev/null; then
+            range="$SCAN_BASE..$SCAN_HEAD"
+          fi
+          printf '[extend]\nuseDefault = true\n' > "$RUNNER_TEMP/gitleaks.toml"
+          touch "$RUNNER_TEMP/gitleaks-ignore"
+          "$RUNNER_TEMP/gitleaks" git --redact=100 --log-opts="$range" \
+            --config "$RUNNER_TEMP/gitleaks.toml" \
+            --gitleaks-ignore-path "$RUNNER_TEMP/gitleaks-ignore" --ignore-gitleaks-allow .
+
+  ci-passed:
+    name: CI passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: ${{ always() }}
+    needs: [python, extension, hygiene]
+    steps:
+      - name: Require every CI job to succeed
+        env:
+          PYTHON_RESULT: ${{ needs.python.result }}
+          EXTENSION_RESULT: ${{ needs.extension.result }}
+          HYGIENE_RESULT: ${{ needs.hygiene.result }}
+        run: test "$PYTHON_RESULT" = success && test "$EXTENSION_RESULT" = success && test "$HYGIENE_RESULT" = success

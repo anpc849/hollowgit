@@ -1,0 +1,30 @@
+# Public documentation and project governance
+/README.md @anpc849
+/extension/README.md @anpc849
+/CONTRIBUTING.md @anpc849
+/LICENSE @anpc849
+/extension/LICENSE @anpc849
+/.github/ @anpc849
+
+# Dependencies, build and packaging
+/pyproject.toml @anpc849
+/extension/package.json @anpc849
+/extension/package-lock.json @anpc849
+/extension/build-webview.mjs @anpc849
+/extension/.vscodeignore @anpc849
+
+# Input validation, workspace access, and execution
+/hollowgit/core/gitio.py @anpc849
+/hollowgit/core/hydrate.py @anpc849
+/hollowgit/core/milestones.py @anpc849
+/hollowgit/core/validate.py @anpc849
+/hollowgit/core/venv_mgr.py @anpc849
+/hollowgit/client/bridge.py @anpc849
+/hollowgit/client/session.py @anpc849
+/hollowgit/client/url_check.py @anpc849
+/extension/src/bridge.js @anpc849
+/extension/src/extension.js @anpc849
+/extension/src/pathUtils.js @anpc849
+/extension/src/urlValidator.js @anpc849
+/extension/src/vscodeLmBridge.js @anpc849
+/extension/src/workspaceSettings.js @anpc849
