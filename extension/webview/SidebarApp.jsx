@@ -171,6 +171,43 @@ function RepoHeader({ roadmap, prefetching }) {
   );
 }
 
+function normalizeWalkthroughSteps(rawSteps) {
+  if (!Array.isArray(rawSteps) || rawSteps.length === 0) return [];
+  const sorted = rawSteps
+    .filter((w) => w && Number(w.start_line) > 0 && w.text)
+    .map((w) => ({
+      ...w,
+      start_line: Number(w.start_line),
+      end_line: Math.max(Number(w.start_line), Number(w.end_line) || Number(w.start_line)),
+    }))
+    .sort((a, b) => a.start_line - b.start_line || a.end_line - b.end_line);
+  const out = [];
+  for (let i = 0; i < sorted.length; i += 1) {
+    const step = { ...sorted[i] };
+    let clamped = false;
+    if (out.length > 0 && step.start_line <= out[out.length - 1].end_line) {
+      step.start_line = out[out.length - 1].end_line + 1;
+      if (step.start_line > step.end_line) continue;
+      clamped = true;
+    }
+    const nextGreater = sorted.slice(i + 1).find((n) => n.start_line > step.start_line);
+    if (nextGreater && step.end_line >= nextGreater.start_line) {
+      step.end_line = Math.max(step.start_line, nextGreater.start_line - 1);
+      clamped = true;
+    }
+    if (clamped && Array.isArray(step.line_notes) && step.line_notes.length > 0) {
+      const noteLines = step.line_notes
+        .map((n) => (n && Number.isInteger(n.line) ? n.line : null))
+        .filter((ln) => ln !== null && ln >= step.start_line && ln <= step.end_line);
+      if (noteLines.length > 0) {
+        step.end_line = Math.max(...noteLines);
+      }
+    }
+    out.push(step);
+  }
+  return out;
+}
+
 function ActiveTaskCard({ detail, activeBlockIndex = 0, onAction }) {
   if (!detail || !detail.task) return null;
   const task = detail.task;
@@ -239,7 +276,8 @@ function ActiveTaskCard({ detail, activeBlockIndex = 0, onAction }) {
           {Array.isArray(teaching.walkthrough) && teaching.walkthrough.length > 0 ? (
             <VStack gap={1.5}>
               {(() => {
-                const steps = teaching.walkthrough;
+                const steps = normalizeWalkthroughSteps(teaching.walkthrough);
+                if (!steps.length) return null;
                 const safeActive = Math.max(0, Math.min(activeBlockIndex, steps.length - 1));
                 const jumpToIdx = (targetIdx) => {
                   const clamped = Math.max(0, Math.min(targetIdx, steps.length - 1));

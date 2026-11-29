@@ -20,7 +20,7 @@ function extractTeachingBlocks(detail) {
   const teaching = task.teaching || {};
   const walkthrough = Array.isArray(teaching.walkthrough) ? teaching.walkthrough : [];
 
-  const matching = walkthrough
+  const sorted = walkthrough
     .filter((w) => w && (!w.path || w.path === targetPath) && Number(w.start_line) > 0 && w.text)
     .map((w) => ({
       startLine: Math.max(sliceStart, Number(w.start_line)),
@@ -38,6 +38,33 @@ function extractTeachingBlocks(detail) {
         : [],
     }))
     .sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+
+  // Defence-in-depth de-overlap so even previously cached plans with overshooting end_line
+  // (e.g. L1-5 overlapping L4-15) render as crisp non-overlapping blocks.
+  const matching = [];
+  for (let i = 0; i < sorted.length; i += 1) {
+    const item = { ...sorted[i] };
+    let clamped = false;
+    if (matching.length > 0 && item.startLine <= matching[matching.length - 1].endLine) {
+      item.startLine = matching[matching.length - 1].endLine + 1;
+      if (item.startLine > item.endLine) continue;
+      clamped = true;
+    }
+    const nextGreater = sorted.slice(i + 1).find((n) => n.startLine > item.startLine);
+    if (nextGreater && item.endLine >= nextGreater.startLine) {
+      item.endLine = Math.max(item.startLine, nextGreater.startLine - 1);
+      clamped = true;
+    }
+    if (clamped && item.lineNotes.length > 0) {
+      const noteLines = item.lineNotes
+        .map((n) => n.line)
+        .filter((ln) => Number.isInteger(ln) && ln >= item.startLine && ln <= item.endLine);
+      if (noteLines.length > 0) {
+        item.endLine = Math.max(...noteLines);
+      }
+    }
+    matching.push(item);
+  }
 
   const tradeoffs = Array.isArray(teaching.senior_tradeoffs) ? teaching.senior_tradeoffs : [];
   const goal = String(teaching.goal || "").trim();

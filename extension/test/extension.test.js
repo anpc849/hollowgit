@@ -1302,6 +1302,27 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
     assert.equal(blocks[1].startLine, 5);
     assert.equal(blocks[1].endLine, 8);
 
+    // Overshooting LLM walkthrough ranges (e.g. L1-5, L4-15, L8-11) are deterministically de-overlapped!
+    const overlappedBlocks = extractTeachingBlocks({
+      task: {
+        id: "t_ov",
+        order: 2,
+        title: "Write translate.py",
+        target: { files: [{ path: "translate.py", source_ref: { start_line: 1, end_line: 20 } }] },
+        teaching: {
+          walkthrough: [
+            { path: "translate.py", start_line: 1, end_line: 5, title: "Init", text: "Start", line_notes: [{ line: 1, symbol: "Translator", meaning: "cls" }, { line: 2, symbol: "translator", meaning: "inst" }] },
+            { path: "translate.py", start_line: 4, end_line: 15, title: "Langs", text: "Options", line_notes: [{ line: 4, symbol: "language_options", meaning: "pairs" }, { line: 6, symbol: "language_names", meaning: "names" }] },
+            { path: "translate.py", start_line: 8, end_line: 11, title: "Errors", text: "Helper" },
+          ],
+        },
+      },
+    });
+    assert.deepEqual(
+      overlappedBlocks.map((b) => [b.startLine, b.endLine]),
+      [[1, 2], [4, 6], [8, 11]],
+    );
+
     const fallbackBlocks = extractTeachingBlocks({
       task: {
         ...sampleDetail.task,

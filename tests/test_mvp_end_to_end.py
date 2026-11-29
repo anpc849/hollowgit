@@ -937,6 +937,31 @@ class ServerMockIntegrationsTests(unittest.TestCase):
                 self.assertEqual(status8, 200)
                 self.assertEqual(res8["plan"]["teaching_status"], "enriched")
                 self.assertTrue(all(t["title"].startswith("Single ") for t in res8["plan"]["tasks"]))
+
+                # Deterministic walkthrough de-overlap: overshooting ranges (L1-5, L4-15, L8-11) become L1-2, L4-6, L8-11!
+                from hollowgit.server.llm_teaching import _sanitise_walkthrough_list
+                sample_src = "\n".join([
+                    "from googletrans import Translator, LANGUAGES",  # L1
+                    "translator = Translator()",  # L2
+                    "",  # L3 blank
+                    "language_options = LANGUAGES.items()",  # L4
+                    "language_codes = []",  # L5
+                    "language_names = []",  # L6
+                    "",  # L7 blank
+                    "def errors():",  # L8
+                    "    print('err')",  # L9
+                    "    return None",  # L10
+                    "    # end",  # L11
+                ])
+                cleaned = _sanitise_walkthrough_list(
+                    [
+                        {"path": "translate.py", "start_line": 1, "end_line": 5, "title": "Init", "text": "Start", "line_notes": [{"line": 1, "symbol": "Translator", "meaning": "cls"}, {"line": 2, "symbol": "translator", "meaning": "inst"}]},
+                        {"path": "translate.py", "start_line": 4, "end_line": 15, "title": "Langs", "text": "Options", "line_notes": [{"line": 4, "symbol": "language_options", "meaning": "pairs"}, {"line": 6, "symbol": "language_names", "meaning": "names"}]},
+                        {"path": "translate.py", "start_line": 8, "end_line": 11, "title": "Errors", "text": "Helper"},
+                    ],
+                    "translate.py", 1, 11, file_text=sample_src,
+                )
+                self.assertEqual([(w["start_line"], w["end_line"]) for w in cleaned], [(1, 2), (4, 6), (8, 11)])
             finally:
                 httpd.shutdown()
                 httpd.server_close()

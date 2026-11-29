@@ -716,15 +716,17 @@ def _build_system_prompt(lang_code: str, lang_name: str, *, output_schema: str =
         "For multi-slice files, focus strictly on the symbols and logic inside THAT task's "
         "start_line..end_line excerpt, and cite accurate sub-ranges for walkthrough items. "
         "For task 'walkthrough', act like a patient senior mentor guiding the learner step-by-step through "
-        "the file from top to bottom: break the excerpt into sequential, non-overlapping logical steps "
+        "the file from top to bottom: break the excerpt into sequential, STRICTLY NON-OVERLAPPING logical steps "
         "(roughly 1-8 lines each: imports/setup, data structures/state, each helper function/method, "
         "control flow/loops, error handling, entry point) so the whole slice is covered. "
+        "Every step's end_line MUST be strictly less than the next step's start_line and exclude blank separator lines. "
         "Use natural mentor transitions connecting steps (e.g., starting with, next we declare, then we build, finally) "
         "explaining WHAT each block/function/variable is and WHY it is needed, and populate 'line_notes' to clarify "
         "the role of each key line, variable, or function inside that step. "
         f"Write ALL human-facing teaching prose (README summary, architecture notes, prerequisites, "
         f"phase names, phase summaries, task titles, goals, why_here explanations, walkthrough titles/narratives/line_notes, "
-        f"and senior_tradeoffs) clearly and naturally in {lang_name} (language code: {lang_code}). "
+        f"and senior_tradeoffs) clearly and naturally in {lang_name} (language code: {lang_code}), using idiomatic "
+        "software engineering phrasing (keep common programming terms like import, API, try-except, loop natural instead of awkward literal translations). "
         "Keep JSON keys, file paths, symbol names, shell commands, version specifiers, and code "
         "identifiers exact and untranslated."
     )
@@ -794,7 +796,13 @@ def _sanitise_line_notes(raw_notes, clamped_s: int, clamped_e: int) -> list[dict
     return out
 
 
-def _sanitise_walkthrough_list(raw_walkthrough, path: str, lo: int, hi: int) -> list[dict]:
+def _sanitise_walkthrough_list(
+    raw_walkthrough,
+    path: str,
+    lo: int,
+    hi: int,
+    file_text: str | None = None,
+) -> list[dict]:
     if not isinstance(raw_walkthrough, list):
         return []
     walkthrough: list[dict] = []
@@ -834,8 +842,67 @@ def _sanitise_walkthrough_list(raw_walkthrough, path: str, lo: int, hi: int) -> 
                 if notes:
                     step["line_notes"] = notes
                 walkthrough.append(step)
+
     walkthrough.sort(key=lambda item: (item["start_line"], item["end_line"]))
-    return walkthrough[:16]
+
+    file_lines: list[str] | None = None
+    if isinstance(file_text, str) and file_text:
+        file_lines = file_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    def _trim_blank_edges(s_ln: int, e_ln: int) -> tuple[int, int]:
+        if not file_lines:
+            return s_ln, e_ln
+        while s_ln < e_ln and 1 <= s_ln <= len(file_lines) and not file_lines[s_ln - 1].strip():
+            s_ln += 1
+        while e_ln > s_ln and 1 <= e_ln <= len(file_lines) and not file_lines[e_ln - 1].strip():
+            e_ln -= 1
+        return s_ln, e_ln
+
+    # Deterministically enforce strictly non-overlapping sequential ranges (fixes weak models
+    # that overshoot end_line into subsequent steps, e.g. L1-5 overlapping L4-15 overlapping L8-11).
+    deduped: list[dict] = []
+    for idx, step in enumerate(walkthrough):
+        s_ln = step["start_line"]
+        e_ln = step["end_line"]
+        was_clamped = False
+
+        if deduped and s_ln <= deduped[-1]["end_line"]:
+            s_ln = deduped[-1]["end_line"] + 1
+            if s_ln > e_ln:
+                continue
+            was_clamped = True
+
+        # Look ahead to the next step with a strictly greater start_line and trim end_line before it.
+        next_start = None
+        for nxt in walkthrough[idx + 1 :]:
+            if nxt["start_line"] > s_ln:
+                next_start = nxt["start_line"]
+                break
+        if next_start is not None and e_ln >= next_start:
+            e_ln = max(s_ln, next_start - 1)
+            was_clamped = True
+
+        s_ln, e_ln = _trim_blank_edges(s_ln, e_ln)
+
+        # If this step was overshooting and has explicit line_notes, tighten end_line to the last noted line
+        # when no file_lines were available to strip trailing blank lines.
+        if was_clamped and not file_lines and step.get("line_notes"):
+            note_lines = [
+                n["line"] for n in step["line_notes"]
+                if isinstance(n.get("line"), int) and s_ln <= n["line"] <= e_ln
+            ]
+            if note_lines:
+                e_ln = max(note_lines)
+
+        step["start_line"] = s_ln
+        step["end_line"] = e_ln
+        if step.get("line_notes"):
+            for n in step["line_notes"]:
+                if isinstance(n.get("line"), int):
+                    n["line"] = max(s_ln, min(e_ln, n["line"]))
+        deduped.append(step)
+
+    return deduped[:16]
 
 
 def _sanitise_task_update(task: dict, item: dict, bounded_excerpts: dict[str, str]) -> dict | None:
@@ -867,7 +934,9 @@ def _sanitise_task_update(task: dict, item: dict, bounded_excerpts: dict[str, st
     if why_here:
         teaching["why_here"] = why_here
 
-    walkthrough = _sanitise_walkthrough_list(raw_walkthrough, path, lo, hi)
+    walkthrough = _sanitise_walkthrough_list(
+        raw_walkthrough, path, lo, hi, file_text=bounded_excerpts.get(path),
+    )
     if walkthrough:
         teaching["walkthrough"] = walkthrough
 
