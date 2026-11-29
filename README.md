@@ -7,7 +7,7 @@
 [![CI](https://github.com/anpc849/hollowgit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/anpc849/hollowgit/actions/workflows/ci.yml)
 [![License AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
 
-[Quickstart](#quickstart) · [Using HollowGit](#using-hollowgit) · [Contributing](CONTRIBUTING.md) · [Support](#support)
+[Demo](#demo) · [Quickstart](#quickstart) · [Using HollowGit](#using-hollowgit) · [Contributing](CONTRIBUTING.md) · [Support](#support)
 
 </div>
 
@@ -29,7 +29,7 @@ If I ask to contribute, follow CONTRIBUTING.md.
 
 [![HollowGit guiding a coding task in VS Code](assets/hollowgit-demo.jpg)](assets/hollowgit-demo.mp4)
 
-[Watch the HollowGit demo (1:22)](assets/hollowgit-demo.mp4)
+[Download the demo (MP4, 1:22)](assets/hollowgit-demo.mp4?raw=true)
 
 ## Overview
 
