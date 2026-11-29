@@ -10,6 +10,7 @@ import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Selector } from "@astryxdesign/core/Selector";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
+import { Switch } from "@astryxdesign/core/Switch";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import { Theme } from "@astryxdesign/core/theme";
@@ -29,8 +30,8 @@ export const LLM_LANGUAGES = [
 ];
 
 export const LLM_PROVIDERS = [
-  { id: "vscode-lm", label: "VS Code Built-in AI (Copilot / vscode.lm)", defaultModel: "auto (VS Code model)", defaultBaseUrl: "vscode.lm (built-in)", needsKey: false },
-  { id: "custom", label: "Custom OpenAI-Compatible", defaultModel: "gpt-4o-mini", defaultBaseUrl: "", needsKey: false },
+  { id: "vscode-lm", label: "VS Code Built-in AI (Copilot / vscode.lm)", defaultModel: "auto (VS Code model)", defaultBaseUrl: "vscode.lm (built-in)" },
+  { id: "custom", label: "Custom OpenAI-Compatible", defaultModel: "gpt-4o-mini", defaultBaseUrl: "" },
 ];
 
 const STATUS_META = {
@@ -734,6 +735,7 @@ function SettingsView(props) {
     vscodeLmModels = [],
     serverUrl = "local",
     settingsTab = "ai",
+    fileCompletionSound = true,
     onAction,
   } = props;
 
@@ -939,6 +941,18 @@ function SettingsView(props) {
 
       {activeTab === "system" ? (
         <>
+          <Card padding={3} elevation="low">
+            <Switch
+              label="File completion sound"
+              size="sm"
+              width="100%"
+              labelPosition="start"
+              labelSpacing="spread"
+              value={fileCompletionSound}
+              onChange={(enabled) => onAction({ type: "setFileCompletionSound", value: enabled })}
+            />
+          </Card>
+
           <EnvironmentCard
             preflight={preflight}
             repoEnv={repoEnv}

@@ -233,6 +233,12 @@
           "default": "en",
           "description": "Target language for LLM-generated phase labels, task explanations, walkthroughs, and senior tradeoffs."
         },
+        "hollowgit.fileCompletionSound": {
+          "type": "boolean",
+          "scope": "application",
+          "default": true,
+          "description": "Play a short sound when a file is completed in HollowGit."
+        },
         "hollowgit.autoOpenTerminal": {
           "type": "boolean",
           "default": true,

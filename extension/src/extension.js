@@ -4,6 +4,8 @@ const fs = require("fs");
 const path = require("path");
 const { BlockTeachingController } = require("./blockTeaching");
 const { ClientBridge } = require("./bridge");
+const { FileCompletionReveal } = require("./fileCompletionReveal");
+const { playFileCompletionSound } = require("./fileCompletionSound");
 const { HollowGitCodeLensProvider, HollowGitDiagnostics } = require("./editorUX");
 const { GhostTextController } = require("./ghostText");
 const { runPreflightChecks } = require("./preflight");
@@ -317,6 +319,8 @@ function createController(vscode, context, overrides = {}) {
     activeBlockIndex = blockIdx;
     syncSidebar();
   });
+  const fileCompletionReveal = new FileCompletionReveal(vscode);
+  const playCompletionSound = overrides.playFileCompletionSound || playFileCompletionSound;
   const diagnostics = new HollowGitDiagnostics(vscode);
   const codeLensProvider = new HollowGitCodeLensProvider(vscode, () => ({
     workspaceRoot: workspaceRoot(),
@@ -354,6 +358,10 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "openSettings") await toggleSettings(true, msg.tab);
       else if (msg.type === "closeSettings") await toggleSettings(false);
       else if (msg.type === "setSettingsTab") setSettingsTab(msg.value);
+      else if (msg.type === "setFileCompletionSound" && typeof msg.value === "boolean") {
+        await vscode.workspace.getConfiguration("hollowgit").update("fileCompletionSound", msg.value, true);
+        syncSidebar();
+      }
       else if (msg.type === "setLanguageLlm") await setLanguageLlm(msg.value);
       else if (msg.type === "setLlmProvider") await setLlmProvider(msg.value);
       else if (msg.type === "setLlmApiKey") await setLlmApiKey();
@@ -435,6 +443,7 @@ function createController(vscode, context, overrides = {}) {
       notices: notices.slice(),
       settingsOpen,
       settingsTab,
+      fileCompletionSound: getTrustedConfig(conf, "fileCompletionSound", true) === true,
       ...extra,
     });
     updateStatusBars();
@@ -1519,13 +1528,39 @@ function createController(vscode, context, overrides = {}) {
     });
   }
 
-  async function advanceAfterTaskPass(passedTaskId, passedPath, roadmap) {
+  function celebrateCompletedFile(passedPath, previousRoadmap, roadmap) {
+    const ws = workspaceRoot();
+    if (!ws || !passedPath || !previousRoadmap?.tasks) return null;
+    const fileTasks = roadmap.tasks?.filter((task) => task.path === passedPath);
+    if (!fileTasks?.length || fileTasks.some((task) => task.status !== "passed")) return null;
+    if (!previousRoadmap.tasks.some((task) => task.path === passedPath && task.status !== "passed")) {
+      return null;
+    }
+
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    if (getTrustedConfig(conf, "fileCompletionSound", true) === true) {
+      void playCompletionSound().catch(() => false).then((played) => {
+        if (!played) outputChannel.appendLine("[HollowGit] Could not play file completion sound.");
+      });
+    }
+
+    const { activeTextEditor, visibleTextEditors = [] } = vscode.window;
+    const target = path.join(ws, ...passedPath.split("/"));
+    const editor = [activeTextEditor, ...visibleTextEditors].find(
+      (candidate) => candidate?.document?.uri && pathsEqual(candidate.document.uri.fsPath, target),
+    );
+    const finished = fileCompletionReveal.play(editor);
+    return finished ? { editor, finished, version: editor.document.version } : null;
+  }
+
+  async function advanceAfterTaskPass(passedTaskId, passedPath, roadmap, previousRoadmap) {
     if (!roadmap || !roadmap.progress) return;
     const tasks = roadmap.tasks || [];
     const passedTask = tasks.find((t) => t.id === passedTaskId);
     const passedLabel = passedTask ? `#${passedTask.order} (${passedTask.path})` : (passedPath || "task");
     const nextId = roadmap.progress.active_task_id;
     const nextTask = tasks.find((t) => t.id === nextId);
+    const reveal = celebrateCompletedFile(passedPath, previousRoadmap, roadmap);
 
     if (roadmap.progress.complete || roadmap.progress.graduated) {
       currentTaskId = nextId || passedTaskId;
@@ -1576,6 +1611,15 @@ function createController(vscode, context, overrides = {}) {
     }
 
     if (vscode.workspace.openTextDocument && vscode.window.showTextDocument) {
+      if (reveal && reveal.editor === vscode.window.activeTextEditor) {
+        // Give the reveal time to finish before replacing the completed file.
+        await reveal.finished;
+        if (currentTaskId !== nextTask.id) return;
+        if (vscode.window.activeTextEditor !== reveal.editor || reveal.editor.document.version !== reveal.version) {
+          await selectTask(nextTask.id, false);
+          return;
+        }
+      }
       await openTaskFile(nextTask.id);
       pushNotice({
         level: "success",
@@ -1588,13 +1632,6 @@ function createController(vscode, context, overrides = {}) {
     }
 
     await selectTask(nextTask.id, false);
-    if (showNotif) {
-      pushNotice({
-        level: "success",
-        title: `Passed ${passedLabel}! Next task: #${nextTask.order} (${nextTask.path})`,
-        action: { label: `Open ${nextTask.path} →`, payload: { type: "openTaskFile", taskId: nextTask.id } },
-      });
-    }
   }
 
   function getOpenDocLinesForRel(ws, rel) {
@@ -1620,6 +1657,7 @@ function createController(vscode, context, overrides = {}) {
   async function _processDocumentSaved(ws, rel) {
     try {
       const res = await bridge.onSave(ws, rel, null);
+      const previousRoadmap = lastRoadmap;
       if (res.roadmap) lastRoadmap = res.roadmap;
       const activeRel = activeDetail
         && activeDetail.task
@@ -1653,7 +1691,7 @@ function createController(vscode, context, overrides = {}) {
         });
       } else if (res.task_passed) {
         blockTeachingController.triggerPassFlash(vscode.window.activeTextEditor);
-        await advanceAfterTaskPass(res.task_id, rel, res.roadmap);
+        await advanceAfterTaskPass(res.task_id, rel, res.roadmap, previousRoadmap);
         return res;
       } else if (res.milestone_ready) {
         blockTeachingController.triggerPassFlash(vscode.window.activeTextEditor);
@@ -1750,6 +1788,7 @@ function createController(vscode, context, overrides = {}) {
           execTask,
         );
 
+        const previousRoadmap = lastRoadmap;
         if (res.roadmap) lastRoadmap = res.roadmap;
         if (res.result) {
           outputChannel.appendLine(`=== Milestone ${milestone.id}: ${res.result.command} ===`);
@@ -1763,7 +1802,7 @@ function createController(vscode, context, overrides = {}) {
           const passedPath = detail.task.target.files[0].path;
           pushNotice({ level: "success", title: `Milestone ${milestone.id} PASSED!` });
           if (res.roadmap) {
-            await advanceAfterTaskPass(tid, passedPath, res.roadmap);
+            await advanceAfterTaskPass(tid, passedPath, res.roadmap, previousRoadmap);
             return res;
           }
         } else if (res.code === "code_check_failed") {
@@ -1795,10 +1834,12 @@ function createController(vscode, context, overrides = {}) {
 
   async function checkCurrentTask() {
     const ws = workspaceRoot();
-    if (!ws || !currentTaskId) return null;
-    const detailRes = await bridge.getTaskDetail(ws, currentTaskId);
+    const taskId = currentTaskId;
+    if (!ws || !taskId) return null;
+    const detailRes = await bridge.getTaskDetail(ws, taskId);
     const relPath = detailRes.detail.task.target.files[0].path;
-    const res = await bridge.onSave(ws, relPath, currentTaskId);
+    const res = await bridge.onSave(ws, relPath, taskId);
+    const previousRoadmap = lastRoadmap;
     if (res.roadmap) lastRoadmap = res.roadmap;
     diagnostics.updateForFile(
       ws,
@@ -1812,7 +1853,7 @@ function createController(vscode, context, overrides = {}) {
     );
     if (res.task_passed) {
       blockTeachingController.triggerPassFlash(vscode.window.activeTextEditor);
-      await advanceAfterTaskPass(currentTaskId, relPath, res.roadmap);
+      await advanceAfterTaskPass(res.task_id || taskId, relPath, res.roadmap, previousRoadmap);
       return res;
     }
     if (Array.isArray(res.checks) && res.checks.some((c) => !c.ok)) {
@@ -1882,6 +1923,7 @@ function createController(vscode, context, overrides = {}) {
     sidebarProvider,
     ghostController,
     blockTeachingController,
+    fileCompletionReveal,
     codeLensProvider,
     diagnostics,
     outputChannel,
@@ -1898,6 +1940,7 @@ function createController(vscode, context, overrides = {}) {
     refreshRoadmap,
     toggleSettings,
     setSettingsTab,
+    syncSidebar,
     setLanguageLlm,
     setLlmProvider,
     setLlmApiKey,
@@ -1940,6 +1983,7 @@ function activate(context) {
     ctrl.ghostStatusBar,
     ctrl.ghostController,
     ctrl.blockTeachingController,
+    ctrl.fileCompletionReveal,
     ctrl.codeLensProvider,
     ctrl.diagnostics,
     ctrl.outputChannel,
@@ -1986,6 +2030,9 @@ function activate(context) {
       ? [vscode.workspace.onDidChangeConfiguration((ev) => {
           if (ev.affectsConfiguration("editor.wordWrap")) {
             ctrl.blockTeachingController.refresh(vscode.window.activeTextEditor);
+          }
+          if (ev.affectsConfiguration("hollowgit.fileCompletionSound")) {
+            ctrl.syncSidebar();
           }
         })]
       : []),

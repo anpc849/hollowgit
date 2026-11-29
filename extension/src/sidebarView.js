@@ -3,24 +3,6 @@
 const crypto = require("crypto");
 const path = require("path");
 
-const LLM_LANGUAGES = [
-  { code: "en", label: "English (en)" },
-  { code: "vi", label: "Tiếng Việt / Vietnamese (vi)" },
-  { code: "zh", label: "中文 / Chinese (zh)" },
-  { code: "ja", label: "日本語 / Japanese (ja)" },
-  { code: "ko", label: "한국어 / Korean (ko)" },
-  { code: "es", label: "Español / Spanish (es)" },
-  { code: "fr", label: "Français / French (fr)" },
-  { code: "de", label: "Deutsch / German (de)" },
-  { code: "pt", label: "Português / Portuguese (pt)" },
-  { code: "hi", label: "हिन्दी / Hindi (hi)" },
-];
-
-const LLM_PROVIDERS = [
-  { id: "vscode-lm", label: "VS Code Built-in AI (Copilot / vscode.lm)", defaultModel: "auto (VS Code model)", defaultBaseUrl: "vscode.lm (built-in)", needsKey: false },
-  { id: "custom", label: "Custom OpenAI-Compatible", defaultModel: "gpt-4o-mini", defaultBaseUrl: "", needsKey: false },
-];
-
 function safeJsonForInlineScript(value) {
   return JSON.stringify(value)
     .replaceAll("<", "\\u003c")
@@ -28,13 +10,6 @@ function safeJsonForInlineScript(value) {
     .replaceAll("&", "\\u0026")
     .replaceAll("\u2028", "\\u2028")
     .replaceAll("\u2029", "\\u2029");
-}
-
-function renderSidebarHtml(state = {}) {
-  // Renders the real React 19 + Meta Astryx component tree via the built SSR helper bundle.
-  // eslint-disable-next-line global-require
-  const ssr = require(path.resolve(__dirname, "..", "media", "sidebar-ssr.cjs"));
-  return ssr.renderSidebarHtml(state);
 }
 
 function renderWebviewShellHtml({ webview, scriptUri, styleUri, initialState }) {
@@ -148,10 +123,4 @@ class HollowGitSidebarProvider {
   }
 }
 
-module.exports = {
-  HollowGitSidebarProvider,
-  LLM_LANGUAGES,
-  LLM_PROVIDERS,
-  renderSidebarHtml,
-  renderWebviewShellHtml,
-};
+module.exports = { HollowGitSidebarProvider };

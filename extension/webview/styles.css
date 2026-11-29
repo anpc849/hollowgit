@@ -257,15 +257,6 @@ body.vscode-high-contrast-light .hg-root {
   font-size: 12px;
 }
 
-.hg-check-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 0;
-  font-size: 13px;
-}
-
 .hg-task-row {
   display: flex;
   align-items: center;

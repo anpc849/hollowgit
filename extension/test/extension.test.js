@@ -29,14 +29,14 @@ const {
   resolveProjectTarget,
   validateProjectDeletion,
 } = require("../src/projects");
-const { LLM_LANGUAGES, LLM_PROVIDERS, renderSidebarHtml } = require("../src/sidebarView");
+const { LLM_LANGUAGES, LLM_PROVIDERS, renderSidebarHtml } = require("../media/sidebar-ssr.cjs");
 const { isLocalServerUrl, probeServer } = require("../src/preflight");
 const { VscodeLmProxy, pickBestModel } = require("../src/vscodeLmBridge");
 const { ensureWorkspaceVscodeSettings } = require("../src/workspaceSettings");
 
 function makeMockVscode({ isTrusted = true, modalChoice = "Approve & Run Tests", ghostTextMode = "inline" } = {}) {
   const messages = { info: [], warn: [], error: [] };
-  const configStore = { ghostTextMode, ghostTextLines: 6 };
+  const configStore = { ghostTextMode, ghostTextLines: 6, fileCompletionSound: false };
   const terminals = [];
   const diagnosticsMap = new Map();
 
@@ -388,15 +388,35 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
   assert.ok(settingsSystemHtml.includes("README.md (LLM)"));
   assert.ok(settingsSystemHtml.includes("python3-tk"));
   assert.ok(settingsSystemHtml.includes("Change Python"));
+  assert.ok(settingsSystemHtml.includes("File completion sound"));
+  const mutedSystemHtml = renderSidebarHtml({
+    ...baseState, settingsOpen: true, settingsTab: "system", fileCompletionSound: false,
+  });
+  assert.match(settingsSystemHtml, /role="switch"[^>]*checked=""/);
+  assert.doesNotMatch(mutedSystemHtml, /role="switch"[^>]*checked=""/);
 });
 
-test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and milestone gates", async () => {
+test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and milestone gates", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-terminal-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const venv = path.join(workspace, ".hollowgit", "venv");
+  const venvBin = path.join(venv, process.platform === "win32" ? "Scripts" : "bin");
+  fs.mkdirSync(venvBin, { recursive: true });
+  const taskPath = path.join(workspace, "pyproject.toml");
+
+  function assertIsolatedTerminal(terminal) {
+    assert.equal(terminal.env.VIRTUAL_ENV, venv);
+    const pathKey = Object.keys(terminal.env).find((key) => key.toUpperCase() === "PATH");
+    assert.ok(pathKey, "the terminal has a PATH variable");
+    assert.equal(terminal.env[pathKey].split(path.delimiter)[0], venvBin);
+  }
+
   const sampleRoadmap = {
     repo: { owner: "acme", name: "demo", head_sha: "abcdef1234" },
     history_trust: "unverified",
     teaching_status: "deterministic",
     session: {
-      repo_env: { kind: "python", ready: true, path: "/tmp/learner-ws/.hollowgit/venv", creator: "venv", dep_files: ["pyproject.toml"] },
+      repo_env: { kind: "python", ready: true, path: venv, creator: "venv", dep_files: ["pyproject.toml"] },
     },
     phases: [{ id: "p0", order: 1, name: "Bootstrap", summary: "Setup" }],
     tasks: [{
@@ -476,6 +496,7 @@ test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and mi
 
   // Trusted + approved
   const vscode = makeMockVscode({ isTrusted: true, modalChoice: "Approve & Run Tests" });
+  vscode.workspace.workspaceFolders = [{ uri: { fsPath: workspace } }];
   const ctrl = createController(vscode, null, { bridge: mockBridge, preflightRunner: readyPreflight });
   await ctrl.refreshRoadmap();
 
@@ -483,15 +504,14 @@ test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and mi
   assert.equal(vscode.terminals.length, 1);
   assert.equal(vscode.terminals[0].shown, true);
   assert.equal(vscode.terminals[0].preserveFocus, true);
-  assert.equal(vscode.terminals[0].env.VIRTUAL_ENV, "/tmp/learner-ws/.hollowgit/venv");
-  assert.ok(vscode.terminals[0].env.PATH.startsWith("/tmp/learner-ws/.hollowgit/venv/bin"));
+  assertIsolatedTerminal(vscode.terminals[0]);
 
   // Subsequent refreshRoadmap() does NOT spawn duplicate isolated terminals
   await ctrl.refreshRoadmap();
   assert.equal(vscode.terminals.length, 1);
 
   // CodeLens renders 4 actions on line 0 of target file
-  const doc = makeMockDocument("/tmp/learner-ws/pyproject.toml", ["[pro"]);
+  const doc = makeMockDocument(taskPath, ["[pro"]);
   const lenses = ctrl.codeLensProvider.provideCodeLenses(doc);
   assert.equal(lenses.length, 4);
   assert.ok(lenses[0].command.title.includes("HollowGit #1"));
@@ -501,16 +521,15 @@ test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and mi
   assert.equal(items[0].insertText, "ject]\nname = \"demo\"");
 
   // Save failure publishes native VS Code diagnostic on line 1 (0-based for "line 2")
-  await ctrl.handleDocumentSaved({ uri: { fsPath: "/tmp/learner-ws/pyproject.toml" } });
-  const diags = vscode.diagnosticsMap.get("/tmp/learner-ws/pyproject.toml");
+  await ctrl.handleDocumentSaved(doc);
+  const diags = vscode.diagnosticsMap.get(taskPath);
   assert.equal(diags.length, 1);
   assert.equal(diags[0].range.start.line, 1);
 
   // Manual Open Isolated Terminal injects VIRTUAL_ENV + venv bin on PATH
   const term = await ctrl.openIsolatedTerminal();
   assert.equal(term.shown, true);
-  assert.equal(term.env.VIRTUAL_ENV, "/tmp/learner-ws/.hollowgit/venv");
-  assert.ok(term.env.PATH.startsWith("/tmp/learner-ws/.hollowgit/venv/bin"));
+  assertIsolatedTerminal(term);
 
   // Approved milestone runs
   const mRes = await ctrl.runMilestone("t_1");
@@ -519,6 +538,7 @@ test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and mi
 
   // Approved dep install runs
   const depVscode = makeMockVscode({ isTrusted: true, modalChoice: "Approve & Install in venv" });
+  depVscode.workspace.workspaceFolders = [{ uri: { fsPath: workspace } }];
   const depCtrl = createController(depVscode, null, { bridge: mockBridge, preflightRunner: readyPreflight });
   assert.equal((await depCtrl.installRepoDeps()).ok, true);
   assert.equal(installCalls, 1);
@@ -810,12 +830,13 @@ test("Workspace settings isolate Python interpreter + Copilot, and empty file sh
   }
 });
 
-test("Passing a task auto-opens next task file and shows passed-file CodeLens banner", async () => {
+test("File completion celebrates once, respects the sound preference, and auto-opens the next file", async () => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-next-"));
   try {
     fs.writeFileSync(path.join(ws, "spinner.py"), "pass\n", "utf8");
     const openedDocs = [];
     const vscode = makeMockVscode();
+    delete vscode.configStore.fileCompletionSound;
     vscode.workspace.workspaceFolders = [{ uri: { fsPath: ws } }];
     vscode.workspace.openTextDocument = async (uri) => makeMockDocument(uri.fsPath, [""]);
     vscode.window.showTextDocument = async (doc) => {
@@ -842,13 +863,27 @@ test("Passing a task auto-opens next task file and shows passed-file CodeLens ba
       provisioning: [],
       progress: { passed: 0, total: 2, percent: 0, active_task_id: "t_1", complete: false },
     };
-    const roadmapAfter = {
+    const otherTask = roadmapBefore.tasks.pop();
+    const finalSlice = { ...roadmapBefore.tasks[0], id: "t_1_final", order: 2, status: "locked" };
+    roadmapBefore.tasks.push(finalSlice, { ...otherTask, order: 3 });
+    roadmapBefore.progress.total = 3;
+    const roadmapPartial = {
       ...roadmapBefore,
       tasks: [
         { ...roadmapBefore.tasks[0], status: "passed" },
-        { ...roadmapBefore.tasks[1], status: "unlocked" },
+        { ...finalSlice, status: "unlocked" },
+        roadmapBefore.tasks[2],
       ],
-      progress: { passed: 1, total: 2, percent: 50, active_task_id: "t_2", complete: false },
+      progress: { passed: 1, total: 3, percent: 33, active_task_id: "t_1_final", complete: false },
+    };
+    const roadmapAfter = {
+      ...roadmapPartial,
+      tasks: [
+        roadmapPartial.tasks[0],
+        { ...finalSlice, status: "passed" },
+        { ...roadmapBefore.tasks[2], status: "unlocked" },
+      ],
+      progress: { passed: 2, total: 3, percent: 67, active_task_id: "t_2", complete: false },
     };
     const details = {
       t_1: {
@@ -861,41 +896,127 @@ test("Passing a task auto-opens next task file and shows passed-file CodeLens ba
       },
     };
 
+    details.t_1_final = {
+      ...details.t_1,
+      task: { ...details.t_1.task, id: "t_1_final", order: 2 },
+    };
+    details.t_2.task.order = 3;
+    const completedDoc = makeMockDocument(path.join(ws, "spinner.py"), [
+      "def spin():", "    return next_frame()", "frames = make_frames()",
+    ]);
+    const revealUpdates = new Map();
+    let revealFrames = 0;
+    let signalFirstFrame;
+    const firstFrame = new Promise((resolve) => { signalFirstFrame = resolve; });
+    const completedEditor = {
+      document: completedDoc,
+      selection: { active: new vscode.Position(1, 8) },
+      visibleRanges: [new vscode.Range(new vscode.Position(0, 0), new vscode.Position(2, 22))],
+      setDecorations(decoration, ranges) {
+        if (!decoration.opts.light?.backgroundColor) return;
+        revealUpdates.set(decoration, ranges);
+        if (ranges.length) {
+          revealFrames += 1;
+          signalFirstFrame();
+        }
+      },
+    };
+    vscode.window.activeTextEditor = completedEditor;
+    vscode.window.visibleTextEditors = [completedEditor];
+    let saveCount = 0;
+    let soundCount = 0;
     const ctrl = createController(vscode, null, {
       preflightRunner: readyPreflight,
+      async playFileCompletionSound() { soundCount += 1; return true; },
       bridge: {
         async getRoadmap() { return { ok: true, roadmap: roadmapBefore }; },
         async getTaskDetail(_ws, tid) { return { ok: true, detail: details[tid || "t_1"] }; },
-        async onSave() {
+        async onSave(_ws, relativePath) {
+          if (relativePath === "exceptions.py") {
+            return {
+              ok: true,
+              task_id: "t_2",
+              task_passed: true,
+              roadmap: {
+                ...roadmapAfter,
+                tasks: roadmapAfter.tasks.map((task) => ({ ...task, status: "passed" })),
+                progress: { passed: 3, total: 3, percent: 100, complete: true, graduated: true },
+              },
+            };
+          }
+          const partial = ++saveCount === 1;
           return {
             ok: true,
-            task_id: "t_1",
+            task_id: partial ? "t_1" : "t_1_final",
             task_passed: true,
             checks: [{ type: "ast_match", ok: true, detail: "AST match" }],
             regressed: [],
             relocked: [],
-            roadmap: roadmapAfter,
+            roadmap: partial ? roadmapPartial : roadmapAfter,
           };
         },
       },
     });
     await ctrl.refreshRoadmap();
+    assert.equal(ctrl.sidebarProvider.state.fileCompletionSound, true);
 
-    // 1. Default autoOpenNextTask=true -> passing spinner.py automatically opens exceptions.py!
-    await ctrl.handleDocumentSaved({ uri: { fsPath: path.join(ws, "spinner.py") } });
+    // A partial pass continues in the same file without celebrating.
+    await ctrl.handleDocumentSaved(completedDoc);
+    assert.equal(revealFrames, 0);
+    assert.equal(soundCount, 0);
+    assert.equal(openedDocs.length, 0);
+
+    // The entire file passes. Keep it on screen until its reveal has cleared.
+    const completing = ctrl.handleDocumentSaved(completedDoc);
+    await Promise.race([firstFrame, completing]);
+    assert.ok(revealFrames > 0);
+    assert.equal(soundCount, 1);
+    assert.equal(openedDocs.length, 0);
+    await completing;
+    assert.ok(revealFrames > 3);
+    assert.ok([...revealUpdates.values()].every((ranges) => ranges.length === 0));
     assert.equal(openedDocs.length, 1);
     assert.equal(openedDocs[0], path.join(ws, "exceptions.py"));
     assert.ok(fs.existsSync(path.join(ws, "exceptions.py")));
     assert.equal(vscode.messages.info.length, 0);
-    assert.ok(ctrl.sidebarProvider.state.notices.some((n) => n.title.includes("Opened #2: exceptions.py")));
+    assert.ok(ctrl.sidebarProvider.state.notices.some((n) => n.title.includes("Opened #3: exceptions.py")));
+
+    const finishedFrames = revealFrames;
+    vscode.window.activeTextEditor = completedEditor;
+    delete vscode.workspace.openTextDocument;
+    const repeatedSave = await ctrl.handleDocumentSaved(completedDoc);
+    assert.equal(repeatedSave?.task_passed, true);
+    assert.equal(openedDocs.length, 1);
+    assert.equal(revealFrames, finishedFrames);
+    assert.equal(soundCount, 1);
 
     // 2. Viewing the old passed spinner.py displays a CodeLens banner to jump back to active exceptions.py
     const passedDoc = makeMockDocument(path.join(ws, "spinner.py"), ["pass"]);
     const passedLenses = ctrl.codeLensProvider.provideCodeLenses(passedDoc);
     assert.equal(passedLenses.length, 2);
     assert.ok(passedLenses[0].command.title.includes("Passed"));
-    assert.ok(passedLenses[1].command.title.includes("Open Active Task #2: exceptions.py"));
+    assert.ok(passedLenses[1].command.title.includes("Open Active Task #3: exceptions.py"));
     assert.equal(passedLenses[1].command.command, "hollowgit.openTaskFile");
+
+    await ctrl.sidebarProvider.onMessage({ type: "setFileCompletionSound", value: false });
+    assert.equal(vscode.configStore.fileCompletionSound, false);
+    assert.equal(ctrl.sidebarProvider.state.fileCompletionSound, false);
+    const mutedDoc = makeMockDocument(path.join(ws, "exceptions.py"), ["class Err(Exception): pass"]);
+    const mutedEditor = {
+      ...completedEditor,
+      document: mutedDoc,
+      selection: { active: new vscode.Position(0, 10) },
+      visibleRanges: [new vscode.Range(new vscode.Position(0, 0), new vscode.Position(0, 26))],
+    };
+    vscode.window.activeTextEditor = mutedEditor;
+    vscode.window.visibleTextEditors = [mutedEditor];
+    const mutedPass = await ctrl.handleDocumentSaved(mutedDoc);
+    assert.equal(mutedPass.roadmap.progress.graduated, true);
+    assert.equal(soundCount, 1);
+    assert.ok(revealFrames > finishedFrames);
+    ctrl.fileCompletionReveal.dispose();
+    await ctrl.sidebarProvider.onMessage({ type: "setFileCompletionSound", value: true });
+    assert.equal(ctrl.sidebarProvider.state.fileCompletionSound, true);
 
     // 3. In-extension Activity progress & Notice Center render inside Astryx sidebar (and dismiss works)
     const activityHtml = renderSidebarHtml({
