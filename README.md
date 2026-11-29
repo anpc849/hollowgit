@@ -29,8 +29,6 @@ If I ask to contribute, follow CONTRIBUTING.md.
 
 https://github.com/user-attachments/assets/db8bb61f-650b-48eb-8d50-966a1cb41f35
 
-[Download the demo (MP4, 1:22)](assets/hollowgit-demo.mp4?raw=true)
-
 ## Overview
 
 In the age of vibe coding, you can go from an idea to a working codebase with over 1,000 lines of code in minutes. I’m not a vibe coding hater. To be honest, I built most of HollowGit with AI coding agents.
@@ -43,6 +41,18 @@ HollowGit helps you do that by guiding you through rebuilding an open-source pro
 - **Guided editing.** The sidebar roadmap, inline hints, and editor diagnostics help you find the next task or see where your code differs from the target.
 - **Isolated milestones.** Python practice projects get their own virtual environment. Running project tests or installing dependencies requires Workspace Trust and your explicit approval.
 - **Free-Edit Mode.** Completing the roadmap pauses strict checks so you can extend the project. A circular reveal and an optional sound mark the completion of an individual file.
+
+## Supported Languages
+
+| Language | File extensions | Syntax-tree verification |
+| --- | --- | --- |
+| Python | `.py`, `.pyi` | ✅ |
+| HTML | `.html`, `.htm` | ✅ |
+| CSS | `.css` | ✅ |
+| JavaScript | `.js`, `.mjs`, `.cjs` | ✅ |
+| JSX | `.jsx` | ✅ |
+| TypeScript | `.ts`, `.mts`, `.cts` | ✅ |
+| TSX | `.tsx` | ✅ |
 
 ## Quickstart
 
@@ -88,6 +98,8 @@ code --install-extension extension/hollowgit-0.1.0.vsix --force
 3. Use the path printed by the packaging command if the VSIX filename changes. Run `npm --prefix extension run package` again after source changes to refresh the installable file.
 
 ## Using HollowGit
+
+Create a dedicated folder such as `hollowgit-repos` and select it when opening a repository. HollowGit creates a separate subfolder there for each practice repo.
 
 1. Run **HollowGit: Open Repository**, choose a practice folder, and enter a public GitHub repository URL or a link to a subfolder.
 2. Open an unlocked task from the roadmap. Type the code yourself, use the inline hints when needed, and save to check your work.
