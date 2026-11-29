@@ -1704,11 +1704,32 @@ function createController(vscode, context, overrides = {}) {
     }
   }
 
+  function getOpenDocLinesForRel(ws, rel) {
+    const active = vscode.window && vscode.window.activeTextEditor;
+    if (!active || !active.document || !active.document.uri || !ws || !rel) return null;
+    const expected = path.join(ws, ...String(rel).split("/"));
+    if (!pathsEqual(active.document.uri.fsPath, expected)) return null;
+    const lines = [];
+    for (let i = 0; i < active.document.lineCount; i += 1) {
+      lines.push(active.document.lineAt(i).text);
+    }
+    return lines;
+  }
+
   async function _processDocumentSaved(ws, rel) {
     try {
       const res = await bridge.onSave(ws, rel, null);
       if (res.roadmap) lastRoadmap = res.roadmap;
-      diagnostics.updateForFile(ws, rel, res.checks || [], activeDetail ? activeDetail.directives : []);
+      diagnostics.updateForFile(
+        ws,
+        rel,
+        res.checks || [],
+        activeDetail ? activeDetail.directives : [],
+        {
+          docLines: getOpenDocLinesForRel(ws, rel),
+          expectedPrefix: activeDetail ? (activeDetail.expected_prefix || "") : "",
+        },
+      );
 
       if (res.regressed && res.regressed.length) {
         blockTeachingController.setErrorState(
@@ -1874,7 +1895,16 @@ function createController(vscode, context, overrides = {}) {
     const relPath = detailRes.detail.task.target.files[0].path;
     const res = await bridge.onSave(ws, relPath, currentTaskId);
     if (res.roadmap) lastRoadmap = res.roadmap;
-    diagnostics.updateForFile(ws, relPath, res.checks || [], detailRes.detail.directives || []);
+    diagnostics.updateForFile(
+      ws,
+      relPath,
+      res.checks || [],
+      detailRes.detail.directives || [],
+      {
+        docLines: getOpenDocLinesForRel(ws, relPath),
+        expectedPrefix: detailRes.detail.expected_prefix || "",
+      },
+    );
     if (res.task_passed) {
       blockTeachingController.triggerPassFlash(vscode.window.activeTextEditor);
       await advanceAfterTaskPass(currentTaskId, relPath, res.roadmap);

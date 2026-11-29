@@ -269,6 +269,32 @@ function findLineMismatches(docLines, expectedPrefix, activeCursorLine0 = -1) {
   return mismatches;
 }
 
+/**
+ * Resolve the target line aligned to a specific 0-based document line.
+ */
+function findTargetLineForDocLine(docLines, expectedPrefix, docLine0) {
+  const targetLines = splitTargetLines(expectedPrefix);
+  if (!targetLines.length || (targetLines.length === 1 && targetLines[0] === "")) {
+    return null;
+  }
+  if (!Array.isArray(docLines) || docLine0 < 0 || docLine0 >= docLines.length) {
+    return null;
+  }
+  const { tPtr } = alignLinesWithTarget(docLines, targetLines, docLine0);
+  let idx = tPtr;
+  if (String(docLines[docLine0] || "").trim() !== "") {
+    while (idx < targetLines.length && targetLines[idx].trim() === "") {
+      idx += 1;
+    }
+  }
+  if (idx >= targetLines.length) return null;
+  return {
+    targetLineIndex: idx,
+    targetLineNumber: idx + 1,
+    targetLine: targetLines[idx],
+  };
+}
+
 const AUTO_CLOSED_TRAILING_RE = /^["'`)}\]:,;]+$/;
 
 function containsCharsInOrder(haystack, needle) {
@@ -955,6 +981,7 @@ module.exports = {
   computeGhostSuggestion,
   computeSmartTabAction,
   findLineMismatches,
+  findTargetLineForDocLine,
   formatCompactHint,
   GhostTextController,
   resolveGhostSliceEnd,

@@ -21,7 +21,7 @@ const {
   formatInlinePill,
 } = require("../src/blockTeaching");
 const { computeLineCharDiff, formatCharDiffBadge } = require("../src/charDiff");
-const { parseErrorLine } = require("../src/editorUX");
+const { HollowGitDiagnostics, parseErrorLine } = require("../src/editorUX");
 const {
   deriveProjectFolderName,
   discoverProjects,
@@ -2338,6 +2338,30 @@ test("character-level typo diff & distinct Extra / Missing / Wrong decorations w
     assert.equal((decMap.get(blockCtrl.charWrongFlash) || []).length, 1);
     assert.equal(decMap.get(blockCtrl.charWrongFlash)[0].range.start.character, 31);
     assert.equal(decMap.get(blockCtrl.charWrongFlash)[0].range.end.character, 32);
+
+    // 9. Save-time diagnostics narrow the red squiggle to the exact offending char span (not 0..120!).
+    const diags = new HollowGitDiagnostics(mockVscode);
+    const savedDocLines = [
+      "from googletrans import Translator, LANGUAGES",
+      "translator = Translator()",
+      "",
+      "language_options = LANGUAGES.itemss()",
+    ];
+    diags.updateForFile(
+      wsRoot,
+      "translate.py",
+      [{ type: "ast_exact", ok: false, detail: "AST mismatch near line 4" }],
+      [],
+      { docLines: savedDocLines, expectedPrefix: fullPrefix },
+    );
+    const savedDiags = mockVscode.diagnosticsMap.get(path.join(wsRoot, "translate.py")) || [];
+    assert.equal(savedDiags.length, 1);
+    assert.equal(savedDiags[0].range.start.line, 3);
+    assert.equal(savedDiags[0].range.start.character, 34);
+    assert.equal(savedDiags[0].range.end.character, 35);
+    assert.match(savedDiags[0].message, /Extra "s"/);
+    diags.clearForUri(mockVscode.Uri.file(path.join(wsRoot, "translate.py")));
+    assert.equal(mockVscode.diagnosticsMap.get(path.join(wsRoot, "translate.py")), undefined);
   } finally {
     ghostCtrl.dispose();
     blockCtrl.dispose();

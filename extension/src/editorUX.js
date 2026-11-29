@@ -1,6 +1,8 @@
 "use strict";
 
 const path = require("path");
+const { computeLineCharDiff, formatCharDiffBadge } = require("./charDiff");
+const { findTargetLineForDocLine } = require("./ghostText");
 const { pathsEqual } = require("./pathUtils");
 
 function parseErrorLine(detail, fallbackLine = 0) {
@@ -118,7 +120,7 @@ class HollowGitDiagnostics {
       : { set() {}, delete() {}, clear() {}, dispose() {} };
   }
 
-  updateForFile(workspaceRoot, relPath, checks, directives = []) {
+  updateForFile(workspaceRoot, relPath, checks, directives = [], { docLines = null, expectedPrefix = "" } = {}) {
     if (!workspaceRoot || !relPath) return;
     const fullPath = path.join(workspaceRoot, ...relPath.split("/"));
     const uri = this.vscode.Uri.file(fullPath);
@@ -132,14 +134,42 @@ class HollowGitDiagnostics {
       if (chk.type === "directive_match" && directives && directives.length) {
         line = Math.max(0, (directives[0].line || 1) - 1);
       }
+
+      let startCol = 0;
+      let endCol = 120;
+      let charSummary = "";
+      if (Array.isArray(docLines) && line >= 0 && line < docLines.length) {
+        const lineText = docLines[line] || "";
+        const lineLen = lineText.length;
+        endCol = Math.max(1, lineLen);
+        if (expectedPrefix) {
+          const matched = findTargetLineForDocLine(docLines, expectedPrefix, line);
+          if (matched && matched.targetLine && lineText !== matched.targetLine) {
+            const diff = computeLineCharDiff(lineText, matched.targetLine, { isActiveLine: false });
+            if (diff && !diff.tooDivergent && diff.ops.length > 0) {
+              const firstOp = diff.ops[0];
+              if (firstOp.type === "missing") {
+                startCol = Math.max(0, Math.min(firstOp.startCol > 0 ? firstOp.startCol - 1 : 0, lineLen));
+                endCol = Math.min(lineLen, Math.max(startCol + 1, firstOp.startCol + 1));
+              } else {
+                startCol = Math.max(0, Math.min(firstOp.startCol, lineLen));
+                endCol = Math.min(lineLen, Math.max(startCol + 1, firstOp.endCol));
+              }
+              charSummary = formatCharDiffBadge(diff, matched.targetLineNumber, 64);
+            }
+          }
+        }
+      }
+
       const range = new this.vscode.Range(
-        new this.vscode.Position(line, 0),
-        new this.vscode.Position(line, 120),
+        new this.vscode.Position(line, startCol),
+        new this.vscode.Position(line, endCol),
       );
       const sev = this.vscode.DiagnosticSeverity ? this.vscode.DiagnosticSeverity.Error : 0;
+      const msgPrefix = charSummary ? `HollowGit [${chk.type}] (${charSummary})` : `HollowGit [${chk.type}]`;
       const diag = new this.vscode.Diagnostic(
         range,
-        `HollowGit [${chk.type}]: ${chk.detail}`,
+        `${msgPrefix}: ${chk.detail}`,
         sev,
       );
       diag.source = "HollowGit";
