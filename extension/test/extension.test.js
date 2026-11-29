@@ -2178,13 +2178,25 @@ test("ghost text aligns strictly with LLM teaching walkthrough blocks (L1-2, L4-
 test("character-level typo diff & distinct Extra / Missing / Wrong decorations with flash-to-steady animations", async () => {
   const target = "language_options = LANGUAGES.items()";
 
-  // 1. Extra character on active line (`itemss` vs `items()`): rightmost duplicate `s` flagged as extra.
+  // 1. Extra character(s) on active line (`itemss`, `itemsss`, `itemsxyz` vs `items()`):
+  //    rightmost duplicate / trailing extra chars flagged strictly as extra (never wrong vs `(`).
   const dExtra = computeLineCharDiff("language_options = LANGUAGES.itemss", target, { isActiveLine: true });
   assert.equal(dExtra.primaryKind, "extra");
   assert.equal(dExtra.tooDivergent, false);
   assert.equal(dExtra.ops.length, 1);
   assert.deepEqual(dExtra.ops[0], { type: "extra", startCol: 34, endCol: 35, typed: "s", expected: "" });
   assert.match(formatCharDiffBadge(dExtra, 4), /Extra "s"/);
+
+  const dExtraMulti = computeLineCharDiff("language_options = LANGUAGES.itemsss", target, { isActiveLine: true });
+  assert.equal(dExtraMulti.primaryKind, "extra");
+  assert.equal(dExtraMulti.ops.length, 1);
+  assert.deepEqual(dExtraMulti.ops[0], { type: "extra", startCol: 34, endCol: 36, typed: "ss", expected: "" });
+  assert.match(formatCharDiffBadge(dExtraMulti, 4), /Extra "ss"/);
+
+  const dExtraJunk = computeLineCharDiff("language_options = LANGUAGES.itemsxyz", target, { isActiveLine: true });
+  assert.equal(dExtraJunk.primaryKind, "extra");
+  assert.equal(dExtraJunk.ops.length, 1);
+  assert.deepEqual(dExtraJunk.ops[0], { type: "extra", startCol: 34, endCol: 37, typed: "xyz", expected: "" });
 
   // 2. Missing character on active line (`item(` vs `items()`): zero-width gap right before `(`.
   const dMissing = computeLineCharDiff("language_options = LANGUAGES.item(", target, { isActiveLine: true });

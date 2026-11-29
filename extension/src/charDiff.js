@@ -165,8 +165,10 @@ function computeLineCharDiff(typedLine, targetLine, { isActiveLine = false, curs
         }
         return -10; // Same class & not doubled (e.g. `itemz` vs `items`) -> wrong char.
       }
-      if (j === m - 1) {
-        return 0;
+      if (j < m) {
+        // Pure trailing extra characters (e.g. `itemss`, `itemsss`, `itemsxyz` before `()`):
+        // prefer the prefix `j` with the cleanest preceding match (`dp[j][j]`).
+        return dp[j][j] * 10 + (m - j) * 0.5;
       }
       return 30 + Math.abs(j - m);
     };

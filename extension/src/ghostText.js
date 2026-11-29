@@ -595,12 +595,17 @@ class GhostTextController {
         : undefined,
     });
 
+    const closedClosed = vscode.DecorationRangeBehavior
+      ? vscode.DecorationRangeBehavior.ClosedClosed
+      : undefined;
+
     this.hintDecoration = vscode.window.createTextEditorDecorationType({
       after: {
         color: new vscode.ThemeColor("editorWarning.foreground"),
         fontStyle: "italic",
         margin: "0 0 0 12px",
       },
+      rangeBehavior: closedClosed,
     });
 
     this.hintExtraDecoration = vscode.window.createTextEditorDecorationType({
@@ -613,6 +618,14 @@ class GhostTextController {
         margin: "0 0 0 12px",
         textDecoration: "none; padding: 0 6px; border-radius: 4px;",
       },
+      light: {
+        after: {
+          color: "#b91c1c",
+          backgroundColor: "rgba(239, 68, 68, 0.12)",
+          border: "1px solid rgba(220, 38, 38, 0.45)",
+        },
+      },
+      rangeBehavior: closedClosed,
     });
 
     this.hintMissingDecoration = vscode.window.createTextEditorDecorationType({
@@ -625,6 +638,14 @@ class GhostTextController {
         margin: "0 0 0 12px",
         textDecoration: "none; padding: 0 6px; border-radius: 4px;",
       },
+      light: {
+        after: {
+          color: "#0369a1",
+          backgroundColor: "rgba(14, 165, 233, 0.12)",
+          border: "1px dashed rgba(2, 132, 199, 0.60)",
+        },
+      },
+      rangeBehavior: closedClosed,
     });
 
     this.hintWrongDecoration = vscode.window.createTextEditorDecorationType({
@@ -637,6 +658,14 @@ class GhostTextController {
         margin: "0 0 0 12px",
         textDecoration: "none; padding: 0 6px; border-radius: 4px;",
       },
+      light: {
+        after: {
+          color: "#b45309",
+          backgroundColor: "rgba(245, 158, 11, 0.14)",
+          border: "1px solid rgba(217, 119, 6, 0.50)",
+        },
+      },
+      rangeBehavior: closedClosed,
     });
   }
 

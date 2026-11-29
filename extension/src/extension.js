@@ -1705,13 +1705,21 @@ function createController(vscode, context, overrides = {}) {
   }
 
   function getOpenDocLinesForRel(ws, rel) {
-    const active = vscode.window && vscode.window.activeTextEditor;
-    if (!active || !active.document || !active.document.uri || !ws || !rel) return null;
+    if (!ws || !rel) return null;
     const expected = path.join(ws, ...String(rel).split("/"));
-    if (!pathsEqual(active.document.uri.fsPath, expected)) return null;
+    const active = vscode.window && vscode.window.activeTextEditor;
+    let doc = (active && active.document && active.document.uri && pathsEqual(active.document.uri.fsPath, expected))
+      ? active.document
+      : null;
+    if (!doc && vscode.workspace && Array.isArray(vscode.workspace.textDocuments)) {
+      doc = vscode.workspace.textDocuments.find(
+        (d) => d && d.uri && pathsEqual(d.uri.fsPath, expected),
+      ) || null;
+    }
+    if (!doc) return null;
     const lines = [];
-    for (let i = 0; i < active.document.lineCount; i += 1) {
-      lines.push(active.document.lineAt(i).text);
+    for (let i = 0; i < doc.lineCount; i += 1) {
+      lines.push(doc.lineAt(i).text);
     }
     return lines;
   }
@@ -1720,14 +1728,22 @@ function createController(vscode, context, overrides = {}) {
     try {
       const res = await bridge.onSave(ws, rel, null);
       if (res.roadmap) lastRoadmap = res.roadmap;
+      const activeRel = activeDetail
+        && activeDetail.task
+        && activeDetail.task.target
+        && Array.isArray(activeDetail.task.target.files)
+        && activeDetail.task.target.files[0]
+        ? activeDetail.task.target.files[0].path
+        : "";
+      const matchesActive = Boolean(activeRel && activeRel === rel);
       diagnostics.updateForFile(
         ws,
         rel,
         res.checks || [],
-        activeDetail ? activeDetail.directives : [],
+        matchesActive ? (activeDetail.directives || []) : [],
         {
           docLines: getOpenDocLinesForRel(ws, rel),
-          expectedPrefix: activeDetail ? (activeDetail.expected_prefix || "") : "",
+          expectedPrefix: matchesActive ? (activeDetail.expected_prefix || "") : "",
         },
       );
 

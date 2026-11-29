@@ -238,6 +238,11 @@ class BlockTeachingController {
       border: "1px solid rgba(248, 113, 113, 0.98)",
       borderRadius: "3px",
       textDecoration: "line-through; text-decoration-color: #fecaca; text-decoration-thickness: 2px;",
+      light: {
+        backgroundColor: "rgba(239, 68, 68, 0.28)",
+        border: "1px solid rgba(220, 38, 38, 0.92)",
+        textDecoration: "line-through; text-decoration-color: #b91c1c; text-decoration-thickness: 2px;",
+      },
       rangeBehavior: closedClosed,
     });
     this.charExtraSteady = createDec({
@@ -245,6 +250,11 @@ class BlockTeachingController {
       border: "1px solid rgba(248, 113, 113, 0.68)",
       borderRadius: "3px",
       textDecoration: "line-through; text-decoration-color: #f87171;",
+      light: {
+        backgroundColor: "rgba(239, 68, 68, 0.14)",
+        border: "1px solid rgba(220, 38, 38, 0.65)",
+        textDecoration: "line-through; text-decoration-color: #dc2626;",
+      },
       rangeBehavior: closedClosed,
     });
 
@@ -258,6 +268,13 @@ class BlockTeachingController {
         margin: "0 2px",
         textDecoration: "none; padding: 0 3px; border-radius: 3px;",
       },
+      light: {
+        before: {
+          color: "#0c4a6e",
+          backgroundColor: "rgba(14, 165, 233, 0.28)",
+          border: "1px solid rgba(2, 132, 199, 0.95)",
+        },
+      },
       rangeBehavior: closedClosed,
     });
     this.charMissingSteady = createDec({
@@ -269,6 +286,13 @@ class BlockTeachingController {
         margin: "0 2px",
         textDecoration: "none; padding: 0 3px; border-radius: 3px;",
       },
+      light: {
+        before: {
+          color: "#0369a1",
+          backgroundColor: "rgba(14, 165, 233, 0.14)",
+          border: "1px dashed rgba(2, 132, 199, 0.78)",
+        },
+      },
       rangeBehavior: closedClosed,
     });
 
@@ -279,6 +303,10 @@ class BlockTeachingController {
       borderStyle: "solid",
       borderColor: "rgba(253, 224, 71, 0.98)",
       borderRadius: "2px",
+      light: {
+        backgroundColor: "rgba(245, 158, 11, 0.28)",
+        borderColor: "rgba(217, 119, 6, 0.98)",
+      },
       rangeBehavior: closedClosed,
     });
     this.charWrongSteady = createDec({
@@ -287,6 +315,10 @@ class BlockTeachingController {
       borderStyle: "solid",
       borderColor: "rgba(245, 158, 11, 0.92)",
       borderRadius: "2px",
+      light: {
+        backgroundColor: "rgba(245, 158, 11, 0.15)",
+        borderColor: "rgba(217, 119, 6, 0.88)",
+      },
       rangeBehavior: closedClosed,
     });
 
@@ -309,6 +341,13 @@ class BlockTeachingController {
         margin: "0 0 0 14px",
         textDecoration: "none; padding: 0 6px; border-radius: 4px;",
       },
+      light: {
+        after: {
+          color: "#b91c1c",
+          backgroundColor: "rgba(239, 68, 68, 0.12)",
+          border: "1px solid rgba(220, 38, 38, 0.45)",
+        },
+      },
       rangeBehavior: closedClosed,
     });
 
@@ -322,6 +361,13 @@ class BlockTeachingController {
         margin: "0 0 0 14px",
         textDecoration: "none; padding: 0 6px; border-radius: 4px;",
       },
+      light: {
+        after: {
+          color: "#0369a1",
+          backgroundColor: "rgba(14, 165, 233, 0.12)",
+          border: "1px dashed rgba(2, 132, 199, 0.60)",
+        },
+      },
       rangeBehavior: closedClosed,
     });
 
@@ -334,6 +380,13 @@ class BlockTeachingController {
         fontWeight: "600",
         margin: "0 0 0 14px",
         textDecoration: "none; padding: 0 6px; border-radius: 4px;",
+      },
+      light: {
+        after: {
+          color: "#b45309",
+          backgroundColor: "rgba(245, 158, 11, 0.14)",
+          border: "1px solid rgba(217, 119, 6, 0.50)",
+        },
       },
       rangeBehavior: closedClosed,
     });
