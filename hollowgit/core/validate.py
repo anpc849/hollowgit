@@ -188,6 +188,13 @@ def validate_plan(
     ):
         if key not in plan:
             issues.append(Issue("E_SCHEMA", f"missing plan field {key}"))
+    if issues:
+        return issues
+    if not isinstance(plan.get("repo"), dict) or not all(
+        isinstance(plan["repo"].get(k), str) and plan["repo"].get(k)
+        for k in ("owner", "name", "head_sha")
+    ):
+        return [Issue("E_SCHEMA", "plan.repo must contain non-empty owner, name, and head_sha")]
     if plan.get("manifest_hash") != manifest.get("manifest_hash"):
         issues.append(Issue("E_HASH", "plan manifest_hash does not match the manifest"))
     if manifest_hash(manifest) != manifest.get("manifest_hash"):
@@ -433,8 +440,16 @@ def _first_diff_line(actual: bytes, expected: bytes) -> str:
 
 
 def _read_workspace_file(workspace: str, rel_path: str) -> bytes | None:
-    full = os.path.join(workspace, *rel_path.split("/"))
-    if not os.path.exists(full):
+    if not _safe_repo_path(rel_path):
+        return None
+    root = os.path.normcase(os.path.realpath(workspace))
+    full = os.path.realpath(os.path.join(workspace, *rel_path.split("/")))
+    try:
+        if os.path.commonpath([root, os.path.normcase(full)]) != root:
+            return None
+    except ValueError:
+        return None
+    if not os.path.isfile(full):
         return None
     with open(full, "rb") as handle:
         return handle.read()

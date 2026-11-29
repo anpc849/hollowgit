@@ -18,9 +18,9 @@ Compatible with VS Code, Cursor, Windsurf, VSCodium, and Remote-WSL (`"extension
    npm --prefix extension run package
    code --install-extension extension/hollowgit-0.1.0.vsix --force
    ```
-3. In VS Code Settings, set `hollowgit.pythonPath` to your virtualenv Python interpreter (e.g. `<path-to-hollowgit>/.venv/bin/python`).
-4. Click the **HollowGit** icon in the Activity Bar and run **HollowGit: Open Repository** with any public GitHub URL — no background server required!
-5. *(Optional — AI teaching walkthroughs)* Open the gear icon (**Settings**) inside the HollowGit panel to pick **VS Code Built-in AI (`vscode.lm` / GitHub Copilot)**, **Ollama / LM Studio** (free local models, no API key needed), or any BYOK provider (**OpenRouter**, **OpenAI**, **Google Gemini**, **Custom** — API keys are stored securely in VS Code `SecretStorage`).
+3. In VS Code **User Settings**, set `hollowgit.pythonPath` to your virtualenv Python interpreter (Linux/macOS: `<path-to-hollowgit>/.venv/bin/python`; Windows: `<path-to-hollowgit>\.venv\Scripts\python.exe`).
+4. Click the **HollowGit** icon in the Activity Bar and run **HollowGit: Open Repository** with any public GitHub URL (or `/tree/<branch>/<subfolder>`) — no background server required!
+5. Open the gear icon (**Settings**) inside the HollowGit panel to pick **VS Code Built-in AI (`vscode.lm` / GitHub Copilot — default)**, **Ollama / LM Studio** (free local models, no API key needed), or any BYOK provider (**OpenRouter**, **OpenAI**, **Google Gemini**, **Custom** — API keys are stored securely in VS Code `SecretStorage`).
 
 ## License
 

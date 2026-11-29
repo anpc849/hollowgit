@@ -11,6 +11,12 @@
   "extensionKind": [
     "workspace"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "HollowGit refuses to run milestone tests or install repository dependencies in untrusted workspaces, and ignores workspace overrides of executable or endpoint settings."
+    }
+  },
   "categories": [
     "Education",
     "Other"
@@ -151,11 +157,13 @@
       "properties": {
         "hollowgit.serverUrl": {
           "type": "string",
+          "scope": "application",
           "default": "local",
           "description": "Planning mode: 'local' (default, built-in zero-server mode) or an optional self-hosted HTTP server URL such as http://127.0.0.1:8787."
         },
         "hollowgit.llmProvider": {
           "type": "string",
+          "scope": "application",
           "enum": [
             "vscode-lm",
             "ollama",
@@ -179,21 +187,25 @@
         },
         "hollowgit.llmModel": {
           "type": "string",
+          "scope": "application",
           "default": "",
           "description": "Optional model override for the chosen LLM provider (leave empty to use the provider default)."
         },
         "hollowgit.llmBaseUrl": {
           "type": "string",
+          "scope": "application",
           "default": "",
           "description": "Optional OpenAI-compatible base URL override (e.g. http://127.0.0.1:11434/v1 for Ollama)."
         },
         "hollowgit.pythonPath": {
           "type": "string",
+          "scope": "application",
           "default": "python3",
-          "description": "Python interpreter with HollowGit and tree-sitter installed."
+          "description": "Python interpreter with HollowGit and tree-sitter installed (on Windows use 'python' or the full path to .venv\\Scripts\\python.exe)."
         },
         "hollowgit.projectRoot": {
           "type": "string",
+          "scope": "application",
           "default": "",
           "description": "Optional path to the HollowGit repository root (added to PYTHONPATH)."
         },

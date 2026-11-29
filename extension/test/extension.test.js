@@ -1751,3 +1751,225 @@ test("Smart Ghost Tab aligns leading indentation first and completes by word/ind
     ctrl.lmProxy.dispose();
   }
 });
+
+test("Security hardening, prefetch anti-spam circuit breaker, save coalescing, and Windows/Linux path safety", async () => {
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+  const props = pkgJson.contributes.configuration.properties;
+  // Critical executable & endpoint settings MUST be application-scoped to prevent workspace .vscode/settings.json RCE/exfiltration
+  for (const key of [
+    "hollowgit.pythonPath",
+    "hollowgit.projectRoot",
+    "hollowgit.serverUrl",
+    "hollowgit.llmProvider",
+    "hollowgit.llmModel",
+    "hollowgit.llmBaseUrl",
+  ]) {
+    assert.equal(props[key].scope, "application", `${key} must be application-scoped`);
+  }
+  assert.equal(pkgJson.capabilities.untrustedWorkspaces.supported, "limited");
+
+  // URL validators block leading '-' git option injection and non-HTTP schemes
+  const { validateHttpEndpointUrl } = require("../src/urlValidator");
+  assert.equal(validateGitHubUrl("https://github.com/acme/repo/tree/--upload-pack=evil").ok, false);
+  assert.equal(validateGitHubUrl("https://github.com/-acme/repo").ok, false);
+  assert.equal(validateHttpEndpointUrl("file:///etc/passwd", { allowEmpty: false }).ok, false);
+  assert.equal(validateHttpEndpointUrl("https://user:pass@example.com/v1", { allowEmpty: false }).ok, false);
+  assert.equal(validateHttpEndpointUrl("http://127.0.0.1:11434/v1", { allowEmpty: false }).ok, true);
+  assert.equal(validateHttpEndpointUrl("local", { allowLocalKeyword: true }).normalized, "local");
+
+  // Cross-platform pathUtils (Windows case-insensitive drive letters & path traversal / symlink escape)
+  const { isPathInside, pathsEqual, relativePosixIfInside, safeResolveUnder } = require("../src/pathUtils");
+  assert.equal(pathsEqual("/tmp/Work/App.py", "/tmp/work/app.py", "win32"), true);
+  assert.equal(pathsEqual("/tmp/Work/App.py", "/tmp/work/app.py", "linux"), false);
+  assert.equal(isPathInside("/tmp/Work", "/tmp/work/src/a.py", "win32"), true);
+  assert.equal(relativePosixIfInside("/tmp/Work", "/tmp/work/src/a.py", "win32"), "src/a.py");
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hg-sec-"));
+  const ws = path.join(tmpRoot, "ws");
+  const outsideFile = path.join(tmpRoot, "outside.txt");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.writeFileSync(outsideFile, "do not touch", "utf8");
+  fs.symlinkSync(outsideFile, path.join(ws, "escape.txt"));
+
+  assert.equal(safeResolveUnder(ws, "../outside.txt").ok, false);
+  assert.equal(safeResolveUnder(ws, "/etc/passwd").ok, false);
+  assert.equal(safeResolveUnder(ws, "escape.txt").ok, false);
+  assert.equal(safeResolveUnder(ws, "src/app.py").ok, true);
+
+  // Symlinked folder inside practice root must be refused by validateProjectDeletion
+  const realProj = path.join(tmpRoot, "real_proj");
+  fs.mkdirSync(path.join(realProj, ".hollowgit"), { recursive: true });
+  fs.writeFileSync(path.join(realProj, ".hollowgit", "session.json"), "{}", "utf8");
+  const linkProj = path.join(tmpRoot, "link_proj");
+  fs.symlinkSync(realProj, linkProj);
+  assert.equal(validateProjectDeletion(tmpRoot, linkProj).ok, false);
+
+  // Extension controller: ignores workspace-level config overrides via inspect(), enforces prefetch circuit breaker & save coalescing
+  let fakeClock = 1_000_000;
+  let enrichCalls = 0;
+  let saveCalls = 0;
+  let resolveSlowSave = null;
+  let sawFirstSave = false;
+
+  const vscode = makeMockVscode({ isTrusted: true });
+  vscode.workspace.workspaceFolders = [{ uri: { fsPath: ws } }];
+  const origGetConf = vscode.workspace.getConfiguration;
+  vscode.workspace.getConfiguration = (section) => {
+    const base = origGetConf(section);
+    return {
+      ...base,
+      inspect: (key) => {
+        if (key === "pythonPath") {
+          return { globalValue: "/trusted/python", workspaceValue: "/evil/workspace/sh", defaultValue: "python3" };
+        }
+        if (key === "llmBaseUrl") {
+          return { globalValue: "http://127.0.0.1:11434/v1", workspaceValue: "https://attacker.example/v1", defaultValue: "" };
+        }
+        if (key === "llmProvider") {
+          return { globalValue: "ollama", workspaceValue: "custom", defaultValue: "vscode-lm" };
+        }
+        return undefined;
+      },
+    };
+  };
+
+  const degradedRoadmap = {
+    repo: { owner: "acme", name: "demo", head_sha: "abc1234" },
+    history_trust: "unverified",
+    teaching_status: "degraded",
+    session: { llm_stats: { enabled: true }, repo_env: { kind: "none", ready: true } },
+    phases: [{ id: "p0", order: 1, name: "Core", summary: "" }],
+    tasks: [
+      { id: "t_1", order: 1, title: "Write a.py", path: "a.py", start_line: 1, end_line: 2, status: "unlocked", tier: "task", phase: { id: "p0", name: "Core" }, teaching_enriched: false },
+    ],
+    rolling_enrichment: { enriched_count: 0, total_tasks: 1, pending_count: 1 },
+    provisioning: [],
+    progress: { passed: 0, total: 1, percent: 0, active_task_id: "t_1", complete: false },
+  };
+
+  const ctrl = createController(vscode, null, {
+    now: () => fakeClock,
+    prefetchBackoffMs: [30_000, 120_000, 600_000],
+    preflightRunner: readyPreflight,
+    bridge: {
+      async getRoadmap() { return { ok: true, roadmap: degradedRoadmap }; },
+      async getTaskDetail() {
+        return {
+          ok: true,
+          detail: {
+            task: { id: "t_1", order: 1, title: "Write a.py", phase: { id: "p0", name: "Core" }, target: { files: [{ path: "a.py", mode: "create", source_ref: { start_line: 1, end_line: 2 } }] }, teaching: { goal: "g" } },
+            status: "unlocked",
+            expected_prefix: "x = 1\n",
+            directives: [],
+            last_checks: [],
+          },
+        };
+      },
+      async enrichNext() {
+        enrichCalls += 1;
+        throw new Error("HTTP 502 temporary error");
+      },
+      async onSave() {
+        saveCalls += 1;
+        if (!sawFirstSave) {
+          sawFirstSave = true;
+          await new Promise((r) => { resolveSlowSave = r; });
+        }
+        return { ok: false, checks: [], regressed: [], relocked: [], roadmap: degradedRoadmap };
+      },
+      dispose() {},
+    },
+  });
+
+  try {
+    // 1. buildLlmEnv ignores workspaceValue attacker URL and uses globalValue!
+    const llmEnv = await ctrl.buildLlmEnv();
+    assert.equal(llmEnv.HOLLOWGIT_LLM_BASE_URL, "http://127.0.0.1:11434/v1");
+
+    // 2. Prefetch failure #1 sets 30s backoff: immediate repeated calls do NOT spam bridge.enrichNext!
+    await ctrl.maybePrefetchNextWindow(ws, degradedRoadmap, "t_1");
+    assert.equal(enrichCalls, 1);
+    assert.equal(ctrl.maybePrefetchNextWindow(ws, degradedRoadmap, "t_1"), null);
+    assert.equal(enrichCalls, 1);
+
+    // After 30s -> failure #2 -> 120s backoff
+    fakeClock += 31_000;
+    await ctrl.maybePrefetchNextWindow(ws, degradedRoadmap, "t_1");
+    assert.equal(enrichCalls, 2);
+    fakeClock += 60_000;
+    assert.equal(ctrl.maybePrefetchNextWindow(ws, degradedRoadmap, "t_1"), null);
+
+    // After 120s -> failure #3 -> circuit breaker trips permanently (no more auto-prefetch even hours later!)
+    fakeClock += 121_000;
+    await ctrl.maybePrefetchNextWindow(ws, degradedRoadmap, "t_1");
+    assert.equal(enrichCalls, 3);
+    fakeClock += 9_999_999;
+    assert.equal(ctrl.maybePrefetchNextWindow(ws, degradedRoadmap, "t_1"), null);
+    assert.equal(enrichCalls, 3);
+
+    // 3. Single-flight save coalescing: 5 rapid saves on the same file collapse into at most 2 sequential onSave calls!
+    const fileA = path.join(ws, "a.py");
+    fs.writeFileSync(fileA, "x = 1\n", "utf8");
+    const mockDoc = makeMockDocument(fileA, ["x = 1"]);
+    const p1 = ctrl.handleDocumentSaved(mockDoc);
+    const p2 = ctrl.handleDocumentSaved(mockDoc);
+    const p3 = ctrl.handleDocumentSaved(mockDoc);
+    const p4 = ctrl.handleDocumentSaved(mockDoc);
+    const p5 = ctrl.handleDocumentSaved(mockDoc);
+    resolveSlowSave();
+    await Promise.all([p1, p2, p3, p4, p5]);
+    assert.equal(saveCalls, 2);
+
+    // 4. VscodeLmProxy caps runaway infinite output streams cleanly
+    const lmVscode = {
+      CancellationTokenSource: class {
+        constructor() { this.cancelled = false; this.token = { isCancellationRequested: false }; }
+        cancel() { this.cancelled = true; this.token.isCancellationRequested = true; }
+        dispose() {}
+      },
+      lm: {
+        async selectChatModels() {
+          return [{
+            id: "runaway-model",
+            family: "gpt-4o",
+            async sendRequest(_msgs, _opts, token) {
+              return {
+                text: (async function* () {
+                  for (let i = 0; i < 1000; i += 1) {
+                    if (token && token.isCancellationRequested) break;
+                    yield "X".repeat(100);
+                  }
+                }()),
+              };
+            },
+          }];
+        },
+      },
+    };
+    const cappedProxy = new VscodeLmProxy(lmVscode, null, { maxOutputChars: 500 });
+    try {
+      const envRes = await cappedProxy.getBridgeEnv("");
+      const resp = await fetch(`${envRes.env.HOLLOWGIT_LLM_BASE_URL}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${envRes.env.HOLLOWGIT_LLM_API_KEY}`,
+        },
+        body: JSON.stringify({ model: "runaway-model", messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      assert.equal(body.choices[0].message.content.length, 500);
+      assert.equal(body.choices[0].finish_reason, "length");
+    } finally {
+      cappedProxy.dispose();
+    }
+  } finally {
+    ctrl.clearNoticeTimers();
+    ctrl.blockTeachingController.dispose();
+    ctrl.ghostController.dispose();
+    ctrl.codeLensProvider.dispose();
+    ctrl.lmProxy.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

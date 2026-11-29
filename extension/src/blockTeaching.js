@@ -3,6 +3,7 @@
 const path = require("path");
 const { parseErrorLine } = require("./editorUX");
 const { findLineMismatches, formatCompactHint } = require("./ghostText");
+const { markdownFenceFor, pathsEqual } = require("./pathUtils");
 
 /**
  * Extract ordered 1-based teaching blocks for the active task.
@@ -271,6 +272,8 @@ class BlockTeachingController {
     this._lastTargetKey = "";
     this._pinnedBlockIndex = null;
     this._pinnedCursorLine0 = null;
+    this._mismatchCacheKey = "";
+    this._mismatchCacheVal = [];
 
     this.palettes = {
       active: makeBorderPalette(vscode, {
@@ -461,8 +464,8 @@ class BlockTeachingController {
       ? this.activeDetail.task.target.files[0]
       : null;
     if (!tf) return false;
-    const expected = path.resolve(path.join(ws, ...tf.path.split("/")));
-    return path.resolve(editor.document.uri.fsPath) === expected;
+    const expected = path.join(ws, ...tf.path.split("/"));
+    return pathsEqual(editor.document.uri.fsPath, expected);
   }
 
   _clearEditorDecorations(editor) {
@@ -642,15 +645,27 @@ class BlockTeachingController {
     if (this.visualState !== "pass" && taskStatus !== "passed") {
       const expectedPrefix = this.activeDetail && this.activeDetail.expected_prefix;
       if (expectedPrefix) {
-        const docLines = [];
-        for (let i = 0; i < doc.lineCount; i += 1) {
-          docLines.push(doc.lineAt(i).text);
+        const docVer = typeof doc.version === "number" ? doc.version : -1;
+        const cacheKey = docVer >= 0
+          ? `${doc.uri ? doc.uri.fsPath : ""}:${docVer}:${cursorLine0}:${this._lastTargetKey}`
+          : "";
+        let liveMismatches;
+        if (cacheKey && cacheKey === this._mismatchCacheKey) {
+          liveMismatches = this._mismatchCacheVal;
+        } else {
+          const docLines = [];
+          for (let i = 0; i < doc.lineCount; i += 1) {
+            docLines.push(doc.lineAt(i).text);
+          }
+          liveMismatches = findLineMismatches(docLines, expectedPrefix, cursorLine0);
+          this._mismatchCacheKey = cacheKey;
+          this._mismatchCacheVal = liveMismatches;
         }
-        const liveMismatches = findLineMismatches(docLines, expectedPrefix, cursorLine0);
         for (const m of liveMismatches) {
           if (m.docLine0 < 0 || m.docLine0 >= doc.lineCount) continue;
+          const fence = m.targetLine ? markdownFenceFor(m.targetLine) : "```";
           const hoverText = m.targetLine
-            ? `**HollowGit · Line ${m.docLine0 + 1} differs from target (L${m.targetLineNumber})**\n\n\`\`\`\n${m.targetLine}\n\`\`\``
+            ? `**HollowGit · Line ${m.docLine0 + 1} differs from target (L${m.targetLineNumber})**\n\n${fence}\n${m.targetLine}\n${fence}`
             : `**HollowGit · Unexpected line ${m.docLine0 + 1}**`;
           const hintText = m.targetLine
             ? formatCompactHint(m.typedLine, m.targetLine, m.targetLineNumber, 46)
@@ -738,6 +753,8 @@ class BlockTeachingController {
     this._lastTargetKey = "";
     this._pinnedBlockIndex = null;
     this._pinnedCursorLine0 = null;
+    this._mismatchCacheKey = "";
+    this._mismatchCacheVal = [];
     this._disposeThread();
     this._clearEditorDecorations(editor || (this.vscode.window && this.vscode.window.activeTextEditor));
   }

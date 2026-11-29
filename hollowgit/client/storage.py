@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 
 SESSION_DIR_NAME = ".hollowgit"
@@ -21,10 +22,33 @@ def session_dir(workspace_dir: str) -> Path:
 
 
 def save_json(path: Path, data: dict) -> None:
+    """Atomically write JSON using a unique temp file in the same directory (safe under concurrent writers)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(rendered)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def save_json_if_changed(path: Path, data: dict) -> bool:
+    """Write JSON atomically ONLY if content differs from the existing file on disk (avoids redundant SSD writes)."""
+    rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == rendered:
+                return False
+        except OSError:
+            pass
+    save_json(path, data)
+    return True
 
 
 def load_json(path: Path) -> dict:
@@ -34,9 +58,9 @@ def load_json(path: Path) -> dict:
 def save_session_bundle(workspace_dir: str, session: dict, plan: dict, manifest: dict) -> None:
     sdir = session_dir(workspace_dir)
     sdir.mkdir(parents=True, exist_ok=True)
-    save_json(sdir / "session.json", session)
-    save_json(sdir / "plan.json", plan)
-    save_json(sdir / "manifest.json", manifest)
+    save_json_if_changed(sdir / "session.json", session)
+    save_json_if_changed(sdir / "plan.json", plan)
+    save_json_if_changed(sdir / "manifest.json", manifest)
 
 
 def load_session_bundle(workspace_dir: str) -> tuple[dict, dict, dict]:
@@ -50,11 +74,19 @@ def load_session_bundle(workspace_dir: str) -> tuple[dict, dict, dict]:
     )
 
 
-def save_session_state(workspace_dir: str, session: dict) -> None:
-    save_json(session_dir(workspace_dir) / "session.json", session)
+def save_session_state(workspace_dir: str, session: dict) -> bool:
+    return save_json_if_changed(session_dir(workspace_dir) / "session.json", session)
+
+
+def _safe_dir_segment(raw: str, fallback: str = "repo") -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in str(raw or "")).strip(".")
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned
 
 
 def clone_target_dir(storage_dir: str, owner: str, name: str, suffix: str = "head") -> str:
-    safe_owner = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in owner)
-    safe_name = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in name)
-    return os.path.join(os.path.abspath(storage_dir), "repos", safe_owner, safe_name, suffix)
+    safe_owner = _safe_dir_segment(owner, "owner")
+    safe_name = _safe_dir_segment(name, "repo")
+    safe_suffix = _safe_dir_segment(suffix, "head")
+    return os.path.join(os.path.abspath(storage_dir), "repos", safe_owner, safe_name, safe_suffix)

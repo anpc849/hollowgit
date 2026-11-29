@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
-
 MAX_GITHUB_CALLS = 60
+GITHUB_BUDGET_WINDOW_S = 3600.0
+MAX_GITHUB_RESPONSE_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_ETAG_CACHE_ENTRIES = 256
+_GITHUB_SEG_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,127}$")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
 @dataclass
@@ -44,12 +52,17 @@ class GitHubVerifier:
         self.token = token
         self.api_base = api_base.rstrip("/")
         self.timeout_s = timeout_s
+        self._lock = threading.Lock()
         self._etag_cache: dict[str, tuple[str, dict]] = {}
-        self._calls = 0
+        self._call_timestamps: list[float] = []
 
     def verify_manifest(self, manifest: dict) -> VerifyResult:
         if not self.enabled:
             return VerifyResult("unverified", "GitHub verification disabled on server")
+
+        parsed_base = urllib.parse.urlparse(self.api_base)
+        if parsed_base.scheme not in {"http", "https"} or not parsed_base.netloc:
+            return VerifyResult("unverified", "invalid GitHub API base URL")
 
         repo = manifest.get("repo") or {}
         if not repo.get("is_public"):
@@ -59,29 +72,46 @@ class GitHubVerifier:
         owner, name, sha = repo.get("owner", ""), repo.get("name", ""), repo.get("head_sha", "")
         if not owner or not name or not sha:
             return VerifyResult("unverified", "incomplete repo identity")
-
-        if self._calls >= MAX_GITHUB_CALLS:
-            return VerifyResult("unverified", "server GitHub verification call budget reached")
+        if (
+            not _GITHUB_SEG_RE.match(owner)
+            or not _GITHUB_SEG_RE.match(name)
+            or owner in {".", ".."}
+            or name in {".", ".."}
+            or not _SHA_RE.match(sha)
+        ):
+            return VerifyResult("mismatch", "invalid owner, repo name, or commit SHA characters")
 
         url = f"{self.api_base}/repos/{owner}/{name}/git/trees/{sha}?recursive=1"
+        now = time.monotonic()
+        with self._lock:
+            self._call_timestamps = [t for t in self._call_timestamps if now - t < GITHUB_BUDGET_WINDOW_S]
+            if len(self._call_timestamps) >= MAX_GITHUB_CALLS:
+                return VerifyResult("unverified", "server GitHub verification call budget reached")
+            self._call_timestamps.append(now)
+            cached = self._etag_cache.get(url)
+
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "hollowgit-aicore-mvp/0.1",
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        cached = self._etag_cache.get(url)
         if cached:
             headers["If-None-Match"] = cached[0]
 
         req = urllib.request.Request(url, headers=headers, method="GET")
-        self._calls += 1
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                body = json.loads(resp.read().decode("utf-8", "replace"))
+                raw = resp.read(MAX_GITHUB_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_GITHUB_RESPONSE_BYTES:
+                    return VerifyResult("unverified", "GitHub tree response exceeded size limit")
+                body = json.loads(raw.decode("utf-8", "replace"))
                 etag = resp.headers.get("ETag")
                 if etag:
-                    self._etag_cache[url] = (etag, body)
+                    with self._lock:
+                        if len(self._etag_cache) >= MAX_ETAG_CACHE_ENTRIES:
+                            self._etag_cache.pop(next(iter(self._etag_cache)))
+                        self._etag_cache[url] = (etag, body)
         except urllib.error.HTTPError as err:
             if err.code == 304 and cached:
                 body = cached[1]

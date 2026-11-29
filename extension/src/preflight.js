@@ -2,6 +2,8 @@
 
 const { execFile } = require("child_process");
 const path = require("path");
+const { defaultPythonBinary } = require("./pathUtils");
+const { validateHttpEndpointUrl } = require("./urlValidator");
 
 function isLocalServerUrl(serverUrl) {
   if (serverUrl === undefined || serverUrl === null) return true;
@@ -26,7 +28,11 @@ async function probeServer(serverUrl) {
   if (isLocalServerUrl(serverUrl)) {
     return { ok: true, detail: "Local-First (built-in, no background server needed)" };
   }
-  const url = `${String(serverUrl).replace(/\/+$/, "")}/health`;
+  const checked = validateHttpEndpointUrl(serverUrl, { allowEmpty: false, allowLocalKeyword: true });
+  if (!checked.ok) {
+    return { ok: false, detail: checked.error };
+  }
+  const url = `${checked.normalized.replace(/\/+$/, "")}/health`;
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
@@ -46,8 +52,8 @@ async function probeServer(serverUrl) {
 /**
  * Run local pre-flight checks for Git, Python, tree-sitter, venv/uv, GitHub CLI, Node, and planning engine.
  */
-async function runPreflightChecks({ pythonPath = "python3", projectRoot = "", serverUrl = "local" } = {}) {
-  const pyEnv = { ...process.env };
+async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectRoot = "", serverUrl = "local" } = {}) {
+  const pyEnv = { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
   if (projectRoot) {
     pyEnv.PYTHONPATH = pyEnv.PYTHONPATH
       ? `${projectRoot}${path.delimiter}${pyEnv.PYTHONPATH}`

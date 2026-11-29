@@ -1,6 +1,7 @@
 "use strict";
 
 const path = require("path");
+const { pathsEqual } = require("./pathUtils");
 
 function parseErrorLine(detail, fallbackLine = 0) {
   const match = String(detail || "").match(/line\s+(\d+)/i);
@@ -27,6 +28,12 @@ class HollowGitCodeLensProvider {
     this._onDidChangeCodeLenses.fire();
   }
 
+  dispose() {
+    if (this._onDidChangeCodeLenses && typeof this._onDidChangeCodeLenses.dispose === "function") {
+      this._onDidChangeCodeLenses.dispose();
+    }
+  }
+
   provideCodeLenses(document) {
     const { workspaceRoot, activeDetail, roadmap, ghostMode } = this.getState();
     if (!workspaceRoot || !document || !document.uri) {
@@ -39,14 +46,14 @@ class HollowGitCodeLensProvider {
       new this.vscode.Position(0, 0),
       new this.vscode.Position(0, 0),
     );
-    const docResolved = path.resolve(document.uri.fsPath);
+    const docPath = document.uri.fsPath;
 
     const tf = activeDetail && activeDetail.task && activeDetail.task.target && activeDetail.task.target.files
       ? activeDetail.task.target.files[0]
       : null;
     if (tf) {
       const expectedPath = path.join(workspaceRoot, ...tf.path.split("/"));
-      if (docResolved === path.resolve(expectedPath)) {
+      if (pathsEqual(docPath, expectedPath)) {
         const task = activeDetail.task;
         const lenses = [
           new this.vscode.CodeLens(topRange, {
@@ -77,7 +84,7 @@ class HollowGitCodeLensProvider {
     // display a clear CodeLens banner so they don't accidentally keep editing the finished file.
     if (roadmap && Array.isArray(roadmap.tasks) && activeDetail && activeDetail.task) {
       const passedHere = roadmap.tasks.find(
-        (t) => t.status === "passed" && path.resolve(path.join(workspaceRoot, ...t.path.split("/"))) === docResolved,
+        (t) => t.status === "passed" && pathsEqual(path.join(workspaceRoot, ...t.path.split("/")), docPath),
       );
       const activeTask = activeDetail.task;
       const activePath = tf ? tf.path : "";

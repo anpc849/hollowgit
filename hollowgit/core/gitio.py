@@ -6,13 +6,35 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass
 from typing import Iterable
 
+DEFAULT_GIT_TIMEOUT_S = 60.0
+CLONE_TIMEOUT_S = 300.0
+
 
 class GitError(RuntimeError):
     pass
+
+
+def rmtree_force(path: str) -> None:
+    """Remove a directory tree cleanly on both POSIX and Windows (handles read-only .git pack files)."""
+    if not os.path.exists(path):
+        return
+
+    def _on_error(func, target_path, _exc_info=None):
+        try:
+            os.chmod(target_path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(target_path)
+
+    try:
+        shutil.rmtree(path, onexc=_on_error)
+    except TypeError:
+        shutil.rmtree(path, onerror=_on_error)
 
 
 def _safe_git_env() -> dict[str, str]:
@@ -22,9 +44,22 @@ def _safe_git_env() -> dict[str, str]:
     return env
 
 
-def _run(repo: str, *args: str) -> bytes:
-    cmd = ["git", "-C", repo, "--no-optional-locks", *args]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_safe_git_env())
+def _safe_git_config_args() -> list[str]:
+    return [
+        "-c", "protocol.ext.allow=never",
+        "-c", "core.fsmonitor=false",
+        "-c", f"core.hooksPath={os.devnull}",
+    ]
+
+
+def _run(repo: str, *args: str, timeout_s: float = DEFAULT_GIT_TIMEOUT_S) -> bytes:
+    cmd = ["git", *_safe_git_config_args(), "-C", repo, "--no-optional-locks", *args]
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_safe_git_env(), timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitError(f"git command timed out after {timeout_s}s: {' '.join(args[:3])}") from exc
     if proc.returncode != 0:
         raise GitError(
             f"{' '.join(cmd)} failed ({proc.returncode}): "
@@ -97,45 +132,57 @@ def clone_no_checkout(
     dest_dir: str,
     try_partial_filter: bool = True,
     branch: str | None = None,
+    timeout_s: float = CLONE_TIMEOUT_S,
 ) -> CloneResult:
     """Clone into ``dest_dir`` with --no-checkout, core.autocrlf=false, no submodules/LFS."""
+    if not isinstance(source_url, str) or not source_url.strip():
+        raise GitError("clone source_url must be non-empty")
+    if branch is not None and (not isinstance(branch, str) or branch.startswith("-") or "\0" in branch):
+        raise GitError(f"unsafe git ref/branch: {branch!r}")
+
     os.makedirs(os.path.dirname(os.path.abspath(dest_dir)), exist_ok=True)
     if os.path.exists(dest_dir):
-        shutil.rmtree(dest_dir)
+        rmtree_force(dest_dir)
 
     warnings: list[dict] = []
     env = _safe_git_env()
 
     def _run_clone(extra_args: list[str], target_branch: str | None) -> subprocess.CompletedProcess:
         cmd = [
-            "git", "clone", "--no-checkout",
+            "git",
+            *_safe_git_config_args(),
+            "clone", "--no-checkout",
             "-c", "core.autocrlf=false",
             "-c", "submodule.recurse=false",
         ]
         if target_branch:
             cmd.extend(["--branch", target_branch])
         cmd.extend(extra_args)
-        cmd.extend([source_url, dest_dir])
-        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        cmd.extend(["--", source_url, dest_dir])
+        try:
+            return subprocess.run(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired as exc:
+            rmtree_force(dest_dir)
+            raise GitError(f"git clone timed out after {timeout_s}s") from exc
 
     used_filter: str | None = None
     if try_partial_filter and source_url.startswith("https://"):
         proc = _run_clone(["--filter=blob:limit=1m"], branch)
         if proc.returncode != 0 and branch:
             # Ref might be a commit SHA rather than a branch/tag name; clone default branch and resolve.
-            if os.path.exists(dest_dir):
-                shutil.rmtree(dest_dir)
+            rmtree_force(dest_dir)
             proc_sha = _run_clone(["--filter=blob:limit=1m"], None)
             if proc_sha.returncode == 0:
                 try:
-                    resolved = text(dest_dir, "rev-parse", "--verify", f"{branch}^{{commit}}").strip()
+                    resolved = text(dest_dir, "rev-parse", "--verify", "--end-of-options", f"{branch}^{{commit}}").strip()
                     _run(dest_dir, "update-ref", "--no-deref", "HEAD", resolved)
                     proc = proc_sha
                 except GitError:
-                    shutil.rmtree(dest_dir)
+                    rmtree_force(dest_dir)
         if proc.returncode != 0:
-            if os.path.exists(dest_dir):
-                shutil.rmtree(dest_dir)
+            rmtree_force(dest_dir)
             warnings.append({
                 "code": "filter_ignored",
                 "path": "",
@@ -143,6 +190,7 @@ def clone_no_checkout(
             })
             proc = _run_clone([], branch)
             if proc.returncode != 0:
+                rmtree_force(dest_dir)
                 raise GitError(proc.stderr.decode("utf-8", "replace").strip())
         else:
             used_filter = partial_clone_filter(dest_dir)
@@ -155,17 +203,17 @@ def clone_no_checkout(
     else:
         proc = _run_clone([], branch)
         if proc.returncode != 0 and branch:
-            if os.path.exists(dest_dir):
-                shutil.rmtree(dest_dir)
+            rmtree_force(dest_dir)
             proc_sha = _run_clone([], None)
             if proc_sha.returncode == 0:
                 try:
-                    resolved = text(dest_dir, "rev-parse", "--verify", f"{branch}^{{commit}}").strip()
+                    resolved = text(dest_dir, "rev-parse", "--verify", "--end-of-options", f"{branch}^{{commit}}").strip()
                     _run(dest_dir, "update-ref", "--no-deref", "HEAD", resolved)
                     proc = proc_sha
                 except GitError:
-                    shutil.rmtree(dest_dir)
+                    rmtree_force(dest_dir)
         if proc.returncode != 0:
+            rmtree_force(dest_dir)
             raise GitError(proc.stderr.decode("utf-8", "replace").strip())
 
     return CloneResult(

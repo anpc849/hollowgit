@@ -99,14 +99,22 @@ function toLanguageModelMessages(vscode, messages) {
  * sanitisation, and SQLite cache pipeline to work with VS Code Built-in AI (e.g. Copilot)
  * with zero API key setup.
  */
+const MAX_CONCURRENT_REQUESTS = 6;
+const REQUEST_TIMEOUT_MS = 60_000;
+const MAX_OUTPUT_CHARS = 256 * 1024;
+
 class VscodeLmProxy {
-  constructor(vscode, outputChannel = null) {
+  constructor(vscode, outputChannel = null, options = {}) {
     this.vscode = vscode;
     this.outputChannel = outputChannel;
     this.token = crypto.randomBytes(32).toString("hex");
     this.server = null;
     this.port = null;
     this._starting = null;
+    this._inFlight = 0;
+    this.maxConcurrent = Number(options.maxConcurrent) || MAX_CONCURRENT_REQUESTS;
+    this.requestTimeoutMs = Number(options.requestTimeoutMs) || REQUEST_TIMEOUT_MS;
+    this.maxOutputChars = Number(options.maxOutputChars) || MAX_OUTPUT_CHARS;
   }
 
   isAvailable() {
@@ -142,6 +150,8 @@ class VscodeLmProxy {
           });
         });
       });
+      srv.headersTimeout = 10_000;
+      srv.requestTimeout = this.requestTimeoutMs + 5_000;
       srv.once("error", (err) => {
         this._starting = null;
         reject(err);
@@ -219,14 +229,27 @@ class VscodeLmProxy {
       return;
     }
 
+    if (this._inFlight >= this.maxConcurrent) {
+      this._sendJson(res, 429, { error: { message: "Too many concurrent vscode.lm requests", type: "rate_limit_error" } });
+      return;
+    }
+
     const cts = this.vscode && typeof this.vscode.CancellationTokenSource === "function"
       ? new this.vscode.CancellationTokenSource()
       : null;
+    let timedOut = false;
+    let outputCapped = false;
     const onClose = () => {
       if (cts) cts.cancel();
     };
     req.once("close", onClose);
+    const reqTimer = setTimeout(() => {
+      timedOut = true;
+      if (cts) cts.cancel();
+    }, this.requestTimeoutMs);
+    if (typeof reqTimer.unref === "function") reqTimer.unref();
 
+    this._inFlight += 1;
     try {
       const chatResponse = await model.sendRequest(
         lmMessages,
@@ -238,6 +261,20 @@ class VscodeLmProxy {
       let content = "";
       for await (const fragment of chatResponse.text) {
         content += fragment;
+        if (content.length >= this.maxOutputChars) {
+          content = content.slice(0, this.maxOutputChars);
+          outputCapped = true;
+          if (cts) cts.cancel();
+          break;
+        }
+        if (timedOut) break;
+      }
+      if (timedOut && !content) {
+        this._sendJson(res, 504, { error: { message: "VS Code language model request timed out", type: "timeout_error" } });
+        return;
+      }
+      if (outputCapped) {
+        this._log(`model=${model.id || model.family || "vscode-lm"} output capped at ${this.maxOutputChars} chars`);
       }
       let topKeys = "";
       try {
@@ -259,7 +296,7 @@ class VscodeLmProxy {
           {
             index: 0,
             message: { role: "assistant", content },
-            finish_reason: "stop",
+            finish_reason: outputCapped ? "length" : "stop",
           },
         ],
         usage: {
@@ -271,9 +308,11 @@ class VscodeLmProxy {
       const code = err && err.code ? String(err.code) : "";
       const msg = err && err.message ? err.message : String(err);
       this._log(`sendRequest error (${code || "unknown"}): ${msg}`);
-      const status = code === "NoPermissions" || code === "Blocked" ? 403 : 502;
+      const status = timedOut ? 504 : (code === "NoPermissions" || code === "Blocked" ? 403 : 502);
       this._sendJson(res, status, { error: { message: msg, code, type: "vscode_lm_error" } });
     } finally {
+      this._inFlight = Math.max(0, this._inFlight - 1);
+      clearTimeout(reqTimer);
       req.off("close", onClose);
       if (cts && typeof cts.dispose === "function") {
         cts.dispose();
@@ -309,6 +348,9 @@ class VscodeLmProxy {
   dispose() {
     if (this.server) {
       try {
+        if (typeof this.server.closeAllConnections === "function") {
+          this.server.closeAllConnections();
+        }
         this.server.close();
       } catch {
         // Ignore close errors during shutdown.

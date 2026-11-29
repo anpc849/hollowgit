@@ -7,7 +7,19 @@ import re
 import urllib.parse
 from dataclasses import dataclass
 
-GITHUB_SEGMENT = re.compile(r"^[A-Za-z0-9._-]+$")
+# Disallow leading '-' to prevent git option/argument injection on owner/repo/ref.
+GITHUB_SEGMENT = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*$")
+
+
+def validate_http_url(url: str, *, label: str = "URL") -> str:
+    """Validate that a remote HTTP(S) endpoint uses only http:// or https:// (blocks file:// SSRF)."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"{label} must be a non-empty http:// or https:// URL")
+    trimmed = url.strip()
+    parsed = urllib.parse.urlparse(trimmed)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"{label} must use http:// or https:// scheme: {trimmed!r}")
+    return trimmed
 
 
 @dataclass(frozen=True)

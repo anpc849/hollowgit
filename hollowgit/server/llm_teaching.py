@@ -24,6 +24,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ PREFETCH_THRESHOLD = 4
 BATCH_SIZE = 3
 MAX_BATCH_WINDOW = 10
 BATCH_TIMEOUT_S = 30.0
+MAX_LLM_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MB cap on single LLM HTTP response
 MAX_EXCERPT_TOTAL_BYTES = 260_000
 MAX_EXCERPT_PER_FILE_BYTES = 32_000
 MAX_README_EXCERPT_BYTES = 12_000
@@ -1034,6 +1036,22 @@ def apply_task_enrichment_updates(plan: dict, updates: dict[str, dict]) -> list[
     return applied
 
 
+def _is_fatal_llm_error(exc: Exception | None) -> bool:
+    """Return True for auth/permission/rate-limit/unreachable errors where retrying immediately only wastes quota."""
+    if exc is None:
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in {401, 402, 403, 404, 429}
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (ConnectionRefusedError, ConnectionResetError, OSError)):
+            return True
+        return True
+    if isinstance(exc, (ConnectionRefusedError, ConnectionResetError)):
+        return True
+    return False
+
+
 class OpenAICompatibleEnricher:
     """Enrich phase labels and task teaching via any OpenAI-compatible chat completions API."""
 
@@ -1086,6 +1104,9 @@ class OpenAICompatibleEnricher:
         return True
 
     def _call_chat(self, system_prompt: str, user_payload: str) -> tuple[str, int, int]:
+        parsed_ep = urllib.parse.urlparse(self.endpoint_url)
+        if parsed_ep.scheme not in {"http", "https"} or not parsed_ep.netloc:
+            raise ValueError(f"LLM endpoint must use http:// or https:// scheme: {self.endpoint_url!r}")
         req_body: dict = {
             "model": self.model,
             "temperature": 0.2,
@@ -1105,7 +1126,10 @@ class OpenAICompatibleEnricher:
         body = json.dumps(req_body).encode("utf-8")
         req = urllib.request.Request(self.endpoint_url, data=body, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
+            raw = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_LLM_RESPONSE_BYTES:
+                raise ValueError("LLM HTTP response exceeded 4 MB size limit")
+            data = json.loads(raw.decode("utf-8", "replace"))
         choices = data.get("choices") or []
         content = ""
         if choices and isinstance(choices[0], dict):
@@ -1249,18 +1273,26 @@ class OpenAICompatibleEnricher:
                 return 0
 
         # 1. Initial call for the sub-batch (automatically salvages complete tasks from truncated JSON!).
+        tried_single_ids: set[str] = set()
+        if len(batch_items) == 1:
+            tried_single_ids.add(batch_items[0]["id"])
         _attempt(batch_items)
+
+        # Fail-fast on auth/rate-limit/connection errors so we never spam retries against a dead/429/401 endpoint.
+        fatal_error = _is_fatal_llm_error(last_exc)
 
         # 2. Surgical retry ONLY for missing tasks — never regenerate tasks that already succeeded!
         missing_items = [bi for bi in batch_items if bi["id"] not in updates]
-        if missing_items:
+        if missing_items and not fatal_error:
             if not updates and len(missing_items) > 1:
                 # Full batch failed or truncated before task 1 finished -> split into smaller halves
                 # so each response stays well within model output-token limits.
                 mid = len(missing_items) // 2
                 for half in (missing_items[:mid], missing_items[mid:]):
-                    if not half:
+                    if not half or fatal_error:
                         continue
+                    if len(half) == 1:
+                        tried_single_ids.add(half[0]["id"])
                     repairs += 1
                     _attempt(
                         half,
@@ -1270,9 +1302,14 @@ class OpenAICompatibleEnricher:
                             "Keep walkthrough steps concise so the JSON is never truncated."
                         ),
                     )
+                    if _is_fatal_llm_error(last_exc):
+                        fatal_error = True
+                        break
             else:
                 # Partial success (some tasks already salvaged/enriched!) or single-task batch:
                 # retry ONLY the remaining missing task(s).
+                if len(missing_items) == 1:
+                    tried_single_ids.add(missing_items[0]["id"])
                 repairs += 1
                 _attempt(
                     missing_items,
@@ -1281,11 +1318,16 @@ class OpenAICompatibleEnricher:
                         "with title, goal, why_here, walkthrough, and senior_tradeoffs. Do NOT echo input fields."
                     ),
                 )
+                fatal_error = _is_fatal_llm_error(last_exc)
 
-        # 3. Final 1-by-1 surgical fallback ONLY for any task(s) still missing from a multi-task batch.
-        still_missing = [bi for bi in batch_items if bi["id"] not in updates]
-        if still_missing and len(batch_items) > 1 and last_exc is None:
+        # 3. Final 1-by-1 surgical fallback ONLY for tasks not yet attempted individually.
+        still_missing = [
+            bi for bi in batch_items
+            if bi["id"] not in updates and bi["id"] not in tried_single_ids
+        ]
+        if still_missing and len(batch_items) > 1 and not fatal_error and last_exc is None:
             for single in still_missing[:3]:
+                tried_single_ids.add(single["id"])
                 repairs += 1
                 _attempt(
                     [single],
@@ -1294,6 +1336,9 @@ class OpenAICompatibleEnricher:
                         "Keep walkthrough concise (3-6 steps) so the JSON ends cleanly."
                     ),
                 )
+                if _is_fatal_llm_error(last_exc):
+                    fatal_error = True
+                    break
 
         remaining_count = sum(1 for bi in batch_items if bi["id"] not in updates)
         if remaining_count > 0:
@@ -1313,6 +1358,7 @@ class OpenAICompatibleEnricher:
             "out_tokens": out_tokens,
             "repairs": repairs,
             "warnings": warnings,
+            "fatal_error": fatal_error,
         }
 
     def enrich_task_batch(
@@ -1449,6 +1495,7 @@ class OpenAICompatibleEnricher:
         out_tokens = 0
         repairs = 0
         enriched_any = False
+        fatal_error = False
 
         # 0. Structured README extraction (always runs first so downstream teaching & venv detection share context)
         readme_path = find_readme_path(bounded_excerpts.keys())
@@ -1503,84 +1550,89 @@ class OpenAICompatibleEnricher:
                     enriched_any = True
             except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
                 warnings.append(f"readme extraction failed: {exc}")
+                if _is_fatal_llm_error(exc):
+                    fatal_error = True
             if readme_ctx is None:
                 readme_ctx = extract_readme_context_deterministic(readme_path, readme_text)
             enriched["readme_context"] = readme_ctx
 
         compact_readme_ctx = _compact_readme_context(readme_ctx)
 
-        # 1. Phase labels (1 call + 1 repair max)
+        # 1. Phase labels (1 call + 1 repair max; skipped immediately if endpoint already hit fatal auth/rate-limit/connection error)
         non_empty_phases = [p for p in enriched["phases"] if p.get("task_count", 0) > 0]
-        phase_schema_str = json.dumps({
-            "phases": [{"id": non_empty_phases[0]["id"] if non_empty_phases else "p0", "name": "short localized phase name", "summary": "1 sentence localized phase summary"}]
-        }, ensure_ascii=False)
-        phase_sys_prompt = _build_system_prompt(lang_code, lang_name, output_schema=phase_schema_str)
-        phase_request: dict = {
-            "target_language": {"code": lang_code, "name": lang_name},
-            "repo": enriched["repo"]["owner"] + "/" + enriched["repo"]["name"],
-            "phases": [
-                {
-                    "id": p["id"],
-                    "default_name": p["name"],
-                    "files": [
-                        t["target"]["files"][0]["path"]
-                        for t in enriched["tasks"]
-                        if t["phase"]["id"] == p["id"]
-                    ][:12],
-                }
-                for p in non_empty_phases
-            ],
-        }
-        if compact_readme_ctx:
-            phase_request["readme_context"] = compact_readme_ctx
-        phase_prompt = json.dumps(phase_request, ensure_ascii=False)
-        try:
-            content, ci, co = self._call_chat(phase_sys_prompt, phase_prompt)
-            calls += 1
-            in_tokens += ci
-            out_tokens += co
-            parsed = _extract_json_object(content)
-            phase_items = _extract_items_list(parsed, "phases")
-            if not phase_items or not any(_has_output_teaching_fields(it, "phases") for it in phase_items if isinstance(it, dict)):
-                repairs += 1
-                content, ci, co = self._call_chat(
-                    phase_sys_prompt,
-                    json.dumps({
-                        **phase_request,
-                        "repair": "Previous response was invalid or lacked localized phase names/summaries. Return ONLY {\"phases\": [{\"id\": ..., \"name\": ..., \"summary\": ...}]}.",
-                    }, ensure_ascii=False),
-                )
+        if not fatal_error:
+            phase_schema_str = json.dumps({
+                "phases": [{"id": non_empty_phases[0]["id"] if non_empty_phases else "p0", "name": "short localized phase name", "summary": "1 sentence localized phase summary"}]
+            }, ensure_ascii=False)
+            phase_sys_prompt = _build_system_prompt(lang_code, lang_name, output_schema=phase_schema_str)
+            phase_request: dict = {
+                "target_language": {"code": lang_code, "name": lang_name},
+                "repo": enriched["repo"]["owner"] + "/" + enriched["repo"]["name"],
+                "phases": [
+                    {
+                        "id": p["id"],
+                        "default_name": p["name"],
+                        "files": [
+                            t["target"]["files"][0]["path"]
+                            for t in enriched["tasks"]
+                            if t["phase"]["id"] == p["id"]
+                        ][:12],
+                    }
+                    for p in non_empty_phases
+                ],
+            }
+            if compact_readme_ctx:
+                phase_request["readme_context"] = compact_readme_ctx
+            phase_prompt = json.dumps(phase_request, ensure_ascii=False)
+            try:
+                content, ci, co = self._call_chat(phase_sys_prompt, phase_prompt)
                 calls += 1
                 in_tokens += ci
                 out_tokens += co
                 parsed = _extract_json_object(content)
                 phase_items = _extract_items_list(parsed, "phases")
-            if phase_items:
-                valid_ids = {p["id"] for p in enriched["phases"]}
-                expected_phase_ids = [p["id"] for p in non_empty_phases]
-                valid_dicts = [it for it in phase_items if isinstance(it, dict)]
-                by_pid = {}
-                for idx, item in enumerate(valid_dicts):
-                    pid_val = item.get("id") or item.get("phase_id") or item.get("phaseId")
-                    if pid_val not in valid_ids and len(valid_dicts) == len(expected_phase_ids):
-                        pid_val = expected_phase_ids[idx]
-                    if pid_val in valid_ids:
-                        name = _sanitise_prose(item.get("name", ""), 60)
-                        summary = _sanitise_prose(item.get("summary", ""), 200)
-                        if name:
-                            by_pid[pid_val] = (name, summary)
-                for phase in enriched["phases"]:
-                    if phase["id"] in by_pid:
-                        phase["name"], new_summary = by_pid[phase["id"]]
-                        if new_summary:
-                            phase["summary"] = new_summary
-                        enriched_any = True
-                for task in enriched["tasks"]:
-                    pid = task["phase"]["id"]
-                    if pid in by_pid:
-                        task["phase"]["name"] = by_pid[pid][0]
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
-            warnings.append(f"phase labelling failed: {exc}")
+                if not phase_items or not any(_has_output_teaching_fields(it, "phases") for it in phase_items if isinstance(it, dict)):
+                    repairs += 1
+                    content, ci, co = self._call_chat(
+                        phase_sys_prompt,
+                        json.dumps({
+                            **phase_request,
+                            "repair": "Previous response was invalid or lacked localized phase names/summaries. Return ONLY {\"phases\": [{\"id\": ..., \"name\": ..., \"summary\": ...}]}.",
+                        }, ensure_ascii=False),
+                    )
+                    calls += 1
+                    in_tokens += ci
+                    out_tokens += co
+                    parsed = _extract_json_object(content)
+                    phase_items = _extract_items_list(parsed, "phases")
+                if phase_items:
+                    valid_ids = {p["id"] for p in enriched["phases"]}
+                    expected_phase_ids = [p["id"] for p in non_empty_phases]
+                    valid_dicts = [it for it in phase_items if isinstance(it, dict)]
+                    by_pid = {}
+                    for idx, item in enumerate(valid_dicts):
+                        pid_val = item.get("id") or item.get("phase_id") or item.get("phaseId")
+                        if pid_val not in valid_ids and len(valid_dicts) == len(expected_phase_ids):
+                            pid_val = expected_phase_ids[idx]
+                        if pid_val in valid_ids:
+                            name = _sanitise_prose(item.get("name", ""), 60)
+                            summary = _sanitise_prose(item.get("summary", ""), 200)
+                            if name:
+                                by_pid[pid_val] = (name, summary)
+                    for phase in enriched["phases"]:
+                        if phase["id"] in by_pid:
+                            phase["name"], new_summary = by_pid[phase["id"]]
+                            if new_summary:
+                                phase["summary"] = new_summary
+                            enriched_any = True
+                    for task in enriched["tasks"]:
+                        pid = task["phase"]["id"]
+                        if pid in by_pid:
+                            task["phase"]["name"] = by_pid[pid][0]
+            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
+                warnings.append(f"phase labelling failed: {exc}")
+                if _is_fatal_llm_error(exc):
+                    fatal_error = True
 
         # 2. Rolling pre-generation: enrich only the first ``window`` tasks concurrently
         tasks = enriched["tasks"]
@@ -1589,7 +1641,7 @@ class OpenAICompatibleEnricher:
 
         window = len(tasks) if initial_window is None else max(0, min(len(tasks), int(initial_window)))
         dep_paths_by_id = {t["id"]: t["target"]["files"][0]["path"] for t in tasks}
-        if window > 0:
+        if window > 0 and not fatal_error:
             initial_tasks = tasks[:window]
             # Process in rolling chunks of MAX_BATCH_WINDOW (each runs up to 2 x 5-task batches concurrently)
             for chunk_start in range(0, len(initial_tasks), MAX_BATCH_WINDOW):

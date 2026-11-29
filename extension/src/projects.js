@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { pathsEqual } = require("./pathUtils");
 
 function sanitiseDirName(name) {
   const cleaned = String(name || "")
@@ -55,7 +56,7 @@ function resolveProjectTarget(practiceRoot, baseName) {
   let nextAvailable = direct;
   if (exists) {
     let suffix = 2;
-    while (fs.existsSync(path.join(practiceRoot, `${safeBase}-${suffix}`))) {
+    while (suffix < 1000 && fs.existsSync(path.join(practiceRoot, `${safeBase}-${suffix}`))) {
       suffix += 1;
     }
     nextAvailable = path.join(practiceRoot, `${safeBase}-${suffix}`);
@@ -91,7 +92,7 @@ function readProjectSummary(dir, currentWorkspaceRoot) {
       repoLabel,
       passed,
       total,
-      isCurrent: Boolean(currentWorkspaceRoot && path.resolve(currentWorkspaceRoot) === absDir),
+      isCurrent: Boolean(currentWorkspaceRoot && pathsEqual(currentWorkspaceRoot, absDir)),
     };
   } catch {
     return null;
@@ -136,9 +137,16 @@ function validateProjectDeletion(workspaceRoot, targetDir) {
   if (!fs.existsSync(absTarget)) {
     return { ok: false, error: "Project folder no longer exists." };
   }
+  try {
+    if (fs.lstatSync(absTarget).isSymbolicLink()) {
+      return { ok: false, error: "Refusing to delete a symbolic link." };
+    }
+  } catch (err) {
+    return { ok: false, error: `Could not inspect target folder: ${err.message || err}` };
+  }
   const realRoot = fs.realpathSync(practiceRoot);
   const realTarget = fs.realpathSync(absTarget);
-  if (realTarget === realRoot || path.dirname(realTarget) !== realRoot) {
+  if (pathsEqual(realTarget, realRoot) || !pathsEqual(path.dirname(realTarget), realRoot)) {
     return { ok: false, error: "Refusing to delete a folder outside the HollowGit practice directory." };
   }
   if (!hasHollowGitSession(realTarget)) {
@@ -150,7 +158,7 @@ function validateProjectDeletion(workspaceRoot, targetDir) {
     practiceRoot: realRoot,
     targetDir: realTarget,
     folderName: path.basename(realTarget),
-    wasCurrent: realWs === realTarget,
+    wasCurrent: pathsEqual(realWs, realTarget),
   };
 }
 

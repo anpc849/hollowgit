@@ -12,6 +12,7 @@ The server NEVER clones a repository and NEVER runs a git binary on user input.
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import os
 import urllib.parse
@@ -363,8 +364,19 @@ class AicoreService:
         self.cache.close()
 
 
+def _safe_gunzip(raw: bytes, max_bytes: int = MAX_DECOMPRESSED_BYTES) -> bytes:
+    """Decompress gzip stream with a hard upper bound to block gzip-bomb OOM DoS."""
+    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+        out = gz.read(max_bytes + 1)
+    if len(out) > max_bytes:
+        raise OverflowError(f"decompressed payload exceeds {max_bytes} bytes")
+    return out
+
+
 def _make_handler(service: AicoreService):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30.0
+
         def log_message(self, format: str, *args) -> None:
             # Keep server stdout clean; errors still surface via HTTP status.
             return
@@ -374,63 +386,67 @@ def _make_handler(service: AicoreService):
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Content-Encoding")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(raw)
 
         def do_OPTIONS(self) -> None:
-            self._send_json(200, {"ok": True})
+            self._send_json(405, {"error": "E_METHOD", "message": "CORS preflight is disabled"})
 
         def do_GET(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            if parsed.path == "/health":
-                self._send_json(200, service.health())
-                return
-            if parsed.path.startswith("/v1/plans/"):
-                plan_id = urllib.parse.unquote(parsed.path[len("/v1/plans/"):])
-                plan = service.get_plan(plan_id)
-                if plan is None:
-                    self._send_json(404, {"error": "E_NOT_FOUND", "message": f"plan {plan_id} not found"})
-                else:
-                    self._send_json(200, {"plan": plan, "cached": True})
-                return
-            self._send_json(404, {"error": "E_NOT_FOUND", "message": f"unknown route {parsed.path}"})
+            try:
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/health":
+                    self._send_json(200, service.health())
+                    return
+                if parsed.path.startswith("/v1/plans/"):
+                    plan_id = urllib.parse.unquote(parsed.path[len("/v1/plans/"):])
+                    plan = service.get_plan(plan_id)
+                    if plan is None:
+                        self._send_json(404, {"error": "E_NOT_FOUND", "message": f"plan {plan_id} not found"})
+                    else:
+                        self._send_json(200, {"plan": plan, "cached": True})
+                    return
+                self._send_json(404, {"error": "E_NOT_FOUND", "message": f"unknown route {parsed.path}"})
+            except Exception:
+                self._send_json(500, {"error": "E_INTERNAL", "message": "internal server error"})
 
         def do_POST(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            if parsed.path not in {"/v1/plans", "/v1/plans/enrich-batch"}:
-                self._send_json(404, {"error": "E_NOT_FOUND", "message": f"unknown route {parsed.path}"})
-                return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_json(400, {"error": "E_BAD_REQUEST", "message": "invalid Content-Length"})
-                return
-            if length <= 0 or length > MAX_DECOMPRESSED_BYTES:
-                self._send_json(413, {"error": "E_TOO_LARGE", "message": "request body empty or exceeds 64 MB"})
-                return
-            raw = self.rfile.read(length)
-            if self.headers.get("Content-Encoding", "").lower() == "gzip":
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path not in {"/v1/plans", "/v1/plans/enrich-batch"}:
+                    self._send_json(404, {"error": "E_NOT_FOUND", "message": f"unknown route {parsed.path}"})
+                    return
                 try:
-                    raw = gzip.decompress(raw)
-                except OSError as exc:
-                    self._send_json(400, {"error": "E_BAD_GZIP", "message": str(exc)})
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(400, {"error": "E_BAD_REQUEST", "message": "invalid Content-Length"})
                     return
-                if len(raw) > MAX_DECOMPRESSED_BYTES:
-                    self._send_json(413, {"error": "E_TOO_LARGE", "message": "decompressed payload exceeds 64 MB"})
+                if length <= 0 or length > MAX_DECOMPRESSED_BYTES:
+                    self._send_json(413, {"error": "E_TOO_LARGE", "message": "request body empty or exceeds 64 MB"})
                     return
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                self._send_json(400, {"error": "E_BAD_JSON", "message": str(exc)})
-                return
-            if parsed.path == "/v1/plans/enrich-batch":
-                status, result = service.enrich_batch(payload)
-            else:
-                status, result = service.create_plan(payload)
-            self._send_json(status, result)
+                raw = self.rfile.read(length)
+                if self.headers.get("Content-Encoding", "").lower() == "gzip":
+                    try:
+                        raw = _safe_gunzip(raw, MAX_DECOMPRESSED_BYTES)
+                    except OverflowError:
+                        self._send_json(413, {"error": "E_TOO_LARGE", "message": "decompressed payload exceeds 64 MB"})
+                        return
+                    except (OSError, EOFError) as exc:
+                        self._send_json(400, {"error": "E_BAD_GZIP", "message": str(exc)})
+                        return
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    self._send_json(400, {"error": "E_BAD_JSON", "message": str(exc)})
+                    return
+                if parsed.path == "/v1/plans/enrich-batch":
+                    status, result = service.enrich_batch(payload)
+                else:
+                    status, result = service.create_plan(payload)
+                self._send_json(status, result)
+            except Exception:
+                self._send_json(500, {"error": "E_INTERNAL", "message": "internal server error"})
 
     return Handler
 

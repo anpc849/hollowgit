@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -55,9 +56,12 @@ class ExecResult:
 
 
 def _inside(path: str, root: str) -> bool:
-    path = os.path.realpath(path)
-    root = os.path.realpath(root)
-    return path == root or path.startswith(root + os.sep)
+    real_path = os.path.normcase(os.path.realpath(path))
+    real_root = os.path.normcase(os.path.realpath(root))
+    try:
+        return os.path.commonpath([real_root, real_path]) == real_root
+    except ValueError:
+        return False
 
 
 def _minimal_env(workspace: str, venv_dir: str | None = None) -> dict[str, str]:
@@ -72,10 +76,16 @@ def _minimal_env(workspace: str, venv_dir: str | None = None) -> dict[str, str]:
     node_bin = os.path.join(workspace, "node_modules", ".bin")
     if os.path.isdir(node_bin):
         extra_paths.append(node_bin)
-    extra_paths.extend([bindir, "/usr/local/bin", "/usr/bin", "/bin"])
+    if os.name == "nt":
+        extra_paths.append(bindir)
+        system_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+        extra_paths.extend([os.path.join(system_root, "System32"), system_root])
+    else:
+        extra_paths.extend([bindir, "/usr/local/bin", "/usr/bin", "/bin"])
     # Preserve Node bin dir if present on PATH so npm/bun/node test commands work.
     for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if entry and ("nvm" in entry or "node" in entry or "bun" in entry) and entry not in extra_paths:
+        low = entry.lower()
+        if entry and ("nvm" in low or "node" in low or "bun" in low or "npm" in low or "pnpm" in low or "yarn" in low) and entry not in extra_paths:
             extra_paths.append(entry)
     env = {
         "PATH": os.pathsep.join(extra_paths),
@@ -84,11 +94,46 @@ def _minimal_env(workspace: str, venv_dir: str | None = None) -> dict[str, str]:
         "LC_ALL": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONHASHSEED": "0",
+        "PYTHONUTF8": "1",
         "CI": "1",
     }
+    if os.name == "nt":
+        # Preserve minimal OS runtime vars required by Python/Node/SSL on Windows (never secrets/tokens).
+        for win_key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "SYSTEMDRIVE"):
+            val = os.environ.get(win_key)
+            if val:
+                env[win_key] = val
+        env["USERPROFILE"] = workspace
     if venv_dir:
         env["VIRTUAL_ENV"] = venv_dir
     return env
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate a child process and its entire process group on both POSIX and Windows."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 
 def _venv_python_for(venv_dir: str | None) -> str | None:
@@ -108,24 +153,31 @@ def _run_one(
     workspace: str,
     venv_dir: str | None = None,
 ) -> ExecResult:
-    argv = shlex.split(command)
+    argv = shlex.split(command, posix=(os.name != "nt"))
     if not argv:
         return ExecResult(False, False, "empty_command", command=command, cwd=cwd)
     # Prefer the repo's isolated virtualenv interpreter when present; fall back to sys.executable.
     if argv[0] in {"python", "python3"}:
         argv[0] = _venv_python_for(venv_dir) or sys.executable
     env = _minimal_env(workspace, venv_dir=venv_dir)
+    if not os.path.isabs(argv[0]):
+        resolved_bin = shutil.which(argv[0], path=env["PATH"])
+        if resolved_bin:
+            argv[0] = resolved_bin
     started = time.monotonic()
+    popen_kwargs: dict = {
+        "cwd": cwd,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    else:
+        popen_kwargs["start_new_session"] = True
     try:
-        proc = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        proc = subprocess.Popen(argv, **popen_kwargs)
     except OSError as error:
         return ExecResult(True, False, "exec_failed", command=command, cwd=cwd,
                           error=str(error), duration_s=time.monotonic() - started)
@@ -159,10 +211,7 @@ def _run_one(
         proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         timed_out = True
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        _kill_process_tree(proc)
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:

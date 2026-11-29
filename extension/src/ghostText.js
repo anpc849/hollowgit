@@ -1,5 +1,7 @@
 "use strict";
 
+const { markdownFenceFor, relativePosixIfInside } = require("./pathUtils");
+
 function looseNormalise(line) {
   return String(line || "")
     .trim()
@@ -599,10 +601,7 @@ class GhostTextController {
     if (!ws || !document || !document.uri) return null;
     const fsPath = document.uri.fsPath;
     if (!fsPath) return null;
-    const sep = fsPath.includes("\\") ? "\\" : "/";
-    const prefix = ws.endsWith(sep) ? ws : ws + sep;
-    if (!fsPath.startsWith(prefix)) return null;
-    return fsPath.slice(prefix.length).replace(/\\/g, "/");
+    return relativePosixIfInside(ws, fsPath);
   }
 
   _targetForDocument(document) {
@@ -766,7 +765,8 @@ class GhostTextController {
     if (suggestion.kind === "hint" && suggestion.targetLine) {
       const compact = formatCompactHint(currentLineText, suggestion.targetLine, suggestion.targetLineNumber, 48);
       const lineRange = new this.vscode.Range(new this.vscode.Position(pos.line, 0), endPos);
-      const hoverRaw = `**HollowGit Target (Line ${suggestion.targetLineNumber})**\n\n\`\`\`\n${suggestion.targetLine}\n\`\`\``;
+      const fence = markdownFenceFor(suggestion.targetLine);
+      const hoverRaw = `**HollowGit Target (Line ${suggestion.targetLineNumber})**\n\n${fence}\n${suggestion.targetLine}\n${fence}`;
       const hoverMessage = this.vscode.MarkdownString
         ? new this.vscode.MarkdownString(hoverRaw)
         : hoverRaw;

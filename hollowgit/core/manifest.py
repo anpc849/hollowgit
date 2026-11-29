@@ -187,6 +187,11 @@ def _detect_license_spdx(blobs: dict[str, bytes]) -> str:
     return "UNKNOWN"
 
 
+ALLOWED_PACKAGE_MANAGERS = {"npm", "yarn", "pnpm", "bun"}
+MAX_MANIFEST_FILES = 20_000
+MAX_MANIFEST_FILE_BYTES = 2_000_000
+
+
 def _tooling(manifest_files: dict[str, bytes], all_paths: set[str]) -> dict:
     """Detect test/build commands following spec 10.4 decision 1."""
     test_commands: list[dict] = []
@@ -201,7 +206,9 @@ def _tooling(manifest_files: dict[str, bytes], all_paths: set[str]) -> dict:
             data = {}
         pm_field = data.get("packageManager")
         if isinstance(pm_field, str) and pm_field.strip():
-            package_managers.append(pm_field.split("@", 1)[0].strip())
+            candidate_pm = pm_field.split("@", 1)[0].strip().lower()
+            if candidate_pm in ALLOWED_PACKAGE_MANAGERS:
+                package_managers.append(candidate_pm)
         # Fall back to lockfile detection per 10.4 decision 1.
         for lockfile, pm in (
             ("bun.lock", "bun"),
@@ -396,7 +403,30 @@ def build_manifest(
                 "message": "Git LFS tracked files detected; LFS blobs are excluded in MVP",
             })
 
+    truncated = False
+    omitted_files: list[str] = []
+    if len(entries) > MAX_MANIFEST_FILES:
+        truncated = True
+        omitted_files.extend(e.path for e in entries[MAX_MANIFEST_FILES : MAX_MANIFEST_FILES + 50])
+        warnings.append({
+            "code": "max_files_truncated",
+            "path": "",
+            "message": f"repository has {len(entries)} files; capped at {MAX_MANIFEST_FILES}",
+        })
+        entries = entries[:MAX_MANIFEST_FILES]
+
     for entry in entries:
+        if entry.size > MAX_MANIFEST_FILE_BYTES:
+            # Avoid loading multi-megabyte blobs into RAM; record as excluded binary/oversized.
+            truncated = True
+            if len(omitted_files) < 100:
+                omitted_files.append(entry.path)
+            warnings.append({
+                "code": "file_too_large",
+                "path": entry.path,
+                "message": f"file size ({entry.size} bytes) exceeds {MAX_MANIFEST_FILE_BYTES}-byte limit; excluded",
+            })
+            continue
         data = gitio.blob(repo, entry.oid)
         blobs[entry.path] = data
         if data.startswith(b"version https://git-lfs.github.com/spec/v1"):
@@ -488,19 +518,28 @@ def build_manifest(
             "history_confidence_bp": 9000 if add is not None and lines else (7000 if add is not None else 3000),
         }
         if is_authorable and not binary and lines and lines <= 5000 and lang not in {"json", "yaml", "toml"}:
-            origins = gitio.blame_origins(repo, git_path, lines)
-            history["line_origins"] = origins
-            groups: dict[str, dict] = {}
-            for start, end, sha in origins:
-                group = groups.setdefault(sha, {"commit": sha, "line_ranges": []})
-                group["line_ranges"].append([start, end])
-            for group in groups.values():
-                summary = by_sha.get(group["commit"])
-                group["date"] = summary.author_date if summary else None
-                group["subject"] = summary.subject if summary else ""
-                group["added"] = summary.additions if summary else 0
-                group["deleted"] = summary.deletions if summary else 0
-            history["commit_groups"] = sorted(groups.values(), key=lambda g: g["commit"])
+            try:
+                origins = gitio.blame_origins(repo, git_path, lines)
+            except gitio.GitError:
+                origins = None
+                warnings.append({
+                    "code": "blame_skipped",
+                    "path": entry.path,
+                    "message": "git blame line count mismatch or timeout; skipped per-line blame",
+                })
+            if origins:
+                history["line_origins"] = origins
+                groups: dict[str, dict] = {}
+                for start, end, sha in origins:
+                    group = groups.setdefault(sha, {"commit": sha, "line_ranges": []})
+                    group["line_ranges"].append([start, end])
+                for group in groups.values():
+                    summary = by_sha.get(group["commit"])
+                    group["date"] = summary.author_date if summary else None
+                    group["subject"] = summary.subject if summary else ""
+                    group["added"] = summary.additions if summary else 0
+                    group["deleted"] = summary.deletions if summary else 0
+                history["commit_groups"] = sorted(groups.values(), key=lambda g: g["commit"])
 
         symbol_dicts = [s.as_dict() for s in symbols]
         cut_points = _extract_cut_points(lang, data, symbol_dicts, lines) if is_authorable else []
@@ -630,13 +669,13 @@ def build_manifest(
             paths,
         ),
         "limits": {
-            "max_files": 20000,
+            "max_files": MAX_MANIFEST_FILES,
             "max_source_files": 5000,
-            "max_file_bytes": 2000000,
+            "max_file_bytes": MAX_MANIFEST_FILE_BYTES,
             "max_symbols_per_file": 5000,
             "max_manifest_bytes": 67108864,
-            "truncated": False,
-            "omitted_files": [],
+            "truncated": truncated,
+            "omitted_files": omitted_files,
         },
         "warnings": sorted(warnings, key=lambda w: (w["code"], w["path"], w["message"])),
     }

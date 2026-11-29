@@ -6,6 +6,8 @@ import gzip
 import json
 import os
 import posixpath
+import secrets
+import shutil
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -24,10 +26,11 @@ from .storage import (
     save_session_bundle,
     save_session_state,
 )
-from .url_check import resolve_source
+from .url_check import resolve_source, validate_http_url
 
 PREGEN_WINDOW = 10
 PREFETCH_THRESHOLD = 4
+MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MB
 
 
 def is_local_server_url(server_url: str | None) -> bool:
@@ -54,16 +57,24 @@ def _safe_join(workspace: str, rel_path: str) -> str:
         raise ClientError("E_PATH", f"path escapes workspace: {rel_path!r}")
     full = os.path.realpath(os.path.join(workspace, *norm.split("/")))
     root = os.path.realpath(workspace)
-    if full != root and not full.startswith(root + os.sep):
+    try:
+        inside = os.path.commonpath([os.path.normcase(root), os.path.normcase(full)]) == os.path.normcase(root)
+    except ValueError:
+        inside = False
+    if not inside:
         raise ClientError("E_PATH", f"path escapes workspace: {rel_path!r}")
     return full
 
 
 def _post_gzip_json(url: str, body_obj: dict, *, timeout_s: float = 130.0) -> dict:
+    try:
+        safe_url = validate_http_url(url, label="aicore server URL")
+    except ValueError as err:
+        raise ClientError("E_BAD_URL", str(err)) from err
     raw = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     compressed = gzip.compress(raw)
     req = urllib.request.Request(
-        url,
+        safe_url,
         data=compressed,
         headers={
             "Content-Type": "application/json",
@@ -74,7 +85,10 @@ def _post_gzip_json(url: str, body_obj: dict, *, timeout_s: float = 130.0) -> di
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
+            resp_raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+            if len(resp_raw) > MAX_HTTP_RESPONSE_BYTES:
+                raise ClientError("E_TOO_LARGE", "server response exceeded 64 MB limit")
+            return json.loads(resp_raw.decode("utf-8", "replace"))
     except urllib.error.HTTPError as err:
         raw_err = err.read().decode("utf-8", "replace")
         try:
@@ -267,20 +281,25 @@ def init_session(
         sample_root = os.path.join(storage, "samples")
         clone_source_url = build_sample_repo(sample_root, spec.sample_variant or "good")
 
-    staging_clone = clone_target_dir(storage, spec.owner, spec.name, "staging")
-    clone_res = gitio.clone_no_checkout(
-        clone_source_url,
-        staging_clone,
-        try_partial_filter=(spec.kind == "github"),
-        branch=spec.ref,
+    staging_clone = clone_target_dir(
+        storage, spec.owner, spec.name, f"staging-{os.getpid()}-{secrets.token_hex(4)}",
     )
-    final_clone = clone_target_dir(storage, spec.owner, spec.name, clone_res.head_sha)
-    if os.path.abspath(staging_clone) != os.path.abspath(final_clone):
-        if os.path.exists(final_clone):
-            import shutil
-            shutil.rmtree(final_clone)
-        os.makedirs(os.path.dirname(final_clone), exist_ok=True)
-        os.replace(staging_clone, final_clone)
+    try:
+        clone_res = gitio.clone_no_checkout(
+            clone_source_url,
+            staging_clone,
+            try_partial_filter=(spec.kind == "github"),
+            branch=spec.ref,
+        )
+        final_clone = clone_target_dir(storage, spec.owner, spec.name, clone_res.head_sha)
+        if os.path.abspath(staging_clone) != os.path.abspath(final_clone):
+            if os.path.exists(final_clone):
+                gitio.rmtree_force(final_clone)
+            os.makedirs(os.path.dirname(final_clone), exist_ok=True)
+            shutil.move(staging_clone, final_clone)
+    finally:
+        if os.path.exists(staging_clone):
+            gitio.rmtree_force(staging_clone)
 
     extraction = build_manifest(
         final_clone,

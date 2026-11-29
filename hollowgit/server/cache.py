@@ -9,16 +9,21 @@ import threading
 from datetime import datetime, timezone
 
 
+DEFAULT_MAX_CACHE_ENTRIES = 500
+
+
 class PlanCache:
     """Thread-safe SQLite plan cache keyed by plan_id / (repo, sha, manifest_hash, planner_version)."""
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, *, max_entries: int = DEFAULT_MAX_CACHE_ENTRIES):
         self.db_path = db_path
+        self.max_entries = max(1, int(max_entries))
         if db_path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(db_path, timeout=10.0, check_same_thread=False)
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout = 10000")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS plans (
@@ -139,6 +144,16 @@ class PlanCache:
                     now,
                     payload,
                 ),
+            )
+            # Evict oldest entries beyond max_entries so the SQLite cache never grows unboundedly on SSD.
+            self._conn.execute(
+                """
+                DELETE FROM plans
+                WHERE rowid NOT IN (
+                    SELECT rowid FROM plans ORDER BY created_at DESC, rowid DESC LIMIT ?
+                )
+                """,
+                (self.max_entries,),
             )
             self._conn.commit()
 

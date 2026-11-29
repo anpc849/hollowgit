@@ -159,6 +159,12 @@ def _cmd_milestone(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     parser = argparse.ArgumentParser(prog="hollowgit", description="HollowGit MVP CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

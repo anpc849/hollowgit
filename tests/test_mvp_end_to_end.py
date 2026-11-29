@@ -1529,6 +1529,182 @@ class FullClientServerTests(unittest.TestCase):
                 ollama_srv.shutdown()
                 ollama_srv.server_close()
 
+    def test_security_hardening_failfast_and_bounded_io(self):
+        import gzip
+        import time
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from pathlib import Path
+        from hollowgit.client.storage import save_json_if_changed
+        from hollowgit.client.url_check import validate_github_url, validate_http_url
+        from hollowgit.core.manifest import _tooling
+        from hollowgit.core.validate import _read_workspace_file, validate_plan
+        from hollowgit.core.venv_mgr import _sanitized_installer_env
+        from hollowgit.server.app import _safe_gunzip
+        from hollowgit.server.cache import PlanCache
+        from hollowgit.server.github_verify import GitHubVerifier
+        from hollowgit.server.llm_teaching import OpenAICompatibleEnricher
+
+        # 1. package.json packageManager command injection must be blocked (allowlist only npm/yarn/pnpm/bun)
+        evil_pkg = json.dumps({
+            "packageManager": "sh -c 'echo pwned'@1.0.0",
+            "scripts": {"test": "jest"},
+        }).encode("utf-8")
+        tooling = _tooling({"package.json": evil_pkg}, {"package.json"})
+        self.assertEqual(tooling["package_managers"], [])
+        self.assertEqual(tooling["test_commands"][0]["command"], "npm test")
+
+        # 2. Leading '-' in GitHub owner/repo/ref must be rejected (blocks git option injection)
+        for bad_url in (
+            "https://github.com/-evil/repo",
+            "https://github.com/acme/-repo",
+            "https://github.com/acme/repo/tree/--upload-pack=evil",
+        ):
+            with self.assertRaises(ValueError):
+                validate_github_url(bad_url)
+
+        # 3. Non-HTTP(S) schemes must be rejected (blocks file:// SSRF)
+        with self.assertRaises(ValueError):
+            validate_http_url("file:///etc/passwd")
+
+        # 4. Gzip bomb must be blocked cleanly by bounded stream decompression
+        bomb = gzip.compress(b"A" * 2048)
+        with self.assertRaises(OverflowError):
+            _safe_gunzip(bomb, max_bytes=512)
+        self.assertEqual(_safe_gunzip(bomb, max_bytes=4096), b"A" * 2048)
+
+        # 5. Server HTTP responses must not expose wildcard CORS
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd, srv = create_http_server(ServerConfig(host="127.0.0.1", port=0, cache_path=os.path.join(tmp, "c.sqlite3")))
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{httpd.server_address[1]}/health"
+                with urllib.request.urlopen(url, timeout=5) as resp:
+                    self.assertIsNone(resp.headers.get("Access-Control-Allow-Origin"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                srv.close()
+
+        # 6. GitHubVerifier must reject path-traversal owner/name/head_sha before issuing any HTTP call
+        verifier = GitHubVerifier(enabled=True, token="dummy")
+        res = verifier.verify_manifest({
+            "repo": {"host": "github.com", "is_public": True, "owner": "../../evil", "name": "repo", "head_sha": "abc1234"},
+            "files": [],
+        })
+        self.assertEqual(res.status, "mismatch")
+        self.assertEqual(len(verifier._call_timestamps), 0)
+
+        # 7. LLM enricher must block file:// endpoint and fail-fast on HTTP 401 (no retry storm!)
+        file_enricher = OpenAICompatibleEnricher(
+            provider="custom", base_url="file:///etc/passwd", api_key="", model="m", requires_api_key=False,
+        )
+        with self.assertRaises(ValueError):
+            file_enricher._call_chat("sys", "usr")
+
+        auth_calls = {"n": 0}
+
+        class UnauthorizedHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                auth_calls["n"] += 1
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"invalid_api_key"}')
+
+        unauth_srv = HTTPServer(("127.0.0.1", 0), UnauthorizedHandler)
+        threading.Thread(target=unauth_srv.serve_forever, daemon=True).start()
+        try:
+            enr = OpenAICompatibleEnricher(
+                provider="custom",
+                base_url=f"http://127.0.0.1:{unauth_srv.server_address[1]}/v1",
+                api_key="bad-key",
+                model="test-m",
+                requires_api_key=True,
+            )
+            fake_plan = {
+                "repo": {"owner": "acme", "name": "demo"},
+                "phases": [{"id": "p0", "name": "Core", "task_count": 3}],
+                "tasks": [
+                    {
+                        "id": f"t_{i}",
+                        "title": f"Write f{i}.py",
+                        "phase": {"id": "p0", "name": "Core"},
+                        "depends_on": [],
+                        "target": {"files": [{"path": f"f{i}.py", "source_ref": {"start_line": 1, "end_line": 5}}]},
+                        "teaching": {"goal": "g"},
+                        "confidence": {},
+                    }
+                    for i in range(3)
+                ],
+                "warnings": [],
+            }
+            out_plan, stats = enr.enrich_plan(
+                fake_plan, excerpts={"README.md": "# Demo", "f0.py": "x=1\n"}, language="en",
+            )
+            self.assertEqual(out_plan["teaching_status"], "degraded")
+            # Must abort on the very first 401 (README call) instead of firing 10+ retries!
+            self.assertEqual(auth_calls["n"], 1)
+            self.assertEqual(stats.calls, 0)
+        finally:
+            unauth_srv.shutdown()
+            unauth_srv.server_close()
+
+        # 8. PlanCache enforces bounded max_entries eviction on SSD
+        cache = PlanCache(":memory:", max_entries=2)
+        try:
+            for i in range(4):
+                cache.put(
+                    {
+                        "plan_id": f"p_{i}",
+                        "repo": {"head_sha": f"sha{i}"},
+                        "manifest_hash": f"mh{i}",
+                        "planner_version": "v1",
+                    },
+                    f"github.com/acme/repo{i}",
+                    teaching_mode="llm:en",
+                )
+            self.assertEqual(cache.count(), 2)
+        finally:
+            cache.close()
+
+        # 9. save_json_if_changed skips redundant SSD writes & installer env strips host secrets
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "state.json"
+            self.assertTrue(save_json_if_changed(p, {"a": 1}))
+            mtime1 = p.stat().st_mtime_ns
+            time.sleep(0.02)
+            self.assertFalse(save_json_if_changed(p, {"a": 1}))
+            self.assertEqual(p.stat().st_mtime_ns, mtime1)
+
+            # _read_workspace_file must block symlink escape outside workspace
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("secret", encoding="utf-8")
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            link = ws / "leak.txt"
+            os.symlink(outside, link)
+            self.assertIsNone(_read_workspace_file(str(ws), "leak.txt"))
+            self.assertIsNone(_read_workspace_file(str(ws), "../outside.txt"))
+
+        old_env = os.environ.get("OPENROUTER_API_KEY")
+        os.environ["OPENROUTER_API_KEY"] = "sk-should-be-stripped"
+        try:
+            san = _sanitized_installer_env()
+            self.assertNotIn("OPENROUTER_API_KEY", san)
+        finally:
+            if old_env is None:
+                os.environ.pop("OPENROUTER_API_KEY", None)
+            else:
+                os.environ["OPENROUTER_API_KEY"] = old_env
+
+        # 10. validate_plan returns E_SCHEMA instead of KeyError on malformed plan
+        issues = validate_plan({"schema_version": "1.0.0"}, {"files": [], "manifest_hash": "x"})
+        self.assertTrue(any(i.code == "E_SCHEMA" for i in issues))
+
 
 if __name__ == "__main__":
     unittest.main()

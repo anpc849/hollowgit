@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -168,7 +167,8 @@ def build_sample_repo(root: str | Path, variant: str = "good") -> str:
     root_path.mkdir(parents=True, exist_ok=True)
     repo = root_path / f"sample-{variant}"
     if repo.exists():
-        shutil.rmtree(repo)
+        from .gitio import rmtree_force
+        rmtree_force(str(repo))
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.name", "Sample Author")

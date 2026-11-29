@@ -2,36 +2,105 @@
 
 const { spawn } = require("child_process");
 const path = require("path");
+const { defaultPythonBinary } = require("./pathUtils");
+
+const MAX_STDOUT_BYTES = 32 * 1024 * 1024; // 32 MB
+const MAX_STDERR_BYTES = 4 * 1024 * 1024;  // 4 MB
+
+function defaultTimeoutForCommand(cmd) {
+  if (cmd === "init" || cmd === "install-deps" || cmd === "setup-env") return 600_000;
+  if (cmd === "run-milestone") return 720_000;
+  if (cmd === "enrich-next" || cmd === "refresh-language") return 180_000;
+  return 45_000;
+}
 
 class ClientBridge {
   constructor(options = {}) {
-    this.pythonPath = options.pythonPath || "python3";
+    this.pythonPath = options.pythonPath || defaultPythonBinary();
     this.projectRoot = options.projectRoot || path.resolve(__dirname, "..", "..");
     this.storageDir = options.storageDir || "";
     this.getExtraEnv = typeof options.getExtraEnv === "function" ? options.getExtraEnv : null;
+    this.getConfig = typeof options.getConfig === "function" ? options.getConfig : null;
+    this._activeChildren = new Set();
   }
 
-  async run(args, { needsLlm = false } = {}) {
+  _resolveRuntimeConfig() {
+    const dyn = this.getConfig ? (this.getConfig() || {}) : {};
+    const pythonPath = dyn.pythonPath || this.pythonPath || defaultPythonBinary();
+    const projectRoot = dyn.projectRoot !== undefined ? dyn.projectRoot : this.projectRoot;
+    return { pythonPath, projectRoot };
+  }
+
+  async run(args, { needsLlm = false, timeoutMs = null } = {}) {
     const extraEnv = (needsLlm && this.getExtraEnv) ? await this.getExtraEnv() : {};
+    const { pythonPath, projectRoot } = this._resolveRuntimeConfig();
+    const cmdName = Array.isArray(args) && args.length ? String(args[0]) : "";
+    const effectiveTimeout = typeof timeoutMs === "number" && timeoutMs > 0
+      ? timeoutMs
+      : defaultTimeoutForCommand(cmdName);
+
     return new Promise((resolve, reject) => {
-      const env = { ...process.env, ...(extraEnv || {}) };
-      if (this.projectRoot) {
+      const env = {
+        ...process.env,
+        PYTHONUTF8: "1",
+        PYTHONIOENCODING: "utf-8",
+        ...(extraEnv || {}),
+      };
+      if (projectRoot) {
         env.PYTHONPATH = env.PYTHONPATH
-          ? `${this.projectRoot}${path.delimiter}${env.PYTHONPATH}`
-          : this.projectRoot;
+          ? `${projectRoot}${path.delimiter}${env.PYTHONPATH}`
+          : projectRoot;
       }
       if (this.storageDir) {
         env.HOLLOWGIT_STORAGE_DIR = this.storageDir;
       }
-      const child = spawn(this.pythonPath, ["-m", "hollowgit.client.bridge", ...args], {
+      const child = spawn(pythonPath, ["-m", "hollowgit.client.bridge", ...args], {
         env,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      this._activeChildren.add(child);
+
       let stdout = "";
       let stderr = "";
-      child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
-      child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
-      child.on("error", (err) => reject(err));
+      let settled = false;
+      let timer = null;
+
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        this._activeChildren.delete(child);
+        fn(value);
+      };
+
+      if (effectiveTimeout > 0) {
+        timer = setTimeout(() => {
+          try {
+            child.kill();
+          } catch {
+            // Ignore kill errors on exited child.
+          }
+          const err = new Error(`HollowGit bridge command "${cmdName || "unknown"}" timed out after ${Math.round(effectiveTimeout / 1000)}s`);
+          err.code = "E_TIMEOUT";
+          finish(reject, err);
+        }, effectiveTimeout);
+        if (typeof timer.unref === "function") timer.unref();
+      }
+
+      child.stdout.on("data", (chunk) => {
+        if (stdout.length < MAX_STDOUT_BYTES) {
+          stdout += chunk.toString("utf8");
+        }
+      });
+      child.stderr.on("data", (chunk) => {
+        if (stderr.length < MAX_STDERR_BYTES) {
+          stderr += chunk.toString("utf8");
+        }
+      });
+      child.on("error", (err) => finish(reject, err));
       child.on("close", (exitCode) => {
         try {
           const parsed = JSON.parse(stdout.trim() || "{}");
@@ -39,15 +108,26 @@ class ClientBridge {
             const error = new Error(parsed.message || parsed.error || stderr.trim() || `bridge exited with code ${exitCode}`);
             error.code = parsed.error || "E_BRIDGE";
             error.payload = parsed;
-            reject(error);
+            finish(reject, error);
             return;
           }
-          resolve(parsed);
+          finish(resolve, parsed);
         } catch (err) {
-          reject(new Error(`Invalid bridge JSON output (${err.message}): ${stderr || stdout}`));
+          finish(reject, new Error(`Invalid bridge JSON output (${err.message}): ${stderr || stdout}`));
         }
       });
     });
+  }
+
+  dispose() {
+    for (const child of this._activeChildren) {
+      try {
+        child.kill();
+      } catch {
+        // Ignore errors when cleaning up child processes.
+      }
+    }
+    this._activeChildren.clear();
   }
 
   initSession({ source, workspace, serverUrl = "local", uploadExcerpts = true, languageLlm = "en" }) {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 
 from hollowgit.core import venv_mgr
 
@@ -28,6 +29,13 @@ from .url_check import resolve_source
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Ensure UTF-8 stdout/stderr on Windows (prevents UnicodeEncodeError on cp1252 with vi/zh/ja/ko prose).
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     parser = argparse.ArgumentParser(prog="hollowgit.client.bridge")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

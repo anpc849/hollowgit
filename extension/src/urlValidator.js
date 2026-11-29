@@ -1,6 +1,32 @@
 "use strict";
 
-const SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+// Disallow leading '-' to block git argument/option injection on owner/repo/ref.
+const SEGMENT_RE = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
+
+function validateHttpEndpointUrl(raw, { allowEmpty = true, allowLocalKeyword = false } = {}) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) {
+    return allowEmpty
+      ? { ok: true, normalized: "" }
+      : { ok: false, error: "URL must be a non-empty http:// or https:// URL" };
+  }
+  if (allowLocalKeyword && ["local", "direct", "in-process"].includes(trimmed.toLowerCase())) {
+    return { ok: true, normalized: "local" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Invalid URL syntax (expected http:// or https://)" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "Only http:// and https:// URLs are allowed" };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Embedded credentials in URL are forbidden; use SecretStorage for API keys" };
+  }
+  return { ok: true, normalized: trimmed };
+}
 
 /**
  * Validate a public GitHub repository URL (supports root repo, /tree/<branch>, and /tree/<branch>/<subpath>).
@@ -100,4 +126,4 @@ function validateSourceInput(raw) {
   return { ok: true, kind: "local", canonical: trimmed };
 }
 
-module.exports = { validateGitHubUrl, validateSourceInput };
+module.exports = { validateGitHubUrl, validateHttpEndpointUrl, validateSourceInput };

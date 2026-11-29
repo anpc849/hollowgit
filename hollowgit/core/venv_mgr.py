@@ -91,8 +91,11 @@ def ensure_workspace_vscode_settings(
         updated["github.copilot.editor.enableAutoCompletions"] = False
         updated["github.copilot.nextEditSuggestions.enabled"] = False
 
+    if updated == existing and os.path.isfile(settings_path):
+        return settings_path
+
     os.makedirs(os.path.dirname(settings_path), exist_ok=True)
-    with open(settings_path, "w", encoding="utf-8") as handle:
+    with open(settings_path, "w", encoding="utf-8", newline="\n") as handle:
         json.dump(updated, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
     return settings_path
@@ -413,7 +416,7 @@ def _find_matching_system_python(required_python: str | None) -> str:
     sys_ver = probe_python_version(sys.executable)
     if sys_ver and version_satisfies_spec(sys_ver, required_python):
         return sys.executable
-    for candidate_name in ("python3.13", "python3.12", "python3.11", "python3.10", "python3.9", "python3.8"):
+    for candidate_name in ("python3.13", "python3.12", "python3.11", "python3.10", "python3.9", "python3.8", "python3", "python"):
         found = shutil.which(candidate_name)
         if not found:
             continue
@@ -458,7 +461,11 @@ def ensure_repo_venv(
 
     target = venv_dir(ws)
     if recreate and os.path.exists(target):
-        shutil.rmtree(target, ignore_errors=True)
+        from .gitio import rmtree_force
+        try:
+            rmtree_force(target)
+        except OSError:
+            shutil.rmtree(target, ignore_errors=True)
 
     existing_py = venv_python(ws)
     if existing_py:
@@ -565,6 +572,47 @@ def ensure_repo_venv(
     return out
 
 
+_SECRET_ENV_SUBSTRINGS = (
+    "API_KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "AUTH",
+)
+_SECRET_ENV_PREFIXES = (
+    "HOLLOWGIT_LLM_",
+    "OPENROUTER_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "AWS_",
+    "GITHUB_",
+    "GH_",
+    "AZURE_",
+    "GCP_",
+    "GOOGLE_APPLICATION_",
+)
+
+
+def _sanitized_installer_env(venv_path: str | None = None) -> dict[str, str]:
+    """Return an environment for pip/uv/npm stripped of host API keys, tokens, and cloud secrets."""
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if any(ku.startswith(p) for p in _SECRET_ENV_PREFIXES):
+            continue
+        if any(sub in ku for sub in _SECRET_ENV_SUBSTRINGS):
+            continue
+        env[k] = v
+    env["PYTHONUTF8"] = "1"
+    if venv_path:
+        env["VIRTUAL_ENV"] = venv_path
+        env["PATH"] = os.pathsep.join([venv_bin_dir(venv_path), env.get("PATH", "")])
+    return env
+
+
 def install_repo_deps(
     workspace_dir: str,
     *,
@@ -595,9 +643,7 @@ def install_repo_deps(
         else:
             argv = [uv_path, "pip", "install", "--python", py_bin, "-e", ws] if uv_path else [py_bin, "-m", "pip", "install", "--no-build-isolation", "-e", ws]
 
-        env = dict(os.environ)
-        env["VIRTUAL_ENV"] = env_info["path"]
-        env["PATH"] = os.pathsep.join([venv_bin_dir(env_info["path"]), env.get("PATH", "")])
+        env = _sanitized_installer_env(env_info["path"])
         try:
             proc = subprocess.run(
                 argv, cwd=ws, env=env, capture_output=True, text=True, timeout=timeout_s, check=False,
@@ -619,9 +665,10 @@ def install_repo_deps(
         if not npm:
             return {"ok": False, "code": "npm_missing", "error": "npm not found on PATH"}
         argv = [npm, "install", "--ignore-scripts"]
+        env = _sanitized_installer_env()
         try:
             proc = subprocess.run(
-                argv, cwd=ws, capture_output=True, text=True, timeout=timeout_s, check=False,
+                argv, cwd=ws, env=env, capture_output=True, text=True, timeout=timeout_s, check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "code": "install_failed", "error": str(exc), "command": " ".join(argv)}

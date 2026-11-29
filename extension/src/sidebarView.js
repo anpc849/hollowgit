@@ -123,6 +123,13 @@ class HollowGitSidebarProvider {
       }
       if (this.onMessage) this.onMessage(msg);
     });
+    if (typeof webviewView.onDidDispose === "function") {
+      webviewView.onDidDispose(() => {
+        if (this.view === webviewView) {
+          this.view = null;
+        }
+      });
+    }
 
     const scriptUri = typeof webviewView.webview.asWebviewUri === "function"
       ? webviewView.webview.asWebviewUri(this._mediaUri("sidebar.js"))
