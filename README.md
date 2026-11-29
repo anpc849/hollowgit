@@ -25,6 +25,12 @@ If I ask to contribute, follow CONTRIBUTING.md.
 
 ---
 
+## Demo
+
+[![HollowGit guiding a coding task in VS Code](assets/hollowgit-demo.jpg)](assets/hollowgit-demo.mp4)
+
+[Watch the HollowGit demo (1:22)](assets/hollowgit-demo.mp4)
+
 ## Overview
 
 In the age of vibe coding, you can go from an idea to a working codebase with over 1,000 lines of code in minutes. I’m not a vibe coding hater. To be honest, I built most of HollowGit with AI coding agents.
