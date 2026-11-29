@@ -1,6 +1,7 @@
 "use strict";
 
 const { markdownFenceFor, relativePosixIfInside } = require("./pathUtils");
+const { extractTeachingBlocks } = require("./teachingBlocks");
 
 function looseNormalise(line) {
   return String(line || "")
@@ -321,6 +322,58 @@ function splitTargetLines(expectedPrefix) {
 }
 
 /**
+ * Resolve the exclusive 0-based end index in `targetLines` for multi-line ghost text.
+ *
+ * When the active task has LLM walkthrough blocks (`isWalkthrough: true`), ghost text
+ * aligns strictly to the active walkthrough block (e.g. L1-2, then L4-6) instead of
+ * bleeding across block boundaries into the next section.
+ */
+function resolveGhostSliceEnd(targetLines, tPtr, teachingBlocks, maxLines = 6, maxBlockLines = 20) {
+  const clampedFallback = Math.max(1, Math.min(20, Number(maxLines) || 6));
+  const defaultEnd = Math.min(targetLines.length, tPtr + clampedFallback);
+
+  if (clampedFallback <= 1) {
+    return Math.min(targetLines.length, tPtr + 1);
+  }
+  if (!Array.isArray(teachingBlocks) || !teachingBlocks.length) {
+    return defaultEnd;
+  }
+  const walkthroughBlocks = teachingBlocks.filter(
+    (b) => b && b.isWalkthrough && Number(b.startLine) > 0 && Number(b.endLine) >= Number(b.startLine),
+  );
+  if (!walkthroughBlocks.length) {
+    return defaultEnd;
+  }
+
+  // Anchor to the first upcoming non-blank target line at/after tPtr so sitting on a
+  // blank separator line between Block N and Block N+1 smoothly previews Block N+1.
+  let anchorIdx = tPtr;
+  while (anchorIdx < targetLines.length && targetLines[anchorIdx].trim() === "") {
+    anchorIdx += 1;
+  }
+  if (anchorIdx >= targetLines.length) {
+    return tPtr;
+  }
+  const anchorLine1 = anchorIdx + 1;
+
+  const exact = walkthroughBlocks.find((b) => anchorLine1 >= b.startLine && anchorLine1 <= b.endLine);
+  const blockCap = Math.max(1, Math.min(20, Number(maxBlockLines) || 20));
+  if (exact) {
+    return Math.min(targetLines.length, exact.endLine, tPtr + blockCap);
+  }
+
+  // Gap before an upcoming walkthrough block: stop right before that block so we
+  // never bleed into it while still allowing uncovered prefix lines to be typed.
+  const upcoming = walkthroughBlocks.find((b) => b.startLine > anchorLine1);
+  if (upcoming) {
+    return Math.min(targetLines.length, upcoming.startLine - 1, defaultEnd);
+  }
+
+  // Past the last walkthrough block: fall back safely to standard line window.
+  return defaultEnd;
+}
+
+/**
  * Compute inline ghost-text suggestion for a learner typing along with target code.
  *
  * Pure function (no vscode dependency) so it can be unit-tested exhaustively.
@@ -329,10 +382,11 @@ function splitTargetLines(expectedPrefix) {
  * @param {number} cursorLine 0-based cursor line.
  * @param {number} cursorCol 0-based cursor column.
  * @param {string} expectedPrefix Cumulative target prefix for the active task.
- * @param {number} [maxLines=6] Maximum lines of ghost text to show.
+ * @param {number} [maxLines=6] Maximum lines of ghost text to show (fallback / cap).
+ * @param {object} [options] Optional sync settings (`teachingBlocks`, `maxBlockLines`).
  * @returns {{ kind: "inline" | "hint" | "done", text: string, targetLine: string, targetLineNumber: number } | null}
  */
-function computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix, maxLines = 6) {
+function computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix, maxLines = 6, options = {}) {
   const targetLines = splitTargetLines(expectedPrefix);
   if (!targetLines.length || (targetLines.length === 1 && targetLines[0] === "")) {
     return null;
@@ -369,6 +423,12 @@ function computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix,
   const typedPrefix = currentDocLine.slice(0, cursorCol);
   const restBelowIsEmpty = docLines.slice(safeCursorLine + 1).every((line) => !line || !line.trim());
   const clampedMax = Math.max(1, Math.min(20, Number(maxLines) || 6));
+  const teachingBlocks = options && Array.isArray(options.teachingBlocks) ? options.teachingBlocks : null;
+  const maxBlockLines = options && options.maxBlockLines ? options.maxBlockLines : 20;
+  const hasWalkthroughBlocks = Boolean(
+    teachingBlocks && teachingBlocks.some((b) => b && b.isWalkthrough),
+  );
+  const sliceEnd = resolveGhostSliceEnd(targetLines, tPtr, teachingBlocks, clampedMax, maxBlockLines);
 
   let firstLineRest = null;
   if (typedPrefix.trim() === "" && targetLine.trim() === "") {
@@ -397,17 +457,31 @@ function computeGhostSuggestion(docLines, cursorLine, cursorCol, expectedPrefix,
       }
     }
 
+    const computeExtra = () => {
+      if (sliceEnd <= tPtr + 1) return [];
+      const slice = targetLines.slice(tPtr + 1, sliceEnd);
+      if (hasWalkthroughBlocks) {
+        // Trim any trailing blank line included at the tail of an LLM block range.
+        while (slice.length > 0 && slice[slice.length - 1].trim() === "") {
+          slice.pop();
+        }
+      }
+      return slice;
+    };
+
     let text = firstLineRest;
     if (allowMultiLine) {
-      const extra = targetLines.slice(tPtr + 1, tPtr + clampedMax);
+      const extra = computeExtra();
       if (extra.length) {
         text += "\n" + extra.join("\n");
       }
     }
-    if (!text && !hasAutoClosedTrailing && tPtr + 1 < targetLines.length && restBelowIsEmpty) {
-      // Current line is complete; preview next line(s) starting with newline.
-      const extra = targetLines.slice(tPtr + 1, tPtr + clampedMax);
-      text = "\n" + extra.join("\n");
+    if (!text && !hasAutoClosedTrailing && restBelowIsEmpty) {
+      // Current line is complete; preview next line(s) within the active block/window.
+      const extra = computeExtra();
+      if (extra.length) {
+        text = "\n" + extra.join("\n");
+      }
     }
     if (!text) {
       return { kind: "done", text: "", targetLine, targetLineNumber: tPtr + 1 };
@@ -513,6 +587,23 @@ class GhostTextController {
     return cfg.get("ghostTextLines", 6);
   }
 
+  getMaxLinesInfo() {
+    const cfg = this.vscode.workspace.getConfiguration("hollowgit");
+    const maxLines = cfg.get("ghostTextLines", 6);
+    let isExplicit = false;
+    if (cfg && typeof cfg.inspect === "function") {
+      const info = cfg.inspect("ghostTextLines");
+      if (info && (
+        info.globalValue !== undefined
+        || info.workspaceValue !== undefined
+        || info.workspaceFolderValue !== undefined
+      )) {
+        isExplicit = true;
+      }
+    }
+    return { maxLines, isExplicit };
+  }
+
   getTabBehavior() {
     const cfg = this.vscode.workspace.getConfiguration("hollowgit");
     const val = cfg.get("ghostTabBehavior", "word");
@@ -584,6 +675,7 @@ class GhostTextController {
       taskId: detail.task.id,
       expectedPrefix: detail.expected_prefix || "",
       status: detail.status || "unlocked",
+      blocks: extractTeachingBlocks(detail),
     };
     this.activeTarget = entry;
     this.targetsByPath.set(tf.path, entry);
@@ -664,12 +756,17 @@ class GhostTextController {
     if (this.getMode() !== "inline") return [];
     const target = this._targetForDocument(document);
     if (!target || target.status === "passed") return [];
+    const { maxLines, isExplicit } = this.getMaxLinesInfo();
     const suggestion = computeGhostSuggestion(
       this._docLines(document),
       position.line,
       position.character,
       target.expectedPrefix,
-      this.getMaxLines(),
+      maxLines,
+      {
+        teachingBlocks: target.blocks,
+        maxBlockLines: isExplicit ? maxLines : 20,
+      },
     );
     if (!suggestion || suggestion.kind !== "inline" || !suggestion.text) {
       return [];
@@ -799,4 +896,5 @@ module.exports = {
   findLineMismatches,
   formatCompactHint,
   GhostTextController,
+  resolveGhostSliceEnd,
 };

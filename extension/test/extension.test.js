@@ -12,6 +12,7 @@ const {
   computeSmartTabAction,
   findLineMismatches,
   formatCompactHint,
+  GhostTextController,
 } = require("../src/ghostText");
 const { extractTeachingBlocks, resolveActiveBlock, formatInlinePill } = require("../src/blockTeaching");
 const { parseErrorLine } = require("../src/editorUX");
@@ -1971,5 +1972,191 @@ test("Security hardening, prefetch anti-spam circuit breaker, save coalescing, a
     ctrl.codeLensProvider.dispose();
     ctrl.lmProxy.dispose();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("ghost text aligns strictly with LLM teaching walkthrough blocks (L1-2, L4-6, large blocks, adjacent blocks, fallbacks)", () => {
+  const translateLines = [
+    "from googletrans import Translator, LANGUAGES", // L1
+    "translator = Translator()",                     // L2
+    "",                                              // L3 (gap)
+    "language_options = LANGUAGES.items()",          // L4
+    "language_codes = []",                           // L5
+    "language_names = []",                           // L6
+    "",                                              // L7 (gap)
+    "def errors():",                                 // L8
+    "    print('Unknown Language')",                 // L9
+    "    print(language_codes)",                     // L10
+    "    return False",                              // L11
+    "",                                              // L12 (gap)
+    "try:",                                          // L13
+    "    line14 = 1",                                // L14
+    "    line15 = 2",                                // L15
+    "    line16 = 3",                                // L16
+    "    line17 = 4",                                // L17
+    "    line18 = 5",                                // L18
+    "    line19 = 6",                                // L19
+    "    line20 = 7",                                // L20
+    "except Exception as exc:",                      // L21 (adjacent to L13-20, no blank line!)
+    "    print(exc)",                                // L22
+    "    raise",                                     // L23
+  ];
+  const expectedPrefix = translateLines.join("\n") + "\n";
+
+  const detail = {
+    status: "unlocked",
+    expected_prefix: expectedPrefix,
+    task: {
+      id: "task_translate",
+      order: 2,
+      title: "Translate script",
+      target: {
+        files: [{ path: "translate.py", source_ref: { start_line: 1, end_line: 23 } }],
+      },
+      teaching: {
+        goal: "Build a translator script.",
+        walkthrough: [
+          { path: "translate.py", start_line: 1, end_line: 2, title: "Imports", text: "Import and init." },
+          { path: "translate.py", start_line: 4, end_line: 6, title: "Options", text: "Setup options." },
+          { path: "translate.py", start_line: 8, end_line: 11, title: "Errors", text: "Handle errors." },
+          { path: "translate.py", start_line: 13, end_line: 20, title: "Try block", text: "Run translation." },
+          { path: "translate.py", start_line: 21, end_line: 23, title: "Except", text: "Catch failures." },
+        ],
+      },
+    },
+  };
+  const blocks = extractTeachingBlocks(detail);
+  assert.equal(blocks.length, 5);
+
+  // 1. Empty file at L1 -> suggests ONLY Block 1 (L1-2), NOT L1-6!
+  const sL1 = computeGhostSuggestion([""], 0, 0, expectedPrefix, 6, { teachingBlocks: blocks });
+  assert.equal(sL1.kind, "inline");
+  assert.equal(sL1.text, translateLines.slice(0, 2).join("\n"));
+
+  // 2. Finished L2 (end of Block 1) -> stops cleanly without spilling into Block 2 (L4-6).
+  const docAfterL2 = [translateLines[0], translateLines[1]];
+  const sEndL2 = computeGhostSuggestion(docAfterL2, 1, translateLines[1].length, expectedPrefix, 6, { teachingBlocks: blocks });
+  assert.equal(sEndL2.kind, "done");
+
+  // 3. Pressed Enter onto blank gap L3 -> snaps smoothly to Block 2 (L4-6) ONLY!
+  const docAtL3 = [...docAfterL2, ""];
+  const sAtL3 = computeGhostSuggestion(docAtL3, 2, 0, expectedPrefix, 6, { teachingBlocks: blocks });
+  assert.equal(sAtL3.kind, "inline");
+  assert.equal(sAtL3.text, "\n" + translateLines.slice(3, 6).join("\n"));
+
+  // 4. Pressed Enter onto L4 -> suggests Block 2 (L4-6) ONLY, stopping before L8-11.
+  const docAtL4 = [...docAtL3, ""];
+  const sAtL4 = computeGhostSuggestion(docAtL4, 3, 0, expectedPrefix, 6, { teachingBlocks: blocks });
+  assert.equal(sAtL4.kind, "inline");
+  assert.equal(sAtL4.text, translateLines.slice(3, 6).join("\n"));
+
+  // 5. Large 8-line walkthrough block (L13-20) -> suggests all 8 lines under default maxBlockLines=20,
+  //    stopping strictly before adjacent Block 5 (L21-23).
+  const docAtL13 = [...translateLines.slice(0, 12), ""];
+  const sAtL13 = computeGhostSuggestion(docAtL13, 12, 0, expectedPrefix, 6, { teachingBlocks: blocks });
+  assert.equal(sAtL13.kind, "inline");
+  assert.equal(sAtL13.text, translateLines.slice(12, 20).join("\n"));
+
+  // 6. End of L20 (no blank gap before L21) -> stops cleanly at end of Block 4;
+  //    pressing Enter onto L21 -> immediately suggests Block 5 (L21-23).
+  const docAfterL20 = translateLines.slice(0, 20);
+  const sEndL20 = computeGhostSuggestion(docAfterL20, 19, translateLines[19].length, expectedPrefix, 6, { teachingBlocks: blocks });
+  assert.equal(sEndL20.kind, "done");
+  const docAtL21 = [...docAfterL20, ""];
+  const sAtL21 = computeGhostSuggestion(docAtL21, 20, 0, expectedPrefix, 6, { teachingBlocks: blocks });
+  assert.equal(sAtL21.kind, "inline");
+  assert.equal(sAtL21.text, translateLines.slice(20, 23).join("\n"));
+
+  // 7. Extra user comments above cursor -> still aligns to Block 1 (L1-2) in target coordinates.
+  const docWithComment = ["# personal study note", translateLines[0], ""];
+  const sAfterComment = computeGhostSuggestion(docWithComment, 2, 0, expectedPrefix, 6, { teachingBlocks: blocks });
+  assert.equal(sAfterComment.kind, "inline");
+  assert.equal(sAfterComment.text, translateLines[1]);
+
+  // 8. LLM block mistakenly includes trailing blank line (L1-3 where L3 is blank):
+  //    L1 trims the dangling blank line; end of L2 stops cleanly; blank L3 snaps to L4-6.
+  const trailingBlankBlocks = [
+    { startLine: 1, endLine: 3, isWalkthrough: true },
+    { startLine: 4, endLine: 6, isWalkthrough: true },
+  ];
+  const sTrimmed = computeGhostSuggestion([""], 0, 0, expectedPrefix, 6, { teachingBlocks: trailingBlankBlocks });
+  assert.equal(sTrimmed.text, translateLines.slice(0, 2).join("\n"));
+  const sEndTrimmed = computeGhostSuggestion(docAfterL2, 1, translateLines[1].length, expectedPrefix, 6, { teachingBlocks: trailingBlankBlocks });
+  assert.equal(sEndTrimmed.kind, "done");
+  const sBlankSnap = computeGhostSuggestion(docAtL3, 2, 0, expectedPrefix, 6, { teachingBlocks: trailingBlankBlocks });
+  assert.equal(sBlankSnap.text, "\n" + translateLines.slice(3, 6).join("\n"));
+
+  // 9. Non-walkthrough fallback block (isWalkthrough: false) keeps standard maxLines=6 behavior.
+  const fallbackBlocks = [{ startLine: 1, endLine: 23, isWalkthrough: false }];
+  const sFallback = computeGhostSuggestion([""], 0, 0, expectedPrefix, 6, { teachingBlocks: fallbackBlocks });
+  assert.equal(sFallback.text, translateLines.slice(0, 6).join("\n"));
+
+  // 10. GhostTextController wires teaching blocks automatically and honors explicit ghostTextLines override.
+  const wsRoot = path.join(os.tmpdir(), "hollowgit-ghost-sync-ws");
+  const mockVscode = makeMockVscode({ ghostTextMode: "inline" });
+  let explicitGhostLines = undefined;
+  const baseGetConf = mockVscode.workspace.getConfiguration;
+  mockVscode.workspace.getConfiguration = (section) => {
+    const conf = baseGetConf(section);
+    return {
+      ...conf,
+      get(key, fallback) {
+        if (key === "ghostTextLines" && explicitGhostLines !== undefined) return explicitGhostLines;
+        return conf.get(key, fallback);
+      },
+      inspect(key) {
+        if (key === "ghostTextLines") {
+          return {
+            defaultValue: 6,
+            globalValue: explicitGhostLines,
+            workspaceValue: undefined,
+            workspaceFolderValue: undefined,
+          };
+        }
+        return { defaultValue: undefined, globalValue: undefined };
+      },
+    };
+  };
+
+  const ghostCtrl = new GhostTextController(mockVscode, () => wsRoot);
+  try {
+    ghostCtrl.setTaskTarget(detail);
+    const makeDoc = (lines) => ({
+      uri: { fsPath: path.join(wsRoot, "translate.py") },
+      version: 1,
+      lineCount: lines.length,
+      lineAt: (i) => ({ text: lines[i] }),
+    });
+
+    // Default config: L1 -> L1-2; L13 -> full 8-line L13-20 block.
+    const itemsL1 = ghostCtrl.provideInlineCompletionItems(
+      makeDoc([""]),
+      new mockVscode.Position(0, 0),
+    );
+    assert.equal(itemsL1.length, 1);
+    assert.equal(itemsL1[0].insertText, translateLines.slice(0, 2).join("\n"));
+
+    const itemsL13 = ghostCtrl.provideInlineCompletionItems(
+      makeDoc(docAtL13),
+      new mockVscode.Position(12, 0),
+    );
+    assert.equal(itemsL13.length, 1);
+    assert.equal(itemsL13[0].insertText, translateLines.slice(12, 20).join("\n"));
+
+    // Explicit user override ghostTextLines = 3 -> caps L13-20 to 3 lines while still stopping L1-2 at 2 lines.
+    explicitGhostLines = 3;
+    const cappedL1 = ghostCtrl.provideInlineCompletionItems(
+      makeDoc([""]),
+      new mockVscode.Position(0, 0),
+    );
+    assert.equal(cappedL1[0].insertText, translateLines.slice(0, 2).join("\n"));
+
+    const cappedL13 = ghostCtrl.provideInlineCompletionItems(
+      makeDoc(docAtL13),
+      new mockVscode.Position(12, 0),
+    );
+    assert.equal(cappedL13[0].insertText, translateLines.slice(12, 15).join("\n"));
+  } finally {
+    ghostCtrl.dispose();
   }
 });

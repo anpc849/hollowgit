@@ -273,7 +273,7 @@
           "default": 6,
           "minimum": 1,
           "maximum": 20,
-          "description": "Maximum number of lines shown in multi-line inline ghost text preview."
+          "description": "Maximum number of lines shown in multi-line inline ghost text preview (when LLM walkthrough blocks are available, ghost text automatically aligns to the active teaching block; explicitly setting this value caps preview length)."
         },
         "hollowgit.ghostTabBehavior": {
           "type": "string",
