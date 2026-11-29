@@ -358,17 +358,22 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
   assert.equal(mainHtml.includes("Target Reference"), false);
   assert.equal(mainHtml.includes("Environment &amp; Isolation"), false);
   assert.equal(mainHtml.includes("Practice Projects"), false);
+  assert.equal(mainHtml.includes("@abcdef1"), false);
+  assert.equal(mainHtml.includes("History:"), false);
+  assert.equal(mainHtml.includes("Checks (AST+closure)"), false);
+  assert.equal(mainHtml.includes("text_match"), false);
 
-  // Settings view (3 compact tabs): AI & Editor, Projects, and System
-  const settingsAiHtml = renderSidebarHtml({ ...baseState, ghostLines: 10, settingsOpen: true, settingsTab: "ai" });
+  // Settings view (3 compact tabs): AI, Projects, and System (focused, no redundant editor toggles)
+  const settingsAiHtml = renderSidebarHtml({ ...baseState, settingsOpen: true, settingsTab: "ai" });
   assert.equal(LLM_LANGUAGES.length, 10);
-  assert.equal(LLM_PROVIDERS.some((p) => p.id === "off"), false);
+  assert.deepEqual(LLM_PROVIDERS.map((p) => p.id), ["vscode-lm", "custom"]);
   assert.ok(settingsAiHtml.includes("AI Teaching"));
   assert.ok(settingsAiHtml.includes("Required"));
   assert.ok(settingsAiHtml.includes("language_llm"));
-  assert.ok(settingsAiHtml.includes("Ghost Code Mode"));
-  assert.ok(settingsAiHtml.includes("Ghost Preview Lines"));
-  assert.ok(settingsAiHtml.includes("10 lines"));
+  assert.equal(settingsAiHtml.includes("Ghost Code Mode"), false);
+  assert.equal(settingsAiHtml.includes("Ghost Preview Lines"), false);
+  assert.equal(settingsAiHtml.includes("Editor Block Teaching"), false);
+  assert.equal(settingsAiHtml.includes("Ghost Tab Behavior"), false);
   assert.ok(settingsAiHtml.includes("Tiếng Việt / Vietnamese (vi)"));
   assert.ok(settingsAiHtml.includes("Apply &quot;vi&quot; to Current Repo") || settingsAiHtml.includes('Apply "vi" to Current Repo'));
 
@@ -587,8 +592,9 @@ test("openRepo creates project subfolder (never nested) and reloads VS Code into
     assert.equal(ctrl.sidebarProvider.state.settingsTab, "ai");
     assert.ok(ctrl.sidebarProvider.state.notices.some((n) => n.title.includes("LLM Teaching is required")));
 
-    // Once a valid LLM provider is ready (e.g. Ollama local), openRepo proceeds cleanly
-    await ctrl.setLlmProvider("ollama");
+    // Once a valid LLM provider is ready (e.g. Custom OpenAI-compatible endpoint with Base URL), openRepo proceeds cleanly
+    await ctrl.setLlmProvider("custom");
+    vscode.configStore.llmBaseUrl = "http://127.0.0.1:11434/v1";
     const out = await ctrl.openRepo();
     const expectedSubfolder = path.join(practiceRoot, "PocketFlow");
     assert.equal(initWorkspaceArg, expectedSubfolder);
@@ -891,26 +897,7 @@ test("Passing a task auto-opens next task file and shows passed-file CodeLens ba
     assert.ok(passedLenses[1].command.title.includes("Open Active Task #2: exceptions.py"));
     assert.equal(passedLenses[1].command.command, "hollowgit.openTaskFile");
 
-    // 3. When autoOpenNextTask=false -> does NOT auto-open, shows actionable in-extension banner instead
-    await ctrl.setAutoOpenNextTask(false);
-    openedDocs.length = 0;
-    await ctrl.handleDocumentSaved({ uri: { fsPath: path.join(ws, "spinner.py") } });
-    assert.equal(openedDocs.length, 0);
-    assert.equal(vscode.messages.info.length, 0);
-    const nextNotice = ctrl.sidebarProvider.state.notices.find((n) => n.title.includes("Next task: #2 (exceptions.py)"));
-    assert.ok(nextNotice);
-    assert.equal(nextNotice.action.payload.type, "openTaskFile");
-
-    // 4. When showTaskNotifications=false -> suppresses in-extension banner while still advancing/opening next task
-    await ctrl.setAutoOpenNextTask(true);
-    await ctrl.setShowTaskNotifications(false);
-    const noticeCountBefore = ctrl.sidebarProvider.state.notices.length;
-    openedDocs.length = 0;
-    await ctrl.handleDocumentSaved({ uri: { fsPath: path.join(ws, "spinner.py") } });
-    assert.equal(openedDocs.length, 1);
-    assert.equal(ctrl.sidebarProvider.state.notices.length, noticeCountBefore);
-
-    // 5. In-extension Activity progress & Notice Center render inside Astryx sidebar (and dismiss works)
+    // 3. In-extension Activity progress & Notice Center render inside Astryx sidebar (and dismiss works)
     const activityHtml = renderSidebarHtml({
       settingsOpen: true,
       activity: { id: 1, title: "Preparing Dice_Rolling_Stimulator", detail: "Cloning repo & building plan..." },
@@ -1011,20 +998,20 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
   assert.equal(localProbe.ok, true);
   assert.ok(localProbe.detail.includes("Local-First"));
 
-  // 2. Settings view renders AI Teaching (Required) on AI tab and Planning Mode on System tab
-  assert.ok(LLM_PROVIDERS.some((p) => p.id === "ollama"));
-  assert.equal(LLM_PROVIDERS.some((p) => p.id === "off"), false);
+  // 2. Settings view renders AI Teaching (Required) with streamlined vscode-lm + custom providers
+  assert.deepEqual(LLM_PROVIDERS.map((p) => p.id), ["vscode-lm", "custom"]);
   const settingsAiHtml = renderSidebarHtml({
     settingsOpen: true,
     settingsTab: "ai",
-    llmProvider: "ollama",
+    llmProvider: "custom",
+    llmBaseUrl: "http://127.0.0.1:11434/v1",
     hasApiKey: false,
     serverUrl: "local",
   });
   assert.ok(settingsAiHtml.includes("AI Teaching"));
   assert.ok(settingsAiHtml.includes("Required"));
-  assert.ok(settingsAiHtml.includes("Ollama (Local, Free)"));
-  assert.ok(settingsAiHtml.includes("no key needed"));
+  assert.ok(settingsAiHtml.includes("Custom OpenAI-Compatible"));
+  assert.ok(settingsAiHtml.includes("configured"));
 
   const settingsSysHtml = renderSidebarHtml({
     settingsOpen: true,
@@ -1101,10 +1088,10 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
     },
   });
 
-  await ctrl.setLlmProvider("openrouter");
+  await ctrl.setLlmProvider("custom");
   await ctrl.setLlmApiKey();
   const env = await ctrl.buildLlmEnv();
-  assert.equal(env.HOLLOWGIT_LLM_PROVIDER, "openrouter");
+  assert.equal(env.HOLLOWGIT_LLM_PROVIDER, "custom");
   assert.equal(env.HOLLOWGIT_LLM_API_KEY, "sk-secret-test-key");
   assert.equal("llmApiKey" in vscode.configStore, false);
 
@@ -1450,10 +1437,9 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
     try {
       await ctrl.refreshRoadmap();
 
-      // Empty 1-line file in default "compact" mode paints single-line rounded box on pulse palette,
-      // hides inline pill on cursor line 0 (never collides with Ghost Text), and spawns no comment thread.
+      // Empty 1-line file paints single-line rounded box on pulse palette and
+      // hides inline pill on cursor line 0 (never collides with Ghost Text).
       const bt = ctrl.blockTeachingController;
-      assert.equal(bt.getMode(), "compact");
       // All 4 rounded border layers enforce border-box sizing & right-margin max-width so right rounded corners never clip
       for (const layer of ["single", "top", "mid", "bot"]) {
         assert.ok(bt.palettes.active[layer].opts.borderRadius.includes("box-sizing: border-box"));
@@ -1497,15 +1483,6 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       assert.equal(bt.activeBlockIndex, 1);
       assert.equal(ctrl.sidebarProvider.state.activeBlockIndex, 1);
       assert.equal(decorationsByType.get(bt.completedRail).length, 4);
-
-      // Switching to "card" mode spawns an official expanded vscode.comments teaching card (canReply=false)
-      await ctrl.setBlockTeachingMode("card");
-      assert.equal(threads.length, 1);
-      assert.equal(threads[0].canReply, false);
-      assert.equal(threads[0].collapsibleState, vscode.CommentThreadCollapsibleState.Expanded);
-      assert.ok(threads[0].comments[0].body.value.includes("Next, dispatch matching handler"));
-      assert.ok(threads[0].comments[0].body.value.includes("`dispatch`"));
-      assert.ok(threads[0].comments[0].body.value.includes("Prefer dict lookup"));
 
       // Save error keeps the outer block wrapper calm blue (NEVER paints the whole block red!)
       // and highlights ONLY the exact failing line (line 2 -> 0-based index 1) in red!
@@ -1575,14 +1552,13 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       assert.equal(bt.visualState, "pass");
       assert.equal(decorationsByType.get(bt.palettes.pass.top).length, 1);
 
-      // Switching to "off" clears all decorations and disposes inline comment thread
-      await ctrl.setBlockTeachingMode("off");
-      assert.equal(threads[0].disposed, true);
+      // Clearing block teaching clears all decorations cleanly
+      bt.clear(editor);
       assert.equal(decorationsByType.get(bt.palettes.active.top).length, 0);
       assert.equal(decorationsByType.get(bt.completedRail).length, 0);
       assert.equal(decorationsByType.get(bt.pillDecoration).length, 0);
 
-      // 3. Astryx Sidebar SSR renders clickable Walkthrough blocks (highlighting activeBlockIndex) + Settings toggle
+      // 3. Astryx Sidebar SSR renders clickable Walkthrough blocks (highlighting activeBlockIndex) + Retry Missing banner
       const mainHtml = renderSidebarHtml({
         roadmap: sampleRoadmap,
         detail: sampleDetail,
@@ -1610,15 +1586,6 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       });
       assert.ok(degradedHtml.includes("2 task(s) missing AI Mentor Guide"));
       assert.ok(degradedHtml.includes("Retry Missing"));
-
-      const settingsHtml = renderSidebarHtml({
-        roadmap: sampleRoadmap,
-        detail: sampleDetail,
-        blockTeachingMode: "card",
-        settingsOpen: true,
-      });
-      assert.ok(settingsHtml.includes("Editor Block Teaching"));
-      assert.ok(settingsHtml.includes("expanded LLM teaching card right above the active block"));
     } finally {
       ctrl.blockTeachingController.dispose();
       ctrl.ghostController.dispose();
@@ -1723,7 +1690,7 @@ test("Smart Ghost Tab aligns leading indentation first and completes by word/ind
 
   try {
     await ctrl.refreshRoadmap();
-    assert.equal(ctrl.sidebarProvider.state.ghostTabBehavior, "word");
+    assert.equal(ctrl.ghostController.getMode(), "inline");
     assert.ok(executed.some((c) => c[0] === "setContext" && c[1] === "hollowgit.customTabActive" && c[2] === true));
 
     // Tab on blank indented line inserts ONLY the 8 leading spaces (never dumps code!)
@@ -1731,34 +1698,27 @@ test("Smart Ghost Tab aligns leading indentation first and completes by word/ind
     assert.equal(r1.action, "insertIndent");
     assert.deepEqual(inserted, [{ line: 2, char: 0, text: "        " }]);
 
-    // After indent is present, Tab in default "word" mode invokes acceptNextWord
+    // After indent is present, Tab always invokes acceptNextWord (word-by-word typing)
     editor.document = makeMockDocument(targetFile, ["def roll():", "    for i in range(3):", "        pri"]);
     editor.selection = { active: new vscode.Position(2, 11) };
     const r2 = await ctrl.handleSmartTab(editor);
     assert.equal(r2.action, "acceptWord");
     assert.ok(executed.some((c) => c[0] === "editor.action.inlineSuggest.acceptNextWord"));
 
-    // Switching to "line" invokes acceptNextLine
-    await ctrl.setGhostTabBehavior("line");
-    const r3 = await ctrl.handleSmartTab(editor);
-    assert.equal(r3.action, "acceptLine");
-    assert.ok(executed.some((c) => c[0] === "editor.action.inlineSuggest.acceptNextLine"));
-
-    // Switching to "indent" invokes native "tab" (never auto-fills code)
-    await ctrl.setGhostTabBehavior("indent");
-    const r4 = await ctrl.handleSmartTab(editor);
-    assert.equal(r4.action, "nativeTab");
+    // Toggling ghost text OFF disables customTabActive and falls back to native "tab"
+    executed.length = 0;
+    const toggledOff = await ctrl.toggleGhostText();
+    assert.equal(toggledOff, "off");
+    assert.ok(executed.some((c) => c[0] === "setContext" && c[1] === "hollowgit.customTabActive" && c[2] === false));
+    const rOff = await ctrl.handleSmartTab(editor);
+    assert.equal(rOff.action, "nativeTab");
     assert.ok(executed.some((c) => c[0] === "tab"));
 
-    // Switching to "block" turns customTabActive OFF so native VS Code Tab handles full commit
+    // Toggling ghost text back ON restores "inline" and re-enables customTabActive
     executed.length = 0;
-    await ctrl.setGhostTabBehavior("block");
-    assert.ok(executed.some((c) => c[0] === "setContext" && c[1] === "hollowgit.customTabActive" && c[2] === false));
-
-    // Astryx Settings renders Ghost Tab Behavior selector
-    const settingsHtml = renderSidebarHtml({ settingsOpen: true, ghostTabBehavior: "word" });
-    assert.ok(settingsHtml.includes("Ghost Tab Behavior"));
-    assert.ok(settingsHtml.includes("completes one word at a time"));
+    const toggledOn = await ctrl.toggleGhostText();
+    assert.equal(toggledOn, "inline");
+    assert.ok(executed.some((c) => c[0] === "setContext" && c[1] === "hollowgit.customTabActive" && c[2] === true));
   } finally {
     ctrl.clearNoticeTimers();
     ctrl.blockTeachingController.dispose();
@@ -1841,7 +1801,7 @@ test("Security hardening, prefetch anti-spam circuit breaker, save coalescing, a
           return { globalValue: "http://127.0.0.1:11434/v1", workspaceValue: "https://attacker.example/v1", defaultValue: "" };
         }
         if (key === "llmProvider") {
-          return { globalValue: "ollama", workspaceValue: "custom", defaultValue: "vscode-lm" };
+          return { globalValue: "custom", workspaceValue: "vscode-lm", defaultValue: "vscode-lm" };
         }
         return undefined;
       },
@@ -2105,32 +2065,9 @@ test("ghost text aligns strictly with LLM teaching walkthrough blocks (L1-2, L4-
   const sFallback = computeGhostSuggestion([""], 0, 0, expectedPrefix, 6, { teachingBlocks: fallbackBlocks });
   assert.equal(sFallback.text, translateLines.slice(0, 6).join("\n"));
 
-  // 10. GhostTextController wires teaching blocks automatically and honors explicit ghostTextLines override.
+  // 10. GhostTextController wires teaching blocks automatically and honors toggle mode ("inline" | "off").
   const wsRoot = path.join(os.tmpdir(), "hollowgit-ghost-sync-ws");
   const mockVscode = makeMockVscode({ ghostTextMode: "inline" });
-  let explicitGhostLines = undefined;
-  const baseGetConf = mockVscode.workspace.getConfiguration;
-  mockVscode.workspace.getConfiguration = (section) => {
-    const conf = baseGetConf(section);
-    return {
-      ...conf,
-      get(key, fallback) {
-        if (key === "ghostTextLines" && explicitGhostLines !== undefined) return explicitGhostLines;
-        return conf.get(key, fallback);
-      },
-      inspect(key) {
-        if (key === "ghostTextLines") {
-          return {
-            defaultValue: 6,
-            globalValue: explicitGhostLines,
-            workspaceValue: undefined,
-            workspaceFolderValue: undefined,
-          };
-        }
-        return { defaultValue: undefined, globalValue: undefined };
-      },
-    };
-  };
 
   const ghostCtrl = new GhostTextController(mockVscode, () => wsRoot);
   try {
@@ -2142,7 +2079,7 @@ test("ghost text aligns strictly with LLM teaching walkthrough blocks (L1-2, L4-
       lineAt: (i) => ({ text: lines[i] }),
     });
 
-    // Default config: L1 -> L1-2; L13 -> full 8-line L13-20 block.
+    // Default inline mode: L1 -> L1-2; L13 -> full 8-line L13-20 block.
     const itemsL1 = ghostCtrl.provideInlineCompletionItems(
       makeDoc([""]),
       new mockVscode.Position(0, 0),
@@ -2157,19 +2094,15 @@ test("ghost text aligns strictly with LLM teaching walkthrough blocks (L1-2, L4-
     assert.equal(itemsL13.length, 1);
     assert.equal(itemsL13[0].insertText, translateLines.slice(12, 20).join("\n"));
 
-    // Explicit user override ghostTextLines = 3 -> caps L13-20 to 3 lines while still stopping L1-2 at 2 lines.
-    explicitGhostLines = 3;
-    const cappedL1 = ghostCtrl.provideInlineCompletionItems(
-      makeDoc([""]),
-      new mockVscode.Position(0, 0),
-    );
-    assert.equal(cappedL1[0].insertText, translateLines.slice(0, 2).join("\n"));
+    // Explicit maxBlockLines cap on computeGhostSuggestion caps L13-20 to 3 lines while still stopping L1-2 at 2 lines.
+    const cappedL1 = computeGhostSuggestion([""], 0, 0, expectedPrefix, 6, { teachingBlocks: blocks, maxBlockLines: 3 });
+    assert.equal(cappedL1.text, translateLines.slice(0, 2).join("\n"));
+    const cappedL13 = computeGhostSuggestion(docAtL13, 12, 0, expectedPrefix, 6, { teachingBlocks: blocks, maxBlockLines: 3 });
+    assert.equal(cappedL13.text, translateLines.slice(12, 15).join("\n"));
 
-    const cappedL13 = ghostCtrl.provideInlineCompletionItems(
-      makeDoc(docAtL13),
-      new mockVscode.Position(12, 0),
-    );
-    assert.equal(cappedL13[0].insertText, translateLines.slice(12, 15).join("\n"));
+    // Toggling mode to "off" suppresses inline suggestions cleanly.
+    ghostCtrl.setMode("off");
+    assert.deepEqual(ghostCtrl.provideInlineCompletionItems(makeDoc([""]), new mockVscode.Position(0, 0)), []);
   } finally {
     ghostCtrl.dispose();
   }

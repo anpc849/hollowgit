@@ -579,7 +579,8 @@ class GhostTextController {
   constructor(vscode, getWorkspaceRoot) {
     this.vscode = vscode;
     this.getWorkspaceRoot = getWorkspaceRoot;
-    this.activeTarget = null; // { relPath, taskId, expectedPrefix, status }
+    this.mode = "inline"; // "inline" | "off" (toggled via CodeLens/StatusBar command)
+    this.activeTarget = null; // { relPath, taskId, expectedPrefix, status, blocks }
     this.targetsByPath = new Map();
     this.lastInlineKey = null;
     this._lastTriggerKey = null;
@@ -678,42 +679,17 @@ class GhostTextController {
   }
 
   getMode() {
-    const cfg = this.vscode.workspace.getConfiguration("hollowgit");
-    return cfg.get("ghostTextMode", "inline");
+    return this.mode;
   }
 
-  getMaxLines() {
-    const cfg = this.vscode.workspace.getConfiguration("hollowgit");
-    return cfg.get("ghostTextLines", 6);
-  }
-
-  getMaxLinesInfo() {
-    const cfg = this.vscode.workspace.getConfiguration("hollowgit");
-    const maxLines = cfg.get("ghostTextLines", 6);
-    let isExplicit = false;
-    if (cfg && typeof cfg.inspect === "function") {
-      const info = cfg.inspect("ghostTextLines");
-      if (info && (
-        info.globalValue !== undefined
-        || info.workspaceValue !== undefined
-        || info.workspaceFolderValue !== undefined
-      )) {
-        isExplicit = true;
-      }
-    }
-    return { maxLines, isExplicit };
-  }
-
-  getTabBehavior() {
-    const cfg = this.vscode.workspace.getConfiguration("hollowgit");
-    const val = cfg.get("ghostTabBehavior", "word");
-    return ["word", "indent", "line", "block"].includes(val) ? val : "word";
+  setMode(mode) {
+    this.mode = mode === "off" ? "off" : "inline";
+    return this.mode;
   }
 
   isCustomTabActiveForEditor(editor) {
     if (!editor || !editor.document) return false;
     if (this.getMode() !== "inline") return false;
-    if (this.getTabBehavior() === "block") return false;
     const target = this._targetForDocument(editor.document);
     return Boolean(target && target.status !== "passed");
   }
@@ -740,7 +716,7 @@ class GhostTextController {
       pos.line,
       pos.character,
       target.expectedPrefix,
-      this.getTabBehavior(),
+      "word",
     );
 
     if (plan.action === "insertIndent" && plan.text && typeof ed.edit === "function") {
@@ -856,16 +832,15 @@ class GhostTextController {
     if (this.getMode() !== "inline") return [];
     const target = this._targetForDocument(document);
     if (!target || target.status === "passed") return [];
-    const { maxLines, isExplicit } = this.getMaxLinesInfo();
     const suggestion = computeGhostSuggestion(
       this._docLines(document),
       position.line,
       position.character,
       target.expectedPrefix,
-      maxLines,
+      6,
       {
         teachingBlocks: target.blocks,
-        maxBlockLines: isExplicit ? maxLines : 20,
+        maxBlockLines: 20,
       },
     );
     if (!suggestion || suggestion.kind !== "inline" || !suggestion.text) {

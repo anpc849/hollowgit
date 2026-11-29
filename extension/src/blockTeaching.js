@@ -406,16 +406,6 @@ class BlockTeachingController {
       },
       rangeBehavior: closedClosed,
     });
-
-    this.commentController = null;
-    this.activeThread = null;
-    this._threadKey = "";
-  }
-
-  getMode() {
-    const conf = this.vscode.workspace.getConfiguration("hollowgit");
-    const mode = conf.get("blockTeachingMode", "compact");
-    return ["compact", "card", "off"].includes(mode) ? mode : "compact";
   }
 
   setTaskTarget(detail, { editor = null, pulse = false, preserveState = false } = {}) {
@@ -437,7 +427,6 @@ class BlockTeachingController {
     }
 
     if (!detail) {
-      this._disposeThread();
       this._clearEditorDecorations(editor || (this.vscode.window && this.vscode.window.activeTextEditor));
       return;
     }
@@ -573,79 +562,10 @@ class BlockTeachingController {
     editor.setDecorations(this.pillDecoration, []);
   }
 
-  _ensureCommentController() {
-    if (this.commentController) return this.commentController;
-    if (this.vscode.comments && typeof this.vscode.comments.createCommentController === "function") {
-      this.commentController = this.vscode.comments.createCommentController(
-        "hollowgit.blockTeaching",
-        "HollowGit Teaching Note",
-      );
-    }
-    return this.commentController;
-  }
-
-  _disposeThread() {
-    if (this.activeThread) {
-      try {
-        this.activeThread.dispose();
-      } catch {
-        // Ignore dispose errors on already-closed editors.
-      }
-      this.activeThread = null;
-      this._threadKey = "";
-    }
-  }
-
-  _syncInlineCard(editor, block, startLine0) {
-    const mode = this.getMode();
-    if (mode !== "card" || !editor || !editor.document || !block) {
-      this._disposeThread();
-      return;
-    }
-    const ctrl = this._ensureCommentController();
-    if (!ctrl || typeof ctrl.createCommentThread !== "function") return;
-
-    const taskId = this.activeDetail && this.activeDetail.task ? this.activeDetail.task.id : "";
-    const taskOrder = this.activeDetail && this.activeDetail.task ? this.activeDetail.task.order : "";
-    const key = `${editor.document.uri.fsPath}:${taskId}:${block.index}:${startLine0}`;
-    if (this._threadKey === key && this.activeThread) return;
-
-    this._disposeThread();
-    const mdText = buildBlockMarkdown(block, taskOrder);
-    const body = typeof this.vscode.MarkdownString === "function"
-      ? new this.vscode.MarkdownString(mdText)
-      : mdText;
-    const range = new this.vscode.Range(
-      new this.vscode.Position(startLine0, 0),
-      new this.vscode.Position(startLine0, 0),
-    );
-    const label = block.total > 1
-      ? `HollowGit · Block ${block.index + 1}/${block.total} (L${block.startLine}–${block.endLine})`
-      : `HollowGit · Task #${taskOrder} (L${block.startLine}–${block.endLine})`;
-
-    const commentMode = this.vscode.CommentMode ? this.vscode.CommentMode.Preview : 1;
-    const thread = ctrl.createCommentThread(editor.document.uri, range, [
-      {
-        body,
-        mode: commentMode,
-        author: { name: "HollowGit Guide" },
-      },
-    ]);
-    thread.label = label;
-    thread.canReply = false;
-    thread.collapsibleState = this.vscode.CommentThreadCollapsibleState
-      ? this.vscode.CommentThreadCollapsibleState.Expanded
-      : 1;
-    this.activeThread = thread;
-    this._threadKey = key;
-  }
-
   refresh(editor) {
     if (!editor || typeof editor.setDecorations !== "function") return null;
-    const mode = this.getMode();
-    if (mode === "off" || !this._isTargetEditor(editor) || !this.blocks.length) {
+    if (!this._isTargetEditor(editor) || !this.blocks.length) {
       this._clearEditorDecorations(editor);
-      this._disposeThread();
       return null;
     }
 
@@ -659,7 +579,6 @@ class BlockTeachingController {
     const resolved = resolveActiveBlock(this.blocks, cursorLine0 + 1, doc.lineCount, this._pinnedBlockIndex);
     if (!resolved) {
       this._clearEditorDecorations(editor);
-      this._disposeThread();
       return null;
     }
 
@@ -936,8 +855,6 @@ class BlockTeachingController {
       editor.setDecorations(this.pillDecoration, []);
     }
 
-    // Layer 2 optional Expanded Inline Teaching Card (vscode.comments).
-    this._syncInlineCard(editor, block, visibleStartLine0);
     return resolved;
   }
 
@@ -955,18 +872,12 @@ class BlockTeachingController {
     this._mismatchCacheKey = "";
     this._mismatchCacheVal = [];
     this._lastTypoSig = "";
-    this._disposeThread();
     this._clearEditorDecorations(editor || (this.vscode.window && this.vscode.window.activeTextEditor));
   }
 
   dispose() {
     this._clearStateTimer();
     this._clearTypoAnimTimer();
-    this._disposeThread();
-    if (this.commentController && typeof this.commentController.dispose === "function") {
-      this.commentController.dispose();
-      this.commentController = null;
-    }
     for (const palette of Object.values(this.palettes)) {
       palette.single.dispose();
       palette.top.dispose();

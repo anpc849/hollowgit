@@ -166,21 +166,11 @@
           "scope": "application",
           "enum": [
             "vscode-lm",
-            "ollama",
-            "lmstudio",
-            "openrouter",
-            "openai",
-            "gemini",
             "custom"
           ],
           "enumDescriptions": [
             "VS Code Built-in AI (GitHub Copilot / vscode.lm — default, no API key required)",
-            "Ollama (Local, Free — http://127.0.0.1:11434/v1, no API key required)",
-            "LM Studio (Local, Free — http://127.0.0.1:1234/v1, no API key required)",
-            "OpenRouter (BYOK)",
-            "OpenAI (BYOK)",
-            "Google Gemini OpenAI-compatible (BYOK)",
-            "Custom OpenAI-compatible endpoint"
+            "Custom OpenAI-Compatible endpoint (works with OpenAI, OpenRouter, Ollama, LM Studio, etc.)"
           ],
           "default": "vscode-lm",
           "description": "Required LLM provider for HollowGit architecture and task teaching walkthroughs."
@@ -195,7 +185,7 @@
           "type": "string",
           "scope": "application",
           "default": "",
-          "description": "Optional OpenAI-compatible base URL override (e.g. http://127.0.0.1:11434/v1 for Ollama)."
+          "description": "OpenAI-compatible API base URL for the Custom provider (e.g. https://api.openai.com/v1 or http://127.0.0.1:11434/v1)."
         },
         "hollowgit.pythonPath": {
           "type": "string",
@@ -247,65 +237,6 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically open the isolated repo terminal (.hollowgit/venv activated) when a HollowGit repo session opens."
-        },
-        "hollowgit.autoOpenNextTask": {
-          "type": "boolean",
-          "default": true,
-          "description": "Automatically open the next task's file in the editor when you pass a task."
-        },
-        "hollowgit.showTaskNotifications": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show bottom-right VS Code notifications when tasks pass or milestones complete."
-        },
-        "hollowgit.ghostTextMode": {
-          "type": "string",
-          "enum": [
-            "inline",
-            "overlay",
-            "off"
-          ],
-          "default": "inline",
-          "description": "Show target code inline inside the editor: 'inline' (Copilot-style multi-line ghost text + typo hint), 'overlay' (single-line ghost decoration without Tab accept), or 'off'."
-        },
-        "hollowgit.ghostTextLines": {
-          "type": "number",
-          "default": 6,
-          "minimum": 1,
-          "maximum": 20,
-          "description": "Maximum number of lines shown in multi-line inline ghost text preview (when LLM walkthrough blocks are available, ghost text automatically aligns to the active teaching block; explicitly setting this value caps preview length)."
-        },
-        "hollowgit.ghostTabBehavior": {
-          "type": "string",
-          "enum": [
-            "word",
-            "indent",
-            "line",
-            "block"
-          ],
-          "enumDescriptions": [
-            "Word (default — Tab aligns indentation at line start, then completes one word at a time)",
-            "Indent Only (Tab only indents and never auto-fills ghost code; visual guide only)",
-            "Line (Tab aligns indentation at line start, then completes the current line only)",
-            "Block (Classic Copilot-style Tab accepts the entire multi-line ghost preview)"
-          ],
-          "default": "word",
-          "description": "Control what pressing Tab does while HollowGit multi-line ghost code is visible."
-        },
-        "hollowgit.blockTeachingMode": {
-          "type": "string",
-          "enum": [
-            "compact",
-            "card",
-            "off"
-          ],
-          "enumDescriptions": [
-            "Compact (rounded block wrapper + inline header pill + rich hover Markdown)",
-            "Expanded Card (rounded wrapper + inline teaching card inserted right above the block)",
-            "Off (disable editor block wrapper and inline teaching notes)"
-          ],
-          "default": "compact",
-          "description": "Display a rounded active-block wrapper and LLM teaching notes directly inside the code editor."
         }
       }
     }
