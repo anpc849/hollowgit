@@ -1086,26 +1086,28 @@ class FullClientServerTests(unittest.TestCase):
         self.assertTrue(bridge_out["ok"])
         self.assertEqual(bridge_out["roadmap"]["progress"]["total"], 7)
 
-    def test_pocketflow_multi_slice_over_http(self):
-        pf_repo = os.path.join(os.getcwd(), "repo_reference", "PocketFlow-Tutorial-Codebase-Knowledge")
-        if not os.path.isdir(pf_repo):
-            self.skipTest("PocketFlow reference repo not present")
-        ws = os.path.join(self.tmp.name, "learner-pf")
-        storage = os.path.join(self.tmp.name, "storage-pf")
-        roadmap = init_session(pf_repo, ws, self.server_url, storage_dir=storage)
-        # nodes.py is split into multiple slices, all hydrated & verified over real HTTP!
+    def test_multi_slice_over_http(self):
+        repo = os.path.join(self.tmp.name, "source-multi-slice")
+        os.makedirs(repo)
+        # Generate enough top-level symbols to exceed the planner's whole-file threshold.
+        with open(os.path.join(repo, "nodes.py"), "w", encoding="utf-8", newline="\n") as handle:
+            for index in range(160):
+                handle.write(f"def node_{index}(value):\n    return value + {index}\n\n")
+        subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+        git = [
+            "git", "-C", repo, "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false",
+            "-c", "user.name=Test", "-c", "user.email=fixture@example.invalid",
+        ]
+        subprocess.run([*git, "add", "--", "nodes.py"], check=True)
+        subprocess.run([*git, "commit", "-qm", "Add multi-slice fixture"], check=True)
+
+        ws = os.path.join(self.tmp.name, "learner-multi-slice")
+        storage = os.path.join(self.tmp.name, "storage-multi-slice")
+        roadmap = init_session(repo, ws, self.server_url, storage_dir=storage)
         nodes_tasks = [t for t in roadmap["tasks"] if t["path"] == "nodes.py"]
         self.assertGreaterEqual(len(nodes_tasks), 4)
-        self.assertEqual(roadmap["repo"]["owner"], "The-Pocket")
-
-        # Complete all tasks before nodes.py slice 1 so slice 1 is unlocked.
-        first_slice = nodes_tasks[0]
-        second_slice = nodes_tasks[1]
-        for task in roadmap["tasks"]:
-            if task["order"] < first_slice["order"]:
-                det = get_task_detail(ws, task["id"])
-                res = save_and_check_file(ws, task["path"], content=det["expected_prefix"], task_id=task["id"])
-                self.assertTrue(res["task_passed"], f"prereq {task['path']} failed: {res}")
+        first_slice, second_slice = nodes_tasks[:2]
+        self.assertEqual(first_slice["status"], "unlocked")
 
         # 1. Pass nodes.py slice 1
         det1 = get_task_detail(ws, first_slice["id"])

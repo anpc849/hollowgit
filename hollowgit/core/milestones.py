@@ -146,6 +146,33 @@ def _venv_python_for(venv_dir: str | None) -> str | None:
     return None
 
 
+def _split_command(command: str) -> list[str]:
+    if os.name != "nt":
+        return shlex.split(command)
+    command = command.lstrip()
+    if not command:
+        return []
+
+    # Windows uses backslashes in paths and double quotes to group arguments.
+    # shlex's non-POSIX mode retains those quotes, which subprocess then escapes again.
+    from ctypes import POINTER, WinDLL, WinError, byref, c_int, c_void_p, c_wchar_p
+
+    parse = WinDLL("shell32", use_last_error=True).CommandLineToArgvW
+    parse.argtypes = (c_wchar_p, POINTER(c_int))
+    parse.restype = POINTER(c_wchar_p)
+    free = WinDLL("kernel32", use_last_error=True).LocalFree
+    free.argtypes = (c_void_p,)
+    free.restype = c_void_p
+    count = c_int()
+    args = parse(command, byref(count))
+    if not args:
+        raise WinError()
+    try:
+        return [args[i] for i in range(count.value)]
+    finally:
+        free(args)
+
+
 def _run_one(
     command: str,
     cwd: str,
@@ -153,7 +180,10 @@ def _run_one(
     workspace: str,
     venv_dir: str | None = None,
 ) -> ExecResult:
-    argv = shlex.split(command, posix=(os.name != "nt"))
+    try:
+        argv = _split_command(command)
+    except (ValueError, OSError) as error:
+        return ExecResult(False, False, "invalid_command", command=command, cwd=cwd, error=str(error))
     if not argv:
         return ExecResult(False, False, "empty_command", command=command, cwd=cwd)
     # Prefer the repo's isolated virtualenv interpreter when present; fall back to sys.executable.
