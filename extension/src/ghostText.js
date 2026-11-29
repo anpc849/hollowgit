@@ -1,5 +1,6 @@
 "use strict";
 
+const { buildCharDiffHover, computeLineCharDiff, formatCharDiffBadge } = require("./charDiff");
 const { markdownFenceFor, relativePosixIfInside } = require("./pathUtils");
 const { extractTeachingBlocks } = require("./teachingBlocks");
 
@@ -575,6 +576,50 @@ class GhostTextController {
         margin: "0 0 0 12px",
       },
     });
+
+    this.hintExtraDecoration = vscode.window.createTextEditorDecorationType({
+      after: {
+        color: "#fca5a5",
+        backgroundColor: "rgba(239, 68, 68, 0.16)",
+        border: "1px solid rgba(248, 113, 113, 0.45)",
+        fontStyle: "normal",
+        fontWeight: "600",
+        margin: "0 0 0 12px",
+        textDecoration: "none; padding: 0 6px; border-radius: 4px;",
+      },
+    });
+
+    this.hintMissingDecoration = vscode.window.createTextEditorDecorationType({
+      after: {
+        color: "#7dd3fc",
+        backgroundColor: "rgba(56, 189, 248, 0.16)",
+        border: "1px dashed rgba(56, 189, 248, 0.55)",
+        fontStyle: "normal",
+        fontWeight: "600",
+        margin: "0 0 0 12px",
+        textDecoration: "none; padding: 0 6px; border-radius: 4px;",
+      },
+    });
+
+    this.hintWrongDecoration = vscode.window.createTextEditorDecorationType({
+      after: {
+        color: "#fcd34d",
+        backgroundColor: "rgba(245, 158, 11, 0.16)",
+        border: "1px solid rgba(251, 191, 36, 0.45)",
+        fontStyle: "normal",
+        fontWeight: "600",
+        margin: "0 0 0 12px",
+        textDecoration: "none; padding: 0 6px; border-radius: 4px;",
+      },
+    });
+  }
+
+  _clearHintDecorations(editor) {
+    if (!editor || typeof editor.setDecorations !== "function") return;
+    editor.setDecorations(this.hintDecoration, []);
+    editor.setDecorations(this.hintExtraDecoration, []);
+    editor.setDecorations(this.hintMissingDecoration, []);
+    editor.setDecorations(this.hintWrongDecoration, []);
   }
 
   getMode() {
@@ -804,7 +849,7 @@ class GhostTextController {
     const target = this._targetForDocument(editor.document);
     if (mode === "off" || !target || target.status === "passed") {
       editor.setDecorations(this.overlayDecoration, []);
-      editor.setDecorations(this.hintDecoration, []);
+      this._clearHintDecorations(editor);
       return;
     }
 
@@ -819,7 +864,7 @@ class GhostTextController {
 
     if (!suggestion || suggestion.kind === "done") {
       editor.setDecorations(this.overlayDecoration, []);
-      editor.setDecorations(this.hintDecoration, []);
+      this._clearHintDecorations(editor);
       return;
     }
 
@@ -833,7 +878,7 @@ class GhostTextController {
       editor.setDecorations(this.overlayDecoration, singleLine
         ? [{ range, renderOptions: { after: { contentText: singleLine } } }]
         : []);
-      editor.setDecorations(this.hintDecoration, []);
+      this._clearHintDecorations(editor);
       return;
     }
 
@@ -849,33 +894,46 @@ class GhostTextController {
         editor.setDecorations(this.overlayDecoration, firstLine
           ? [{ range, renderOptions: { after: { contentText: firstLine } } }]
           : []);
-        editor.setDecorations(this.hintDecoration, []);
+        this._clearHintDecorations(editor);
         return;
       }
       editor.setDecorations(this.overlayDecoration, []);
-      editor.setDecorations(this.hintDecoration, []);
+      this._clearHintDecorations(editor);
       return;
     }
 
-    // Use hintDecoration when the learner's current line diverges from target.
+    // Use color-coded typo badge when the learner's current line diverges from target.
     editor.setDecorations(this.overlayDecoration, []);
+    this._clearHintDecorations(editor);
     if (suggestion.kind === "hint" && suggestion.targetLine) {
-      const compact = formatCompactHint(currentLineText, suggestion.targetLine, suggestion.targetLineNumber, 48);
+      const diff = computeLineCharDiff(currentLineText, suggestion.targetLine, {
+        isActiveLine: true,
+        cursorCol: pos.character,
+      });
+      const badge = formatCharDiffBadge(diff, suggestion.targetLineNumber, 48);
+      const compact = badge || formatCompactHint(currentLineText, suggestion.targetLine, suggestion.targetLineNumber, 48);
       const lineRange = new this.vscode.Range(new this.vscode.Position(pos.line, 0), endPos);
-      const fence = markdownFenceFor(suggestion.targetLine);
-      const hoverRaw = `**HollowGit Target (Line ${suggestion.targetLineNumber})**\n\n${fence}\n${suggestion.targetLine}\n${fence}`;
+      const hoverRaw = badge
+        ? buildCharDiffHover(diff, pos.line + 1, suggestion.targetLineNumber, suggestion.targetLine)
+        : `**HollowGit Target (Line ${suggestion.targetLineNumber})**\n\n${markdownFenceFor(suggestion.targetLine)}\n${suggestion.targetLine}\n${markdownFenceFor(suggestion.targetLine)}`;
       const hoverMessage = this.vscode.MarkdownString
         ? new this.vscode.MarkdownString(hoverRaw)
         : hoverRaw;
-      editor.setDecorations(this.hintDecoration, [{
+
+      let targetDec = this.hintDecoration;
+      if (badge) {
+        if (diff.primaryKind === "extra") targetDec = this.hintExtraDecoration;
+        else if (diff.primaryKind === "missing") targetDec = this.hintMissingDecoration;
+        else if (diff.primaryKind === "wrong") targetDec = this.hintWrongDecoration;
+      }
+
+      editor.setDecorations(targetDec, [{
         range: lineRange,
         hoverMessage,
         renderOptions: {
           after: { contentText: compact },
         },
       }]);
-    } else {
-      editor.setDecorations(this.hintDecoration, []);
     }
   }
 
@@ -886,6 +944,9 @@ class GhostTextController {
     }
     this.overlayDecoration.dispose();
     this.hintDecoration.dispose();
+    this.hintExtraDecoration.dispose();
+    this.hintMissingDecoration.dispose();
+    this.hintWrongDecoration.dispose();
   }
 }
 

@@ -149,6 +149,12 @@ class HollowGitDiagnostics {
     this.collection.set(uri, diagList);
   }
 
+  clearForUri(uri) {
+    if (uri && this.collection && typeof this.collection.delete === "function") {
+      this.collection.delete(uri);
+    }
+  }
+
   clear() {
     this.collection.clear();
   }

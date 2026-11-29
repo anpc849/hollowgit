@@ -2047,6 +2047,7 @@ function activate(context) {
     vscode.workspace.onDidChangeTextDocument((ev) => {
       const active = vscode.window.activeTextEditor;
       if (active && active.document === ev.document) {
+        ctrl.diagnostics.clearForUri(ev.document.uri);
         ctrl.ghostController.refreshDecorations(active);
         ctrl.ghostController.scheduleInlineTrigger(active, 60, { onlyIfEmptyLine: true });
         ctrl.blockTeachingController.clearErrorOnEdit(active);

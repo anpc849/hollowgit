@@ -14,7 +14,13 @@ const {
   formatCompactHint,
   GhostTextController,
 } = require("../src/ghostText");
-const { extractTeachingBlocks, resolveActiveBlock, formatInlinePill } = require("../src/blockTeaching");
+const {
+  BlockTeachingController,
+  extractTeachingBlocks,
+  resolveActiveBlock,
+  formatInlinePill,
+} = require("../src/blockTeaching");
+const { computeLineCharDiff, formatCharDiffBadge } = require("../src/charDiff");
 const { parseErrorLine } = require("../src/editorUX");
 const {
   deriveProjectFolderName,
@@ -1511,8 +1517,8 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       assert.equal(saveErrLines.length, 1);
       assert.equal(saveErrLines[0].range.start.line, 1);
 
-      // Live typo detection: typing a single typo on line 2 (`def regiser(p, fn):`) while cursor
-      // is on line 3 highlights ONLY line 2 in red (with inline hint) and keeps block wrapper blue!
+      // Live typo detection: typing a single missing-char typo on line 2 (`def regiser(p, fn):`) while cursor
+      // is on line 3 marks ONLY line 2 with subtle rail + cyan `+t` missing pill + cyan badge (keeping block wrapper blue!).
       editor.document = makeMockDocument(targetFile, [
         "ROUTES = {}",
         "def regiser(p, fn):",
@@ -1527,14 +1533,19 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       bt.clearErrorOnEdit(editor);
       assert.notEqual(bt.visualState, "error");
       assert.equal(decorationsByType.get(bt.palettes.error.top).length, 0);
-      const liveErrLines = decorationsByType.get(bt.errorLineDecoration);
-      assert.equal(liveErrLines.length, 1);
-      assert.equal(liveErrLines[0].range.start.line, 1);
-      const liveErrHints = decorationsByType.get(bt.errorLineHintDecoration);
-      assert.equal(liveErrHints.length, 1);
-      assert.equal(liveErrHints[0].range.start.line, 1);
+      assert.equal(decorationsByType.get(bt.errorLineDecoration).length, 0);
+      const liveRailLines = decorationsByType.get(bt.typoLineRailDecoration);
+      assert.equal(liveRailLines.length, 1);
+      assert.equal(liveRailLines[0].range.start.line, 1);
+      const liveMissingChars = decorationsByType.get(bt.charMissingFlash);
+      assert.equal(liveMissingChars.length, 1);
+      assert.equal(liveMissingChars[0].range.start.line, 1);
+      assert.equal(liveMissingChars[0].renderOptions.before.contentText, "+t");
+      const liveMissingHints = decorationsByType.get(bt.hintMissingDecoration);
+      assert.equal(liveMissingHints.length, 1);
+      assert.equal(liveMissingHints[0].range.start.line, 1);
 
-      // Fixing the typo clears per-line red highlight immediately!
+      // Fixing the typo clears per-character & rail typo highlights immediately!
       editor.document = makeMockDocument(targetFile, [
         "ROUTES = {}",
         "def register(p, fn):",
@@ -1547,7 +1558,10 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
       ]);
       bt.clearErrorOnEdit(editor);
       assert.equal(decorationsByType.get(bt.errorLineDecoration).length, 0);
-      assert.equal(decorationsByType.get(bt.errorLineHintDecoration).length, 0);
+      assert.equal(decorationsByType.get(bt.typoLineRailDecoration).length, 0);
+      assert.equal(decorationsByType.get(bt.charMissingFlash).length, 0);
+      assert.equal(decorationsByType.get(bt.charMissingSteady).length, 0);
+      assert.equal(decorationsByType.get(bt.hintMissingDecoration).length, 0);
 
       // Sidebar -> Editor sync: jumpToBlock moves selection, reveals range, and pulses wrapper
       await ctrl.jumpToBlock({ taskId: "t_1", startLine: 1, blockIndex: 0 });
@@ -2158,5 +2172,174 @@ test("ghost text aligns strictly with LLM teaching walkthrough blocks (L1-2, L4-
     assert.equal(cappedL13[0].insertText, translateLines.slice(12, 15).join("\n"));
   } finally {
     ghostCtrl.dispose();
+  }
+});
+
+test("character-level typo diff & distinct Extra / Missing / Wrong decorations with flash-to-steady animations", async () => {
+  const target = "language_options = LANGUAGES.items()";
+
+  // 1. Extra character on active line (`itemss` vs `items()`): rightmost duplicate `s` flagged as extra.
+  const dExtra = computeLineCharDiff("language_options = LANGUAGES.itemss", target, { isActiveLine: true });
+  assert.equal(dExtra.primaryKind, "extra");
+  assert.equal(dExtra.tooDivergent, false);
+  assert.equal(dExtra.ops.length, 1);
+  assert.deepEqual(dExtra.ops[0], { type: "extra", startCol: 34, endCol: 35, typed: "s", expected: "" });
+  assert.match(formatCharDiffBadge(dExtra, 4), /Extra "s"/);
+
+  // 2. Missing character on active line (`item(` vs `items()`): zero-width gap right before `(`.
+  const dMissing = computeLineCharDiff("language_options = LANGUAGES.item(", target, { isActiveLine: true });
+  assert.equal(dMissing.primaryKind, "missing");
+  assert.equal(dMissing.ops.length, 1);
+  assert.deepEqual(dMissing.ops[0], { type: "missing", startCol: 33, endCol: 33, typed: "", expected: "s" });
+  assert.match(formatCharDiffBadge(dMissing, 4), /Missing "s"/);
+
+  // 3. Wrong character on active line (`itams` vs `items()`, and `itemz` vs `items()`).
+  const dWrongMid = computeLineCharDiff("language_options = LANGUAGES.itams", target, { isActiveLine: true });
+  assert.equal(dWrongMid.primaryKind, "wrong");
+  assert.deepEqual(dWrongMid.ops[0], { type: "wrong", startCol: 31, endCol: 32, typed: "a", expected: "e" });
+  assert.match(formatCharDiffBadge(dWrongMid, 4), /"a" → "e"/);
+
+  const dWrongEnd = computeLineCharDiff("language_options = LANGUAGES.itemz", target, { isActiveLine: true });
+  assert.equal(dWrongEnd.primaryKind, "wrong");
+  assert.deepEqual(dWrongEnd.ops[0], { type: "wrong", startCol: 33, endCol: 34, typed: "z", expected: "s" });
+
+  // 4. Transposition (`itmes` vs `items()`) cleanly coalesced into a single wrong span `"me" -> "em"`.
+  const dSwap = computeLineCharDiff("language_options = LANGUAGES.itmes", target, { isActiveLine: true });
+  assert.equal(dSwap.primaryKind, "wrong");
+  assert.equal(dSwap.ops.length, 1);
+  assert.deepEqual(dSwap.ops[0], { type: "wrong", startCol: 31, endCol: 33, typed: "me", expected: "em" });
+
+  // 5. Auto-closed trailing delimiter does not cause false extra flags while typing inside quotes.
+  const dAutoClose = computeLineCharDiff('print("Helo")', 'print("Hello World")', {
+    isActiveLine: true,
+    cursorCol: 11,
+  });
+  assert.equal(dAutoClose.primaryKind, "missing");
+  assert.equal(dAutoClose.ops.length, 1);
+  assert.equal(dAutoClose.ops[0].expected, "l");
+
+  // 6. Visible space glyph for missing/extra spaces.
+  const dSpace = computeLineCharDiff("from googletrans importTranslator", "from googletrans import Translator", {
+    isActiveLine: true,
+  });
+  assert.equal(dSpace.primaryKind, "missing");
+  assert.match(formatCharDiffBadge(dSpace, 1), /Missing "␣"/);
+
+  // 7. Completely unrelated line sets tooDivergent = true so UI uses clean line fallback.
+  const dDiv = computeLineCharDiff("totally_different_statement = 999", target, { isActiveLine: false });
+  assert.equal(dDiv.tooDivergent, true);
+
+  // 8. End-to-end decoration routing on GhostTextController & BlockTeachingController
+  //    (distinct Extra/Missing/Wrong buckets + 280ms flash-to-steady transition + no full-line red wash).
+  const wsRoot = path.join(os.tmpdir(), "hollowgit-typo-anim-ws");
+  const mockVscode = makeMockVscode({ ghostTextMode: "inline" });
+  const decMap = new Map();
+  const makeEditor = (lines, cursorLine0, cursorCol, version = 1) => {
+    const pos = new mockVscode.Position(cursorLine0, cursorCol);
+    return {
+      document: {
+        uri: { fsPath: path.join(wsRoot, "translate.py") },
+        version,
+        lineCount: lines.length,
+        lineAt: (i) => ({ text: lines[i] }),
+      },
+      selection: { active: pos, anchor: pos },
+      setDecorations(decType, ranges) {
+        decMap.set(decType, ranges);
+      },
+    };
+  };
+
+  const fullPrefix = [
+    "from googletrans import Translator, LANGUAGES",
+    "translator = Translator()",
+    "",
+    target,
+  ].join("\n") + "\n";
+
+  const detail = {
+    status: "unlocked",
+    expected_prefix: fullPrefix,
+    task: {
+      id: "task_typo_ux",
+      order: 2,
+      title: "Translate script",
+      target: { files: [{ path: "translate.py", source_ref: { start_line: 1, end_line: 4 } }] },
+      teaching: {
+        goal: "Test typo feedback.",
+        walkthrough: [
+          { path: "translate.py", start_line: 1, end_line: 2, title: "Init", text: "Init." },
+          { path: "translate.py", start_line: 4, end_line: 4, title: "Options", text: "Options." },
+        ],
+      },
+    },
+  };
+
+  const ghostCtrl = new GhostTextController(mockVscode, () => wsRoot);
+  const blockCtrl = new BlockTeachingController(mockVscode, () => wsRoot);
+  try {
+    ghostCtrl.setTaskTarget(detail);
+    blockCtrl.setTaskTarget(detail);
+
+    // Extra char on active line 4: crimson strikethrough flash + crimson badge, NO whole-line red background!
+    const edExtra = makeEditor([
+      "from googletrans import Translator, LANGUAGES",
+      "translator = Translator()",
+      "",
+      "language_options = LANGUAGES.itemss",
+    ], 3, 35, 1);
+    mockVscode.window.activeTextEditor = edExtra;
+    ghostCtrl.refreshDecorations(edExtra);
+    blockCtrl.refresh(edExtra);
+
+    assert.equal((decMap.get(ghostCtrl.hintExtraDecoration) || []).length, 1);
+    assert.equal((decMap.get(ghostCtrl.hintMissingDecoration) || []).length, 0);
+    assert.equal((decMap.get(ghostCtrl.hintWrongDecoration) || []).length, 0);
+    assert.equal((decMap.get(blockCtrl.errorLineDecoration) || []).length, 0);
+    assert.equal((decMap.get(blockCtrl.typoLineRailDecoration) || []).length, 1);
+    assert.equal((decMap.get(blockCtrl.charExtraFlash) || []).length, 1);
+    assert.equal((decMap.get(blockCtrl.charExtraSteady) || []).length, 0);
+    assert.equal(decMap.get(blockCtrl.charExtraFlash)[0].range.start.character, 34);
+    assert.equal(decMap.get(blockCtrl.charExtraFlash)[0].range.end.character, 35);
+
+    // Wait 320ms -> entrance flash settles smoothly into steady crimson strikethrough.
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal((decMap.get(blockCtrl.charExtraFlash) || []).length, 0);
+    assert.equal((decMap.get(blockCtrl.charExtraSteady) || []).length, 1);
+
+    // Switch to Missing char (`item(`) -> triggers cyan gap pill flash (`+s`) + cyan badge!
+    const edMissing = makeEditor([
+      "from googletrans import Translator, LANGUAGES",
+      "translator = Translator()",
+      "",
+      "language_options = LANGUAGES.item(",
+    ], 3, 34, 2);
+    mockVscode.window.activeTextEditor = edMissing;
+    ghostCtrl.refreshDecorations(edMissing);
+    blockCtrl.refresh(edMissing);
+
+    assert.equal((decMap.get(ghostCtrl.hintMissingDecoration) || []).length, 1);
+    assert.equal((decMap.get(blockCtrl.charMissingFlash) || []).length, 1);
+    assert.equal(decMap.get(blockCtrl.charMissingFlash)[0].renderOptions.before.contentText, "+s");
+    assert.equal(decMap.get(blockCtrl.charMissingFlash)[0].range.start.character, 33);
+
+    // Switch to Wrong char (`itams`) -> triggers amber underline flash + amber badge!
+    const edWrong = makeEditor([
+      "from googletrans import Translator, LANGUAGES",
+      "translator = Translator()",
+      "",
+      "language_options = LANGUAGES.itams",
+    ], 3, 34, 3);
+    mockVscode.window.activeTextEditor = edWrong;
+    ghostCtrl.refreshDecorations(edWrong);
+    blockCtrl.refresh(edWrong);
+
+    assert.equal((decMap.get(ghostCtrl.hintWrongDecoration) || []).length, 1);
+    assert.equal((decMap.get(blockCtrl.charWrongFlash) || []).length, 1);
+    assert.equal(decMap.get(blockCtrl.charWrongFlash)[0].range.start.character, 31);
+    assert.equal(decMap.get(blockCtrl.charWrongFlash)[0].range.end.character, 32);
+  } finally {
+    ghostCtrl.dispose();
+    blockCtrl.dispose();
   }
 });

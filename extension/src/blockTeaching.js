@@ -1,6 +1,12 @@
 "use strict";
 
 const path = require("path");
+const {
+  buildCharDiffHover,
+  computeLineCharDiff,
+  formatCharDiffBadge,
+  formatVisibleChar,
+} = require("./charDiff");
 const { parseErrorLine } = require("./editorUX");
 const { findLineMismatches, formatCompactHint } = require("./ghostText");
 const { markdownFenceFor, pathsEqual } = require("./pathUtils");
@@ -172,6 +178,9 @@ class BlockTeachingController {
     this._pinnedCursorLine0 = null;
     this._mismatchCacheKey = "";
     this._mismatchCacheVal = [];
+    this._typoAnimTimer = null;
+    this._typoFlashActive = false;
+    this._lastTypoSig = "";
 
     this.palettes = {
       active: makeBorderPalette(vscode, {
@@ -197,16 +206,88 @@ class BlockTeachingController {
       : { opts, dispose() {} });
 
     const fitBox = "box-sizing: border-box; max-width: calc(100% - 14px);";
+    const closedClosed = vscode.DecorationRangeBehavior ? vscode.DecorationRangeBehavior.ClosedClosed : 1;
+    const rulerRight = vscode.OverviewRulerLane ? vscode.OverviewRulerLane.Right : 4;
 
     this.errorLineDecoration = createDec({
       isWholeLine: true,
-      backgroundColor: "rgba(239, 68, 68, 0.16)",
+      backgroundColor: "rgba(239, 68, 68, 0.14)",
       borderWidth: "0 0 0 3px",
       borderStyle: "solid",
-      borderColor: "rgba(239, 68, 68, 0.92)",
+      borderColor: "rgba(239, 68, 68, 0.90)",
       borderRadius: `2px; ${fitBox}`,
       overviewRulerColor: "rgba(239, 68, 68, 0.9)",
-      overviewRulerLane: vscode.OverviewRulerLane ? vscode.OverviewRulerLane.Right : 4,
+      overviewRulerLane: rulerRight,
+    });
+
+    // Subtle gutter/left-rail accent for lines with character-level typo highlights
+    // (keeps correctly typed characters clean instead of washing the whole line in red).
+    this.typoLineRailDecoration = createDec({
+      isWholeLine: true,
+      borderWidth: "0 0 0 3px",
+      borderStyle: "solid",
+      borderColor: "rgba(245, 158, 11, 0.72)",
+      overviewRulerColor: "rgba(245, 158, 11, 0.85)",
+      overviewRulerLane: rulerRight,
+    });
+
+    // Distinct character-level decorations + 280ms entrance flash micro-animations:
+    // 1. EXTRA characters: crimson strikethrough + red pop flash.
+    this.charExtraFlash = createDec({
+      backgroundColor: "rgba(239, 68, 68, 0.44)",
+      border: "1px solid rgba(248, 113, 113, 0.98)",
+      borderRadius: "3px",
+      textDecoration: "line-through; text-decoration-color: #fecaca; text-decoration-thickness: 2px;",
+      rangeBehavior: closedClosed,
+    });
+    this.charExtraSteady = createDec({
+      backgroundColor: "rgba(239, 68, 68, 0.20)",
+      border: "1px solid rgba(248, 113, 113, 0.68)",
+      borderRadius: "3px",
+      textDecoration: "line-through; text-decoration-color: #f87171;",
+      rangeBehavior: closedClosed,
+    });
+
+    // 2. MISSING characters: sky-cyan dashed inline gap pill (`+s`) + cyan pulse flash.
+    this.charMissingFlash = createDec({
+      before: {
+        color: "#e0f2fe",
+        backgroundColor: "rgba(56, 189, 248, 0.42)",
+        border: "1px solid rgba(125, 211, 252, 0.98)",
+        fontWeight: "700",
+        margin: "0 2px",
+        textDecoration: "none; padding: 0 3px; border-radius: 3px;",
+      },
+      rangeBehavior: closedClosed,
+    });
+    this.charMissingSteady = createDec({
+      before: {
+        color: "#7dd3fc",
+        backgroundColor: "rgba(56, 189, 248, 0.16)",
+        border: "1px dashed rgba(56, 189, 248, 0.80)",
+        fontWeight: "600",
+        margin: "0 2px",
+        textDecoration: "none; padding: 0 3px; border-radius: 3px;",
+      },
+      rangeBehavior: closedClosed,
+    });
+
+    // 3. WRONG characters: amber-orange underline + glow flash.
+    this.charWrongFlash = createDec({
+      backgroundColor: "rgba(245, 158, 11, 0.42)",
+      borderWidth: "0 0 2px 0",
+      borderStyle: "solid",
+      borderColor: "rgba(253, 224, 71, 0.98)",
+      borderRadius: "2px",
+      rangeBehavior: closedClosed,
+    });
+    this.charWrongSteady = createDec({
+      backgroundColor: "rgba(245, 158, 11, 0.18)",
+      borderWidth: "0 0 2px 0",
+      borderStyle: "solid",
+      borderColor: "rgba(245, 158, 11, 0.92)",
+      borderRadius: "2px",
+      rangeBehavior: closedClosed,
     });
 
     this.errorLineHintDecoration = createDec({
@@ -215,7 +296,46 @@ class BlockTeachingController {
         fontStyle: "italic",
         margin: "0 0 0 14px",
       },
-      rangeBehavior: vscode.DecorationRangeBehavior ? vscode.DecorationRangeBehavior.ClosedClosed : 1,
+      rangeBehavior: closedClosed,
+    });
+
+    this.hintExtraDecoration = createDec({
+      after: {
+        color: "#fca5a5",
+        backgroundColor: "rgba(239, 68, 68, 0.16)",
+        border: "1px solid rgba(248, 113, 113, 0.45)",
+        fontStyle: "normal",
+        fontWeight: "600",
+        margin: "0 0 0 14px",
+        textDecoration: "none; padding: 0 6px; border-radius: 4px;",
+      },
+      rangeBehavior: closedClosed,
+    });
+
+    this.hintMissingDecoration = createDec({
+      after: {
+        color: "#7dd3fc",
+        backgroundColor: "rgba(56, 189, 248, 0.16)",
+        border: "1px dashed rgba(56, 189, 248, 0.55)",
+        fontStyle: "normal",
+        fontWeight: "600",
+        margin: "0 0 0 14px",
+        textDecoration: "none; padding: 0 6px; border-radius: 4px;",
+      },
+      rangeBehavior: closedClosed,
+    });
+
+    this.hintWrongDecoration = createDec({
+      after: {
+        color: "#fcd34d",
+        backgroundColor: "rgba(245, 158, 11, 0.16)",
+        border: "1px solid rgba(251, 191, 36, 0.45)",
+        fontStyle: "normal",
+        fontWeight: "600",
+        margin: "0 0 0 14px",
+        textDecoration: "none; padding: 0 6px; border-radius: 4px;",
+      },
+      rangeBehavior: closedClosed,
     });
 
     this.completedRail = createDec({
@@ -231,7 +351,7 @@ class BlockTeachingController {
         margin: "0 0 0 18px",
         fontStyle: "italic",
       },
-      rangeBehavior: vscode.DecorationRangeBehavior ? vscode.DecorationRangeBehavior.ClosedClosed : 1,
+      rangeBehavior: closedClosed,
     });
 
     this.commentController = null;
@@ -259,6 +379,8 @@ class BlockTeachingController {
       this._pinnedBlockIndex = null;
       this._pinnedCursorLine0 = null;
       this._clearStateTimer();
+      this._clearTypoAnimTimer();
+      this._lastTypoSig = "";
     }
 
     if (!detail) {
@@ -295,6 +417,14 @@ class BlockTeachingController {
       clearTimeout(this._stateTimer);
       this._stateTimer = null;
     }
+  }
+
+  _clearTypoAnimTimer() {
+    if (this._typoAnimTimer) {
+      clearTimeout(this._typoAnimTimer);
+      this._typoAnimTimer = null;
+    }
+    this._typoFlashActive = false;
   }
 
   triggerPulse(editor, state = "pulse", durationMs = 360) {
@@ -375,7 +505,17 @@ class BlockTeachingController {
       editor.setDecorations(palette.bot, []);
     }
     editor.setDecorations(this.errorLineDecoration, []);
+    editor.setDecorations(this.typoLineRailDecoration, []);
+    editor.setDecorations(this.charExtraFlash, []);
+    editor.setDecorations(this.charExtraSteady, []);
+    editor.setDecorations(this.charMissingFlash, []);
+    editor.setDecorations(this.charMissingSteady, []);
+    editor.setDecorations(this.charWrongFlash, []);
+    editor.setDecorations(this.charWrongSteady, []);
     editor.setDecorations(this.errorLineHintDecoration, []);
+    editor.setDecorations(this.hintExtraDecoration, []);
+    editor.setDecorations(this.hintMissingDecoration, []);
+    editor.setDecorations(this.hintWrongDecoration, []);
     editor.setDecorations(this.completedRail, []);
     editor.setDecorations(this.pillDecoration, []);
   }
@@ -458,6 +598,7 @@ class BlockTeachingController {
 
     const doc = editor.document;
     const cursorLine0 = editor.selection && editor.selection.active ? editor.selection.active.line : 0;
+    const cursorCol = editor.selection && editor.selection.active ? editor.selection.active.character : 0;
     if (this._pinnedBlockIndex !== null && cursorLine0 !== this._pinnedCursorLine0) {
       this._pinnedBlockIndex = null;
       this._pinnedCursorLine0 = null;
@@ -536,9 +677,10 @@ class BlockTeachingController {
     }
     editor.setDecorations(this.completedRail, completedOpts);
 
-    // Per-line red highlight ONLY on lines that actually have a typo or failed save check,
-    // keeping the surrounding teaching block wrapper calm blue!
-    const errorLinesMap = new Map(); // line0 -> { hoverText, hintText }
+    // Character-level typo feedback (Extra = crimson strikethrough, Missing = cyan gap pill,
+    // Wrong = amber underline) with distinct 280ms entrance flash animations, falling back
+    // to line-level highlight only when a line is completely divergent or failed a save check.
+    const errorLinesMap = new Map(); // line0 -> { hoverText, hintText, diff, isCharDiff }
     const taskStatus = this.activeDetail && this.activeDetail.status;
     if (this.visualState !== "pass" && taskStatus !== "passed") {
       const expectedPrefix = this.activeDetail && this.activeDetail.expected_prefix;
@@ -561,14 +703,24 @@ class BlockTeachingController {
         }
         for (const m of liveMismatches) {
           if (m.docLine0 < 0 || m.docLine0 >= doc.lineCount) continue;
-          const fence = m.targetLine ? markdownFenceFor(m.targetLine) : "```";
-          const hoverText = m.targetLine
-            ? `**HollowGit · Line ${m.docLine0 + 1} differs from target (L${m.targetLineNumber})**\n\n${fence}\n${m.targetLine}\n${fence}`
-            : `**HollowGit · Unexpected line ${m.docLine0 + 1}**`;
-          const hintText = m.targetLine
+          const isActiveLine = m.docLine0 === cursorLine0;
+          const diff = m.targetLine
+            ? computeLineCharDiff(m.typedLine, m.targetLine, {
+                isActiveLine,
+                cursorCol: isActiveLine ? cursorCol : null,
+              })
+            : null;
+          const isCharDiff = Boolean(diff && !diff.tooDivergent && diff.ops.length > 0);
+          const badge = isCharDiff ? formatCharDiffBadge(diff, m.targetLineNumber, 46) : "";
+          const hoverText = isCharDiff
+            ? buildCharDiffHover(diff, m.docLine0 + 1, m.targetLineNumber, m.targetLine)
+            : (m.targetLine
+                ? `**HollowGit · Line ${m.docLine0 + 1} differs from target (L${m.targetLineNumber})**\n\n${markdownFenceFor(m.targetLine)}\n${m.targetLine}\n${markdownFenceFor(m.targetLine)}`
+                : `**HollowGit · Unexpected line ${m.docLine0 + 1}**`);
+          const hintText = badge || (m.targetLine
             ? formatCompactHint(m.typedLine, m.targetLine, m.targetLineNumber, 46)
-            : "";
-          errorLinesMap.set(m.docLine0, { hoverText, hintText });
+            : "");
+          errorLinesMap.set(m.docLine0, { hoverText, hintText, diff, isCharDiff });
         }
       }
       for (const [ln0, msg] of this.saveErrorLines.entries()) {
@@ -580,35 +732,130 @@ class BlockTeachingController {
           errorLinesMap.set(ln0, {
             hoverText: `**HollowGit · Line ${ln0 + 1} check failed**\n\n${msg}`,
             hintText: "",
+            diff: null,
+            isCharDiff: false,
           });
         }
       }
     }
 
     const errorLineOpts = [];
+    const typoRailOpts = [];
+    const charExtraOpts = [];
+    const charMissingOpts = [];
+    const charWrongOpts = [];
     const errorHintOpts = [];
+    const hintExtraOpts = [];
+    const hintMissingOpts = [];
+    const hintWrongOpts = [];
+    const sigParts = [];
+
     const pillLine0 = visibleStartLine0 !== cursorLine0 ? visibleStartLine0 : -1;
     for (const [ln0, info] of errorLinesMap.entries()) {
       const errHover = typeof this.vscode.MarkdownString === "function"
         ? new this.vscode.MarkdownString(info.hoverText)
         : info.hoverText;
-      errorLineOpts.push({ range: mkLineRange(ln0), hoverMessage: errHover });
-      // Show a compact inline hint on non-cursor wrong lines (never collide with Ghost Text
+      const lineText = doc.lineAt(ln0).text;
+      const lineLen = lineText.length;
+
+      if (info.isCharDiff && info.diff) {
+        typoRailOpts.push({ range: mkLineRange(ln0), hoverMessage: errHover });
+        for (const op of info.diff.ops) {
+          const startCol = Math.max(0, Math.min(op.startCol, lineLen));
+          const endCol = Math.max(startCol, Math.min(op.endCol, lineLen));
+          sigParts.push(`${ln0}:${op.type}:${startCol}:${endCol}:${op.expected}`);
+          if (op.type === "extra" && endCol > startCol) {
+            charExtraOpts.push({
+              range: new this.vscode.Range(
+                new this.vscode.Position(ln0, startCol),
+                new this.vscode.Position(ln0, endCol),
+              ),
+              hoverMessage: errHover,
+            });
+          } else if (op.type === "missing" && op.expected) {
+            const label = `+${formatVisibleChar(op.expected, 10)}`;
+            const anchorPos = new this.vscode.Position(ln0, startCol);
+            charMissingOpts.push({
+              range: new this.vscode.Range(anchorPos, anchorPos),
+              hoverMessage: errHover,
+              renderOptions: {
+                before: { contentText: label },
+              },
+            });
+          } else if (op.type === "wrong" && endCol > startCol) {
+            charWrongOpts.push({
+              range: new this.vscode.Range(
+                new this.vscode.Position(ln0, startCol),
+                new this.vscode.Position(ln0, endCol),
+              ),
+              hoverMessage: errHover,
+            });
+          }
+        }
+      } else {
+        errorLineOpts.push({ range: mkLineRange(ln0), hoverMessage: errHover });
+      }
+
+      // Show a compact color-coded badge on non-cursor wrong lines (never collide with Ghost Text
       // on cursorLine0 or the block header pill on visibleStartLine0).
       if (info.hintText && ln0 !== cursorLine0 && ln0 !== pillLine0) {
-        const lineText = doc.lineAt(ln0).text;
-        const endPos = new this.vscode.Position(ln0, lineText.length);
-        errorHintOpts.push({
+        const endPos = new this.vscode.Position(ln0, lineLen);
+        const hintEntry = {
           range: new this.vscode.Range(endPos, endPos),
           hoverMessage: errHover,
           renderOptions: {
             after: { contentText: info.hintText },
           },
-        });
+        };
+        const kind = info.isCharDiff && info.diff ? info.diff.primaryKind : "fallback";
+        if (kind === "extra") hintExtraOpts.push(hintEntry);
+        else if (kind === "missing") hintMissingOpts.push(hintEntry);
+        else if (kind === "wrong") hintWrongOpts.push(hintEntry);
+        else errorHintOpts.push(hintEntry);
       }
     }
+
+    // Trigger a single 280ms entrance flash animation whenever the set of character typos changes,
+    // then settle cleanly into the calm steady decoration state.
+    const nextTypoSig = sigParts.join("|");
+    if (!nextTypoSig) {
+      this._clearTypoAnimTimer();
+      this._lastTypoSig = "";
+    } else if (nextTypoSig !== this._lastTypoSig) {
+      this._clearTypoAnimTimer();
+      this._lastTypoSig = nextTypoSig;
+      this._typoFlashActive = true;
+      this._typoAnimTimer = setTimeout(() => {
+        this._typoAnimTimer = null;
+        this._typoFlashActive = false;
+        this.refresh((this.vscode.window && this.vscode.window.activeTextEditor) || editor);
+      }, 280);
+      if (typeof this._typoAnimTimer.unref === "function") {
+        this._typoAnimTimer.unref();
+      }
+    }
+
     editor.setDecorations(this.errorLineDecoration, errorLineOpts);
+    editor.setDecorations(this.typoLineRailDecoration, typoRailOpts);
+    if (this._typoFlashActive) {
+      editor.setDecorations(this.charExtraFlash, charExtraOpts);
+      editor.setDecorations(this.charExtraSteady, []);
+      editor.setDecorations(this.charMissingFlash, charMissingOpts);
+      editor.setDecorations(this.charMissingSteady, []);
+      editor.setDecorations(this.charWrongFlash, charWrongOpts);
+      editor.setDecorations(this.charWrongSteady, []);
+    } else {
+      editor.setDecorations(this.charExtraFlash, []);
+      editor.setDecorations(this.charExtraSteady, charExtraOpts);
+      editor.setDecorations(this.charMissingFlash, []);
+      editor.setDecorations(this.charMissingSteady, charMissingOpts);
+      editor.setDecorations(this.charWrongFlash, []);
+      editor.setDecorations(this.charWrongSteady, charWrongOpts);
+    }
     editor.setDecorations(this.errorLineHintDecoration, errorHintOpts);
+    editor.setDecorations(this.hintExtraDecoration, hintExtraOpts);
+    editor.setDecorations(this.hintMissingDecoration, hintMissingOpts);
+    editor.setDecorations(this.hintWrongDecoration, hintWrongOpts);
 
     // Compact inline pill on the block header line ONLY when cursor is on a different line,
     // so Ghost Text on the cursor line stays 100% unobstructed!
@@ -643,6 +890,7 @@ class BlockTeachingController {
 
   clear(editor) {
     this._clearStateTimer();
+    this._clearTypoAnimTimer();
     this.activeDetail = null;
     this.blocks = [];
     this.activeBlockIndex = 0;
@@ -653,12 +901,14 @@ class BlockTeachingController {
     this._pinnedCursorLine0 = null;
     this._mismatchCacheKey = "";
     this._mismatchCacheVal = [];
+    this._lastTypoSig = "";
     this._disposeThread();
     this._clearEditorDecorations(editor || (this.vscode.window && this.vscode.window.activeTextEditor));
   }
 
   dispose() {
     this._clearStateTimer();
+    this._clearTypoAnimTimer();
     this._disposeThread();
     if (this.commentController && typeof this.commentController.dispose === "function") {
       this.commentController.dispose();
@@ -671,7 +921,17 @@ class BlockTeachingController {
       palette.bot.dispose();
     }
     this.errorLineDecoration.dispose();
+    this.typoLineRailDecoration.dispose();
+    this.charExtraFlash.dispose();
+    this.charExtraSteady.dispose();
+    this.charMissingFlash.dispose();
+    this.charMissingSteady.dispose();
+    this.charWrongFlash.dispose();
+    this.charWrongSteady.dispose();
     this.errorLineHintDecoration.dispose();
+    this.hintExtraDecoration.dispose();
+    this.hintMissingDecoration.dispose();
+    this.hintWrongDecoration.dispose();
     this.completedRail.dispose();
     this.pillDecoration.dispose();
   }
