@@ -26,7 +26,8 @@ from hollowgit.client.session import (
     set_session_mode,
 )
 from hollowgit.client.url_check import resolve_source, validate_github_url
-from hollowgit.core import manifest, milestones, parsers, sample, validate, venv_mgr
+from hollowgit.core import env as venv_mgr
+from hollowgit.core import manifest, milestones, parsers, sample, validate
 from hollowgit.server.app import ServerConfig, create_http_server
 from hollowgit.server.llm_teaching import (
     LLMConfig,
@@ -1540,7 +1541,7 @@ class FullClientServerTests(unittest.TestCase):
         from hollowgit.client.url_check import validate_github_url, validate_http_url
         from hollowgit.core.manifest import _tooling
         from hollowgit.core.validate import _read_workspace_file, validate_plan
-        from hollowgit.core.venv_mgr import _sanitized_installer_env
+        from hollowgit.core.env import _sanitized_installer_env
         from hollowgit.server.app import _safe_gunzip
         from hollowgit.server.cache import PlanCache
         from hollowgit.server.github_verify import GitHubVerifier

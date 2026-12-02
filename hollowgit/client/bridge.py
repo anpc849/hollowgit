@@ -7,7 +7,7 @@ import json
 import os
 import sys
 
-from hollowgit.core import venv_mgr
+from hollowgit.core import env as env_mgr
 
 from .session import (
     PREGEN_WINDOW,
@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_s=args.timeout,
             )
         elif args.cmd == "preflight":
-            out = {"ok": True, **venv_mgr.detect_environment()}
+            out = {"ok": True, **env_mgr.detect_environment()}
         elif args.cmd == "setup-env":
             out = setup_session_env(
                 args.workspace,
