@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Live end-to-end verification against real GitHub and OpenRouter APIs.
 
+Provide OPENROUTER_API_KEY or OPENROUTER_KEY in the process environment.
 Never prints or logs any API key or credential.
 Run with:
     .venv/bin/python tests/live_verify.py
@@ -25,23 +26,8 @@ from hollowgit.server.app import ServerConfig, create_http_server  # noqa: E402
 
 
 def _load_openrouter_key() -> str:
-    key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENROUTER_KEY")
-    if key:
-        return key.strip()
-    env_path = os.path.join(ROOT, "openrouter_key.env")
-    if os.path.isfile(env_path):
-        with open(env_path, encoding="utf-8") as handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if line.startswith("export "):
-                    line = line[len("export "):].strip()
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    if k.strip() in {"OPENROUTER_API_KEY", "OPENROUTER_KEY"}:
-                        return v.strip().strip('"').strip("'")
-    return ""
+    key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENROUTER_KEY") or ""
+    return key.strip()
 
 
 def main() -> int:
