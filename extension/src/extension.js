@@ -34,6 +34,64 @@ const PREGEN_WINDOW = 10;
 const DEFAULT_PREFETCH_BACKOFF_MS = [30_000, 120_000, 600_000];
 const MAX_PREFETCH_FAILURES = 3;
 
+const OPEN_REPO_STAGES = [
+  { id: "clone", label: "Clone" },
+  { id: "manifest", label: "Analyze" },
+  { id: "plan", label: "Roadmap" },
+  { id: "teaching", label: "Teaching" },
+  { id: "workspace", label: "Workspace" },
+];
+
+function buildStageStates(stageDefs, activeStageId) {
+  if (!Array.isArray(stageDefs) || stageDefs.length === 0) return null;
+  if (activeStageId === "ready") {
+    return stageDefs.map((s) => ({ id: s.id, label: s.label, status: "done" }));
+  }
+  const activeIdx = stageDefs.findIndex((s) => s.id === activeStageId);
+  return stageDefs.map((s, idx) => ({
+    id: s.id,
+    label: s.label,
+    status: activeIdx < 0
+      ? (idx === 0 ? "active" : "pending")
+      : (idx < activeIdx ? "done" : (idx === activeIdx ? "active" : "pending")),
+  }));
+}
+
+function createCancelToken() {
+  const listeners = new Set();
+  const token = {
+    aborted: false,
+    cancel() {
+      if (token.aborted) return;
+      token.aborted = true;
+      for (const fn of Array.from(listeners)) {
+        try {
+          fn();
+        } catch {
+          // Ignore listener errors during cancellation.
+        }
+      }
+      listeners.clear();
+    },
+    onCancel(fn) {
+      if (typeof fn !== "function") return;
+      if (token.aborted) {
+        try {
+          fn();
+        } catch {
+          // Ignore listener errors during cancellation.
+        }
+        return;
+      }
+      listeners.add(fn);
+    },
+    offCancel(fn) {
+      listeners.delete(fn);
+    },
+  };
+  return token;
+}
+
 function getTrustedConfig(conf, key, fallback) {
   if (conf && typeof conf.inspect === "function") {
     const info = conf.inspect(key);
@@ -300,15 +358,81 @@ function createController(vscode, context, overrides = {}) {
     return entry;
   }
 
-  async function withSidebarActivity(title, detail, fn) {
+  let activeActivityCancel = null;
+
+  function cancelActiveActivity() {
+    if (typeof activeActivityCancel === "function") {
+      const fn = activeActivityCancel;
+      activeActivityCancel = null;
+      if (activeActivity) {
+        activeActivity = {
+          ...activeActivity,
+          detail: "Cancelling...",
+          cancellable: false,
+        };
+        syncSidebar();
+      }
+      try {
+        fn();
+      } catch {
+        // Ignore cancel handler errors.
+      }
+    }
+  }
+
+  async function withSidebarActivity(title, detail, fn, options = {}) {
     const id = ++noticeSeq;
-    activeActivity = { id, title: String(title || "Working..."), detail: String(detail || "") };
+    const stageDefs = Array.isArray(options.stages) ? options.stages : null;
+    const initialPercent = typeof options.percent === "number" ? options.percent : null;
+    activeActivity = {
+      id,
+      title: String(title || "Working..."),
+      detail: String(detail || ""),
+      startedAt: Date.now(),
+      percent: initialPercent,
+      step: stageDefs ? 1 : null,
+      totalSteps: stageDefs ? stageDefs.length : null,
+      stage: stageDefs && stageDefs[0] ? stageDefs[0].id : null,
+      stages: stageDefs ? buildStageStates(stageDefs, stageDefs[0].id) : null,
+      meta: null,
+      cancellable: Boolean(options.cancellable && typeof options.onCancel === "function"),
+    };
+    activeActivityCancel = activeActivity.cancellable ? options.onCancel : null;
     syncSidebar();
+
+    const updateProgress = (ev) => {
+      if (!activeActivity || activeActivity.id !== id || !ev || typeof ev !== "object") return;
+      const prevPct = typeof activeActivity.percent === "number" ? activeActivity.percent : 0;
+      const nextPct = typeof ev.percent === "number"
+        ? Math.max(prevPct, Math.min(100, Math.round(ev.percent)))
+        : activeActivity.percent;
+      const nextStage = ev.stage || activeActivity.stage;
+      const nextMeta = ev.meta && typeof ev.meta === "object"
+        ? { ...(activeActivity.meta || {}), ...ev.meta }
+        : activeActivity.meta;
+      const nextDetail = typeof ev.detail === "string" && ev.detail
+        ? ev.detail
+        : (typeof ev.label === "string" && ev.label ? ev.label : activeActivity.detail);
+      activeActivity = {
+        ...activeActivity,
+        detail: nextDetail,
+        label: typeof ev.label === "string" && ev.label ? ev.label : activeActivity.label,
+        percent: nextPct,
+        step: typeof ev.step === "number" ? ev.step : activeActivity.step,
+        totalSteps: typeof ev.total_steps === "number" ? ev.total_steps : activeActivity.totalSteps,
+        stage: nextStage,
+        stages: stageDefs ? buildStageStates(stageDefs, nextStage) : activeActivity.stages,
+        meta: nextMeta,
+      };
+      syncSidebar();
+    };
+
     try {
-      return await fn();
+      return await fn(updateProgress);
     } finally {
       if (activeActivity && activeActivity.id === id) {
         activeActivity = null;
+        activeActivityCancel = null;
         syncSidebar();
       }
     }
@@ -371,6 +495,7 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "editServerUrl") await editServerUrl();
       else if (msg.type === "jumpToBlock") await jumpToBlock(msg);
       else if (msg.type === "dismissNotice") dismissNotice(msg.id);
+      else if (msg.type === "cancelActivity") cancelActiveActivity();
       else if (msg.type === "openRelativeFile") await openRelativeFileInEditor(msg.path);
       else if (msg.type === "applyLanguageToRepo") await applyLanguageToRepo();
       else if (msg.type === "retryMissingTeaching") await retryMissingTeaching();
@@ -1296,18 +1421,86 @@ function createController(vscode, context, overrides = {}) {
       const uploadExcerpts = conf.get("uploadExcerpts", true);
       const languageLlm = currentLanguageLlm();
       resetPrefetchCircuit();
-      const initTask = () => bridge.initSession({
-        source: checked.canonical,
-        workspace: targetDir,
-        serverUrl,
-        uploadExcerpts,
-        languageLlm,
-      });
-      const res = await withSidebarActivity(
-        `Preparing ${path.basename(targetDir)}`,
-        "Cloning repository, building learning plan & isolated venv...",
-        initTask,
-      );
+      const folderLabel = path.basename(targetDir);
+      const targetExistedBefore = fs.existsSync(targetDir);
+      const cancelToken = createCancelToken();
+
+      let res;
+      try {
+        res = await withSidebarActivity(
+          `Preparing ${folderLabel}`,
+          `Cloning ${checked.owner && checked.name ? `${checked.owner}/${checked.name}` : folderLabel}...`,
+          async (updateSidebarProgress) => {
+            let lastNativePct = 0;
+            const runInit = (nativeProgress) => bridge.initSession({
+              source: checked.canonical,
+              workspace: targetDir,
+              serverUrl,
+              uploadExcerpts,
+              languageLlm,
+              cancelToken,
+              onProgress: (ev) => {
+                updateSidebarProgress(ev);
+                const pct = typeof ev.percent === "number"
+                  ? Math.max(lastNativePct, Math.min(100, Math.round(ev.percent)))
+                  : lastNativePct;
+                const delta = Math.max(0, pct - lastNativePct);
+                lastNativePct = pct;
+                const stepPrefix = (ev.step && ev.total_steps) ? `[${ev.step}/${ev.total_steps}] ` : "";
+                const msg = `${stepPrefix}${ev.detail || ev.label || "Working..."}`;
+                statusBar.text = `$(sync~spin) HollowGit: ${pct}% ${ev.label || "Loading..."}`;
+                if (nativeProgress && typeof nativeProgress.report === "function") {
+                  nativeProgress.report({ message: msg, increment: delta });
+                }
+              },
+            });
+
+            if (vscode.window && typeof vscode.window.withProgress === "function") {
+              const location = (vscode.ProgressLocation && vscode.ProgressLocation.Notification) || 15;
+              return vscode.window.withProgress(
+                {
+                  location,
+                  title: `HollowGit: Preparing ${folderLabel}`,
+                  cancellable: true,
+                },
+                (nativeProgress, vsToken) => {
+                  if (vsToken && typeof vsToken.onCancellationRequested === "function") {
+                    vsToken.onCancellationRequested(() => cancelToken.cancel());
+                  }
+                  nativeProgress.report({ message: "[1/5] Starting...", increment: 0 });
+                  return runInit(nativeProgress);
+                },
+              );
+            }
+            return runInit(null);
+          },
+          {
+            stages: OPEN_REPO_STAGES,
+            percent: 2,
+            cancellable: true,
+            onCancel: () => cancelToken.cancel(),
+          },
+        );
+      } catch (err) {
+        if (err && err.code === "E_CANCELLED") {
+          if (!targetExistedBefore && fs.existsSync(targetDir) && !fs.existsSync(path.join(targetDir, ".hollowgit", "session.json"))) {
+            try {
+              fs.rmSync(targetDir, { recursive: true, force: true });
+            } catch {
+              // Non-fatal cleanup error.
+            }
+          }
+          pushNotice({
+            level: "info",
+            title: `Cancelled opening ${folderLabel}`,
+            detail: "Repository setup was cancelled.",
+          });
+          return null;
+        }
+        throw err;
+      } finally {
+        updateStatusBars();
+      }
 
       lastRoadmap = res.roadmap;
       refreshProjectsCache(ws);

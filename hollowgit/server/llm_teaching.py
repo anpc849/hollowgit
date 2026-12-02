@@ -1370,6 +1370,7 @@ class OpenAICompatibleEnricher:
         readme_context: dict | None = None,
         excerpts: dict[str, str] | None = None,
         dep_paths_by_id: dict[str, str] | None = None,
+        on_subbatch_done=None,
     ) -> tuple[dict[str, dict], LlmStats]:
         """Enrich an on-demand rolling batch of up to MAX_BATCH_WINDOW tasks concurrently."""
         lang_code = normalize_language(language)
@@ -1405,6 +1406,10 @@ class OpenAICompatibleEnricher:
 
         subbatches = [batch_tasks[i : i + BATCH_SIZE] for i in range(0, len(batch_tasks), BATCH_SIZE)]
         results_by_idx: dict[int, dict] = {}
+        total_subbatches = len(subbatches)
+        total_batch_tasks = len(batch_tasks)
+        done_subbatches = 0
+        done_tasks = 0
         max_workers = min(3, len(subbatches))
         if max_workers <= 1:
             results_by_idx[0] = self._enrich_single_subbatch(
@@ -1417,6 +1422,13 @@ class OpenAICompatibleEnricher:
                 bounded_excerpts=bounded_excerpts,
                 dep_paths_by_id=dep_map,
             )
+            done_subbatches = 1
+            done_tasks = len(subbatches[0])
+            if on_subbatch_done is not None:
+                try:
+                    on_subbatch_done(done_subbatches, total_subbatches, done_tasks, total_batch_tasks)
+                except Exception:
+                    pass
         else:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futs = {
@@ -1434,7 +1446,15 @@ class OpenAICompatibleEnricher:
                     for idx, sb in enumerate(subbatches)
                 }
                 for fut in as_completed(futs):
-                    results_by_idx[futs[fut]] = fut.result()
+                    sb_idx = futs[fut]
+                    results_by_idx[sb_idx] = fut.result()
+                    done_subbatches += 1
+                    done_tasks += len(subbatches[sb_idx])
+                    if on_subbatch_done is not None:
+                        try:
+                            on_subbatch_done(done_subbatches, total_subbatches, done_tasks, total_batch_tasks)
+                        except Exception:
+                            pass
 
         all_updates: dict[str, dict] = {}
         calls = 0
@@ -1473,8 +1493,25 @@ class OpenAICompatibleEnricher:
         excerpts: dict[str, str] | None = None,
         language: str = "en",
         initial_window: int | None = PREGEN_WINDOW,
+        on_progress=None,
     ) -> tuple[dict, LlmStats]:
         """Enrich README context, phase labels, and the first ``initial_window`` tasks concurrently."""
+        def _emit(percent: int, detail: str) -> None:
+            if on_progress is None:
+                return
+            try:
+                on_progress({
+                    "stage": "teaching",
+                    "step": 4,
+                    "total_steps": 5,
+                    "percent": percent,
+                    "label": "Generating AI teaching",
+                    "detail": detail,
+                    "meta": {"tasks": len(plan.get("tasks", []))},
+                })
+            except Exception:
+                pass
+
         lang_code = normalize_language(language)
         lang_name = SUPPORTED_LANGUAGES[lang_code]
         if not self.configured:
@@ -1502,6 +1539,7 @@ class OpenAICompatibleEnricher:
         readme_path = find_readme_path(bounded_excerpts.keys())
         readme_ctx: dict | None = None
         if readme_path and bounded_excerpts.get(readme_path):
+            _emit(58, f"Extracting project context from {readme_path}...")
             readme_text = bounded_excerpts[readme_path]
             readme_schema_str = json.dumps({
                 "readme_context": {
@@ -1562,6 +1600,7 @@ class OpenAICompatibleEnricher:
         # 1. Phase labels (1 call + 1 repair max; skipped immediately if endpoint already hit fatal auth/rate-limit/connection error)
         non_empty_phases = [p for p in enriched["phases"] if p.get("task_count", 0) > 0]
         if not fatal_error:
+            _emit(63, f"Labeling {len(non_empty_phases)} roadmap phases...")
             phase_schema_str = json.dumps({
                 "phases": [{"id": non_empty_phases[0]["id"] if non_empty_phases else "p0", "name": "short localized phase name", "summary": "1 sentence localized phase summary"}]
             }, ensure_ascii=False)
@@ -1644,16 +1683,29 @@ class OpenAICompatibleEnricher:
         dep_paths_by_id = {t["id"]: t["target"]["files"][0]["path"] for t in tasks}
         if window > 0 and not fatal_error:
             initial_tasks = tasks[:window]
+            _emit(67, f"Generating teaching for first {len(initial_tasks)} tasks...")
             # Process in rolling chunks of MAX_BATCH_WINDOW (each runs up to 2 x 5-task batches concurrently)
+            completed_before_chunk = 0
             for chunk_start in range(0, len(initial_tasks), MAX_BATCH_WINDOW):
                 chunk = initial_tasks[chunk_start : chunk_start + MAX_BATCH_WINDOW]
+
+                def _chunk_progress(done_b: int, total_b: int, done_t: int, _chunk_total: int, offset=completed_before_chunk) -> None:
+                    overall_done = min(len(initial_tasks), offset + done_t)
+                    pct = 67 + int(17 * overall_done / max(1, len(initial_tasks)))
+                    _emit(
+                        min(84, pct),
+                        f"Generating teaching ({overall_done}/{len(initial_tasks)} tasks · batch {done_b}/{total_b})...",
+                    )
+
                 updates, batch_stats = self.enrich_task_batch(
                     chunk,
                     language=lang_code,
                     readme_context=readme_ctx,
                     excerpts=bounded_excerpts,
                     dep_paths_by_id=dep_paths_by_id,
+                    on_subbatch_done=_chunk_progress,
                 )
+                completed_before_chunk += len(chunk)
                 calls += batch_stats.calls
                 in_tokens += batch_stats.input_tokens
                 out_tokens += batch_stats.output_tokens

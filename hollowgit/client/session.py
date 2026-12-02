@@ -31,6 +31,36 @@ from .url_check import resolve_source, validate_http_url
 PREGEN_WINDOW = 10
 PREFETCH_THRESHOLD = 4
 MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MB
+PROGRESS_PREFIX = "HOLLOWGIT_PROGRESS:"
+
+
+def _notify_progress(
+    on_progress,
+    *,
+    stage: str,
+    step: int,
+    total_steps: int,
+    percent: int,
+    label: str,
+    detail: str = "",
+    meta: dict | None = None,
+) -> None:
+    if on_progress is None:
+        return
+    payload: dict = {
+        "stage": stage,
+        "step": step,
+        "total_steps": total_steps,
+        "percent": max(0, min(100, int(percent))),
+        "label": label,
+        "detail": detail,
+    }
+    if meta:
+        payload["meta"] = meta
+    try:
+        on_progress(payload)
+    except Exception:
+        pass
 
 
 def is_local_server_url(server_url: str | None) -> bool:
@@ -155,6 +185,7 @@ def _request_plan(
     options: dict | None = None,
     storage_dir: str | None = None,
     llm_config=None,
+    on_progress=None,
 ) -> dict:
     """Request a plan via direct local in-process planning or remote HTTP server."""
     if is_local_server_url(server_url):
@@ -163,7 +194,7 @@ def _request_plan(
             body_obj: dict = {"manifest": manifest, "options": options or {}}
             if excerpts:
                 body_obj["excerpts"] = excerpts
-            status, result = service.create_plan(body_obj)
+            status, result = service.create_plan(body_obj, on_progress=on_progress)
             if status != 200:
                 raise ClientError(
                     result.get("error", f"LOCAL_{status}"),
@@ -173,6 +204,15 @@ def _request_plan(
             return result
         finally:
             service.close()
+    _notify_progress(
+        on_progress,
+        stage="teaching",
+        step=4,
+        total_steps=5,
+        percent=60,
+        label="Requesting roadmap from server",
+        detail=f"Waiting for planner at {server_url}...",
+    )
     return upload_plan_request(server_url or "", manifest, excerpts=excerpts, options=options)
 
 
@@ -270,11 +310,23 @@ def init_session(
     setup_venv: bool = True,
     initial_window: int | None = None,
     llm_config=None,
+    on_progress=None,
 ) -> dict:
     """Clone -> extract manifest -> plan (local-first or HTTP server) -> verify -> prepare learner workspace."""
     storage = storage_dir or default_storage_dir()
     normalized_server = "local" if is_local_server_url(server_url) else server_url
     spec = resolve_source(source, allow_local=allow_local)
+
+    repo_label = f"{spec.owner}/{spec.name}" + (f" ({spec.subpath})" if spec.subpath else "")
+    _notify_progress(
+        on_progress,
+        stage="clone",
+        step=1,
+        total_steps=5,
+        percent=5,
+        label="Cloning repository",
+        detail=f"Cloning {repo_label}" + (f" @ {spec.ref}" if spec.ref else "") + "...",
+    )
 
     clone_source_url = spec.clone_url
     if spec.kind == "sample":
@@ -301,11 +353,34 @@ def init_session(
         if os.path.exists(staging_clone):
             gitio.rmtree_force(staging_clone)
 
+    _notify_progress(
+        on_progress,
+        stage="clone",
+        step=1,
+        total_steps=5,
+        percent=20,
+        label="Cloning repository",
+        detail=f"Cloned {repo_label} @ {clone_res.head_sha[:7]}",
+    )
+
     extraction = build_manifest(
         final_clone,
         repo_meta=spec.repo_meta(),
         clone_info={"mode": clone_res.mode, "filter_used": clone_res.filter_used},
         subpath=spec.subpath,
+        on_progress=on_progress,
+    )
+    total_files = len(extraction.manifest.get("files", []))
+    authorable_count = len(extraction.authorable)
+    _notify_progress(
+        on_progress,
+        stage="plan",
+        step=3,
+        total_steps=5,
+        percent=48,
+        label="Building roadmap",
+        detail=f"Ordering {authorable_count} authorable files (from {total_files} total)...",
+        meta={"total_files": total_files, "authorable": authorable_count},
     )
     excerpts = build_teaching_excerpts(extraction) if include_excerpts else None
     plan_options: dict = {
@@ -322,8 +397,21 @@ def init_session(
         options=plan_options,
         storage_dir=storage,
         llm_config=llm_config,
+        on_progress=on_progress,
     )
     plan = response["plan"]
+    task_count = len(plan.get("tasks", []))
+
+    _notify_progress(
+        on_progress,
+        stage="workspace",
+        step=5,
+        total_steps=5,
+        percent=86,
+        label="Preparing workspace",
+        detail=f"Verifying hashes & hydrating {task_count} tasks...",
+        meta={"total_files": total_files, "authorable": authorable_count, "tasks": task_count},
+    )
 
     # Defence in depth: hydrate & verify plan against our own local git clone.
     blobs = hydrate_plan_from_clone(plan, final_clone, extraction.manifest)
@@ -337,12 +425,35 @@ def init_session(
 
     workspace_abs = os.path.abspath(workspace_dir)
     os.makedirs(workspace_abs, exist_ok=True)
+    prov_count = len(plan.get("provisioning", []))
+    if materialize_now and prov_count:
+        _notify_progress(
+            on_progress,
+            stage="workspace",
+            step=5,
+            total_steps=5,
+            percent=90,
+            label="Preparing workspace",
+            detail=f"Materializing {prov_count} support files...",
+            meta={"total_files": total_files, "authorable": authorable_count, "tasks": task_count},
+        )
     provisioned = materialize_provisioning(workspace_abs, plan, final_clone) if materialize_now else []
     py_req = venv_mgr.detect_python_requirement(
         workspace_abs,
         clone_blobs=extraction.blobs,
         readme_context=plan.get("readme_context"),
     )
+    if setup_venv and venv_mgr._needs_python_venv(extraction.manifest, workspace_abs):
+        _notify_progress(
+            on_progress,
+            stage="workspace",
+            step=5,
+            total_steps=5,
+            percent=94,
+            label="Preparing workspace",
+            detail="Setting up isolated Python virtual environment...",
+            meta={"total_files": total_files, "authorable": authorable_count, "tasks": task_count},
+        )
     repo_env = (
         venv_mgr.ensure_repo_venv(
             workspace_abs,
@@ -390,6 +501,16 @@ def init_session(
         "provisioned_count": len(provisioned),
     }
     save_session_bundle(workspace_abs, session, plan, extraction.manifest)
+    _notify_progress(
+        on_progress,
+        stage="ready",
+        step=5,
+        total_steps=5,
+        percent=100,
+        label="Session ready",
+        detail=f"{task_count} tasks ready",
+        meta={"total_files": total_files, "authorable": authorable_count, "tasks": task_count},
+    )
     return get_roadmap_state(workspace_abs)
 
 

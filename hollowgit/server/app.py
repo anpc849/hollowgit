@@ -108,7 +108,7 @@ class AicoreService:
             "cached_plans": self.cache.count(),
         }
 
-    def create_plan(self, payload: dict) -> tuple[int, dict]:
+    def create_plan(self, payload: dict, *, on_progress=None) -> tuple[int, dict]:
         if not isinstance(payload, dict):
             return 400, {"error": "E_SCHEMA", "message": "request body must be a JSON object"}
         manifest = payload.get("manifest")
@@ -164,6 +164,19 @@ class AicoreService:
                 repo_id, repo["head_sha"], manifest["manifest_hash"], PLANNER_VERSION, cache_mode,
             )
             if cached_plan is not None:
+                if on_progress is not None:
+                    try:
+                        on_progress({
+                            "stage": "teaching",
+                            "step": 4,
+                            "total_steps": 5,
+                            "percent": 82,
+                            "label": "Loaded cached roadmap",
+                            "detail": f"Cache hit ({len(cached_plan.get('tasks', []))} tasks)",
+                            "meta": {"tasks": len(cached_plan.get("tasks", []))},
+                        })
+                    except Exception:
+                        pass
                 return 200, {
                     "plan": cached_plan,
                     "cached": True,
@@ -193,6 +206,20 @@ class AicoreService:
         det_plan["rolling_enrichment"] = compute_rolling_summary(
             det_plan, window_size=self.config.initial_enrichment_window,
         )
+        if on_progress is not None:
+            try:
+                active_phases = sum(1 for p in det_plan.get("phases", []) if p.get("task_count", 0) > 0)
+                on_progress({
+                    "stage": "plan",
+                    "step": 3,
+                    "total_steps": 5,
+                    "percent": 55,
+                    "label": "Building roadmap",
+                    "detail": f"Built {len(det_plan.get('tasks', []))} tasks across {active_phases} phases",
+                    "meta": {"tasks": len(det_plan.get("tasks", []))},
+                })
+            except Exception:
+                pass
         if isinstance(excerpts, dict):
             readme_path = find_readme_path(excerpts.keys())
             if readme_path and isinstance(excerpts.get(readme_path), str):
@@ -209,6 +236,7 @@ class AicoreService:
                 excerpts=excerpts,
                 language=language_llm,
                 initial_window=initial_window,
+                on_progress=on_progress,
             )
             p_issues = validate_plan(enriched_plan, manifest, blobs=None)
             if p_issues:

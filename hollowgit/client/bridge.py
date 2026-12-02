@@ -11,6 +11,7 @@ from hollowgit.core import venv_mgr
 
 from .session import (
     PREGEN_WINDOW,
+    PROGRESS_PREFIX,
     ClientError,
     enrich_next_session_window,
     get_roadmap_state,
@@ -114,6 +115,13 @@ def main(argv: list[str] | None = None) -> int:
             spec = resolve_source(args.source, allow_local=not args.no_local)
             out = {"ok": True, "source": spec.repo_meta(), "kind": spec.kind, "raw": spec.raw}
         elif args.cmd == "init":
+            def _emit_progress(event: dict) -> None:
+                try:
+                    sys.stderr.write(f"{PROGRESS_PREFIX}{json.dumps(event, ensure_ascii=False)}\n")
+                    sys.stderr.flush()
+                except OSError:
+                    pass
+
             out = {
                 "ok": True,
                 "roadmap": init_session(
@@ -124,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
                     include_excerpts=not args.no_excerpts,
                     teaching_mode=args.teaching_mode,
                     language_llm=args.language_llm,
+                    on_progress=_emit_progress,
                 ),
             }
         elif args.cmd == "refresh-language":

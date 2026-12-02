@@ -6,6 +6,21 @@ const { defaultPythonBinary } = require("./pathUtils");
 
 const MAX_STDOUT_BYTES = 32 * 1024 * 1024; // 32 MB
 const MAX_STDERR_BYTES = 4 * 1024 * 1024;  // 4 MB
+const PROGRESS_PREFIX = "HOLLOWGIT_PROGRESS:";
+
+function parseProgressLine(line) {
+  if (typeof line !== "string" || !line.startsWith(PROGRESS_PREFIX)) {
+    return null;
+  }
+  const raw = line.slice(PROGRESS_PREFIX.length).trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 function defaultTimeoutForCommand(cmd) {
   if (cmd === "init" || cmd === "install-deps" || cmd === "setup-env") return 600_000;
@@ -31,8 +46,18 @@ class ClientBridge {
     return { pythonPath, projectRoot };
   }
 
-  async run(args, { needsLlm = false, timeoutMs = null } = {}) {
+  async run(args, { needsLlm = false, timeoutMs = null, onProgress = null, cancelToken = null } = {}) {
+    if (cancelToken && cancelToken.aborted) {
+      const err = new Error("Repository setup cancelled.");
+      err.code = "E_CANCELLED";
+      throw err;
+    }
     const extraEnv = (needsLlm && this.getExtraEnv) ? await this.getExtraEnv() : {};
+    if (cancelToken && cancelToken.aborted) {
+      const err = new Error("Repository setup cancelled.");
+      err.code = "E_CANCELLED";
+      throw err;
+    }
     const { pythonPath, projectRoot } = this._resolveRuntimeConfig();
     const cmdName = Array.isArray(args) && args.length ? String(args[0]) : "";
     const effectiveTimeout = typeof timeoutMs === "number" && timeoutMs > 0
@@ -62,8 +87,10 @@ class ClientBridge {
 
       let stdout = "";
       let stderr = "";
+      let stderrLineBuf = "";
       let settled = false;
       let timer = null;
+      let cancelHandler = null;
 
       const finish = (fn, value) => {
         if (settled) return;
@@ -72,9 +99,52 @@ class ClientBridge {
           clearTimeout(timer);
           timer = null;
         }
+        if (cancelHandler && cancelToken && typeof cancelToken.offCancel === "function") {
+          try {
+            cancelToken.offCancel(cancelHandler);
+          } catch {
+            // Ignore cancel cleanup errors.
+          }
+        }
         this._activeChildren.delete(child);
         fn(value);
       };
+
+      const handleStderrLine = (rawLine) => {
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        const progress = parseProgressLine(line);
+        if (progress) {
+          if (typeof onProgress === "function") {
+            try {
+              onProgress(progress);
+            } catch {
+              // Progress callback failures must never abort the bridge call.
+            }
+          }
+          return;
+        }
+        if (stderr.length < MAX_STDERR_BYTES) {
+          stderr += (stderr ? "\n" : "") + line;
+        }
+      };
+
+      if (cancelToken && typeof cancelToken.onCancel === "function") {
+        cancelHandler = () => {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            try {
+              child.kill();
+            } catch {
+              // Ignore kill errors on exited child.
+            }
+          }
+          const err = new Error("Repository setup cancelled.");
+          err.code = "E_CANCELLED";
+          finish(reject, err);
+        };
+        cancelToken.onCancel(cancelHandler);
+      }
 
       if (effectiveTimeout > 0) {
         timer = setTimeout(() => {
@@ -96,12 +166,21 @@ class ClientBridge {
         }
       });
       child.stderr.on("data", (chunk) => {
-        if (stderr.length < MAX_STDERR_BYTES) {
-          stderr += chunk.toString("utf8");
+        stderrLineBuf += chunk.toString("utf8");
+        let idx = stderrLineBuf.indexOf("\n");
+        while (idx !== -1) {
+          const line = stderrLineBuf.slice(0, idx);
+          stderrLineBuf = stderrLineBuf.slice(idx + 1);
+          handleStderrLine(line);
+          idx = stderrLineBuf.indexOf("\n");
         }
       });
       child.on("error", (err) => finish(reject, err));
       child.on("close", (exitCode) => {
+        if (stderrLineBuf) {
+          handleStderrLine(stderrLineBuf);
+          stderrLineBuf = "";
+        }
         try {
           const parsed = JSON.parse(stdout.trim() || "{}");
           if (exitCode !== 0) {
@@ -130,12 +209,12 @@ class ClientBridge {
     this._activeChildren.clear();
   }
 
-  initSession({ source, workspace, serverUrl = "local", uploadExcerpts = true, languageLlm = "en" }) {
+  initSession({ source, workspace, serverUrl = "local", uploadExcerpts = true, languageLlm = "en", onProgress = null, cancelToken = null }) {
     const args = ["init", "--source", source, "--workspace", workspace, "--server-url", serverUrl || "local"];
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (languageLlm) args.push("--language-llm", languageLlm);
     if (!uploadExcerpts) args.push("--no-excerpts");
-    return this.run(args, { needsLlm: true });
+    return this.run(args, { needsLlm: true, onProgress, cancelToken });
   }
 
   refreshLanguage({ workspace, languageLlm, serverUrl, uploadExcerpts = true, forceRefresh = false }) {
@@ -204,4 +283,4 @@ class ClientBridge {
   }
 }
 
-module.exports = { ClientBridge };
+module.exports = { ClientBridge, PROGRESS_PREFIX, parseProgressLine };
