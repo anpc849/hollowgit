@@ -1082,16 +1082,21 @@ def install_session_deps(
     consent: bool,
     workspace_trust: bool,
     timeout_s: float = 300.0,
+    target: str | None = None,
 ) -> dict:
-    """Consent-gated install of repo dependencies strictly inside the isolated per-repo venv."""
+    """Consent-gated install of repo dependencies strictly inside the learner workspace."""
     session, _plan, manifest = load_session_bundle(workspace_dir)
     ws = session["workspace_dir"]
     res = env_mgr.install_repo_deps(
-        ws, consent=consent, workspace_trust=workspace_trust, timeout_s=timeout_s,
+        ws, consent=consent, workspace_trust=workspace_trust, timeout_s=timeout_s, target=target,
     )
     if res.get("ok") and res.get("code") == "installed":
-        env_info = session.get("repo_env") or env_mgr.ensure_repo_venv(ws, manifest=manifest)
+        env_info = session.get("repo_env") or env_mgr.ensure_repo_env(ws, manifest=manifest)
         env_info["deps_installed"] = True
+        for sub_env in env_info.get("environments") or []:
+            if target is None or sub_env.get("kind") == target:
+                if sub_env.get("can_install_deps"):
+                    sub_env["deps_installed"] = True
         session["repo_env"] = env_info
         save_session_state(ws, session)
     res["roadmap"] = get_roadmap_state(ws)

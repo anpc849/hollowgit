@@ -189,6 +189,76 @@ def _find_matching_system_python(required_python: str | None) -> str:
     return sys.executable
 
 
+def build_python_install_hint(
+    *,
+    missing_venv: bool = False,
+    required_python: str | None = None,
+    has_uv: bool = False,
+    platform_name: str | None = None,
+) -> str | None:
+    """Return a safe, OS-appropriate suggestion when Python venv or version setup needs help."""
+    plat = (platform_name or sys.platform).lower()
+    if missing_venv:
+        if plat.startswith("linux"):
+            return "sudo apt update && sudo apt install -y python3-venv"
+        if plat == "darwin":
+            return "brew install uv"
+        if plat.startswith("win"):
+            return "winget install -e --id astral-sh.uv"
+        return "python3 -m pip install --user uv"
+    if required_python:
+        if has_uv:
+            return f"uv python install {required_python}"
+        if plat.startswith("win"):
+            return "winget install -e --id astral-sh.uv"
+        if plat == "darwin":
+            return "brew install uv"
+        return "curl -LsSf https://astral.sh/uv/install.sh | sh"
+    return None
+
+
+def _build_python_checks(
+    *,
+    py_bin: str | None,
+    actual_ver: str | None,
+    required_python: str | None,
+    version_match: bool,
+    uv_path: str | None,
+) -> list[dict]:
+    uv_ver = None
+    if uv_path:
+        ok, out = _probe_cmd([uv_path, "--version"])
+        if ok and out:
+            uv_ver = out.strip()
+    if py_bin:
+        ver_label = f"Python {actual_ver}" if actual_ver else "Python"
+        venv_detail = (
+            f"{ver_label} (requires {required_python})"
+            if required_python and not version_match
+            else f"{ver_label} (.hollowgit/venv)"
+        )
+    else:
+        venv_detail = "Failed to create .hollowgit/venv"
+    return [
+        {
+            "id": "python_venv",
+            "label": "Isolated venv",
+            "required": True,
+            "ok": bool(py_bin) and version_match,
+            "version": actual_ver,
+            "detail": venv_detail,
+        },
+        {
+            "id": "uv",
+            "label": "uv (fast Python/venv)",
+            "required": False,
+            "ok": bool(uv_path),
+            "version": uv_ver,
+            "detail": uv_ver if uv_ver else "optional (install uv to auto-provision pinned Python versions)",
+        },
+    ]
+
+
 def ensure_python_venv(
     workspace_dir: str,
     *,
@@ -210,8 +280,15 @@ def ensure_python_venv(
 
     existing_py = venv_python(ws)
     can_install = any(f in dep_files for f in ("requirements.txt", "pyproject.toml"))
+    detected_uv = shutil.which("uv")
     if existing_py:
         actual_ver = probe_python_version(existing_py)
+        ver_match = version_satisfies_spec(actual_ver, clean_req)
+        install_hint = (
+            build_python_install_hint(required_python=clean_req, has_uv=bool(detected_uv))
+            if clean_req and not ver_match
+            else None
+        )
         return {
             "kind": "python",
             "label": "Isolated Repo Env",
@@ -221,15 +298,23 @@ def ensure_python_venv(
             "python_version": actual_ver,
             "required_python": clean_req,
             "required_source": required_source if clean_req else None,
-            "version_match": version_satisfies_spec(actual_ver, clean_req),
+            "version_match": ver_match,
             "creator": "existing",
             "dep_files": dep_files,
+            "checks": _build_python_checks(
+                py_bin=existing_py,
+                actual_ver=actual_ver,
+                required_python=clean_req,
+                version_match=ver_match,
+                uv_path=detected_uv,
+            ),
+            "install_hint": install_hint,
             "can_install_deps": can_install,
             "deps_installed": False,
         }
 
     Path(target).parent.mkdir(parents=True, exist_ok=True)
-    uv_path = shutil.which("uv")
+    uv_path = detected_uv
     creator = "venv"
     warning_msg: str | None = None
     if uv_path:
@@ -292,6 +377,14 @@ def ensure_python_venv(
                 "version_match": False,
                 "creator": "venv",
                 "dep_files": dep_files,
+                "checks": _build_python_checks(
+                    py_bin=None,
+                    actual_ver=None,
+                    required_python=clean_req,
+                    version_match=False,
+                    uv_path=detected_uv,
+                ),
+                "install_hint": build_python_install_hint(missing_venv=True, has_uv=bool(detected_uv)),
                 "can_install_deps": can_install,
                 "deps_installed": False,
                 "error": (proc.stderr or proc.stdout or "venv creation failed").strip()[:400],
@@ -300,6 +393,11 @@ def ensure_python_venv(
     py_bin = venv_python(ws)
     actual_ver = probe_python_version(py_bin)
     ver_match = version_satisfies_spec(actual_ver, clean_req)
+    install_hint = (
+        build_python_install_hint(required_python=clean_req, has_uv=bool(detected_uv))
+        if clean_req and not ver_match
+        else None
+    )
     out = {
         "kind": "python",
         "label": "Isolated Repo Env",
@@ -312,6 +410,14 @@ def ensure_python_venv(
         "version_match": ver_match,
         "creator": creator,
         "dep_files": dep_files,
+        "checks": _build_python_checks(
+            py_bin=py_bin,
+            actual_ver=actual_ver,
+            required_python=clean_req,
+            version_match=ver_match,
+            uv_path=detected_uv,
+        ),
+        "install_hint": install_hint,
         "can_install_deps": can_install,
         "deps_installed": False,
     }

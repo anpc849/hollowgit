@@ -2528,6 +2528,7 @@ test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without
   assert.match(cppHtml, /Re-detect Toolchain/);
   assert.match(cppHtml, /Suggested install:/);
   assert.match(cppHtml, /build-essential/);
+  assert.match(cppHtml, />Copy</);
   assert.doesNotMatch(cppHtml, /Change Python/);
   assert.doesNotMatch(cppHtml, /\.hollowgit\/venv/);
 
@@ -2542,6 +2543,13 @@ test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without
           kind: "js_ts_jsx_tsx",
           ready: true,
           languages: ["js_ts_jsx_tsx"],
+          container: {
+            files: [".devcontainer/devcontainer.json", "Dockerfile"],
+            has_devcontainer: true,
+            has_dockerfile: true,
+            docker_ready: true,
+            docker_version: "Docker version 27.0.0",
+          },
           environments: [
             {
               kind: "js_ts_jsx_tsx",
@@ -2552,6 +2560,11 @@ test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without
               required_source: ".nvmrc",
               dep_files: ["package.json"],
               summary: "Node v26.13.1 · pnpm 9.0.0",
+              install_hint: "corepack enable && corepack prepare pnpm@latest --activate",
+              checks: [
+                { id: "node", label: "Node.js", required: true, ok: true, detail: "node v26.13.1" },
+                { id: "pnpm", label: "pnpm", required: true, ok: true, detail: "pnpm 9.0.0" },
+              ],
               can_install_deps: true,
             },
           ],
@@ -2564,12 +2577,89 @@ test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without
   });
   assert.match(jsHtml, /Node\.js \/ JS Toolchain/);
   assert.match(jsHtml, /pnpm/);
+  assert.match(jsHtml, /node v26\.13\.1/);
+  assert.match(jsHtml, /corepack enable/);
+  assert.match(jsHtml, />Copy</);
   assert.match(jsHtml, /Install Deps/);
+  assert.match(jsHtml, /Container Config/);
+  assert.match(jsHtml, /\.devcontainer\/devcontainer\.json, Dockerfile/);
+  assert.match(jsHtml, /Docker ready/);
   assert.doesNotMatch(jsHtml, /Change Python/);
 
+  // Static Web (HTML / CSS) repo card renders cleanly with no extra runtime required.
+  const staticHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "system",
+    preflight: { ready: true, missingCount: 0, checks: [] },
+    roadmap: {
+      repo: { owner: "acme", name: "landing-page", head_sha: "abc1234" },
+      session: {
+        repo_env: {
+          kind: "static_web",
+          ready: true,
+          languages: ["static_web"],
+          environments: [
+            {
+              kind: "static_web",
+              label: "Static Web (HTML / CSS)",
+              ready: true,
+              summary: "No extra runtime required",
+              dep_files: [],
+              can_install_deps: false,
+            },
+          ],
+        },
+      },
+      phases: [],
+      tasks: [],
+      progress: { passed: 0, total: 0, percent: 0 },
+    },
+  });
+  assert.match(staticHtml, /Static Web \(HTML \/ CSS\)/);
+  assert.match(staticHtml, /No extra runtime required/);
+  assert.doesNotMatch(staticHtml, /Install Deps/);
+  assert.doesNotMatch(staticHtml, /Change Python/);
+
+  // Python card hides Install Deps when no dependency files exist.
+  const pyNoDepHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "system",
+    preflight: { ready: true, missingCount: 0, checks: [] },
+    roadmap: {
+      repo: { owner: "acme", name: "py-script", head_sha: "abc1234" },
+      session: {
+        repo_env: {
+          kind: "python",
+          ready: true,
+          path: "/tmp/ws/.hollowgit/venv",
+          python_version: "3.12.3",
+          creator: "uv",
+          dep_files: [],
+          can_install_deps: false,
+          checks: [
+            { id: "python_venv", label: "Isolated venv", required: true, ok: true, detail: "Python 3.12.3 (.hollowgit/venv)" },
+          ],
+        },
+      },
+      phases: [],
+      tasks: [],
+      progress: { passed: 0, total: 0, percent: 0 },
+    },
+  });
+  assert.match(pyNoDepHtml, /Isolated Repo Env/);
+  assert.match(pyNoDepHtml, /Isolated venv/);
+  assert.doesNotMatch(pyNoDepHtml, /Install Deps/);
+
   // openIsolatedTerminal on a C++ repo opens "HollowGit (C/C++)" with no VIRTUAL_ENV and no setupEnv call.
-  let setupCalled = false;
-  const mockVscode = makeMockVscode();
+  let setupCalled = 0;
+  let lastInstallOpts = null;
+  let copiedText = "";
+  const mockVscode = makeMockVscode({ isTrusted: true, modalChoice: "Approve & Install in workspace" });
+  mockVscode.env = {
+    clipboard: {
+      async writeText(txt) { copiedText = txt; },
+    },
+  };
   const ctrl = createController(mockVscode, null, {
     preflightRunner: readyPreflight,
     bridge: {
@@ -2589,20 +2679,39 @@ test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without
         };
       },
       async setupEnv() {
-        setupCalled = true;
-        return { ok: true };
+        setupCalled += 1;
+        return { ok: true, repo_env: { kind: "c_cpp", ready: true } };
+      },
+      async installDeps(_ws, opts) {
+        lastInstallOpts = opts;
+        return { ok: true, code: "installed", message: "Installed JS deps" };
       },
       dispose() {},
     },
   });
   await ctrl.refreshRoadmap();
   await ctrl.openIsolatedTerminal();
-  assert.equal(setupCalled, false);
+  assert.equal(setupCalled, 0);
   const created = mockVscode.terminals[mockVscode.terminals.length - 1];
   assert.equal(created.name, "HollowGit (C/C++)");
   assert.equal(created.env.VIRTUAL_ENV, undefined);
 
   // Clicking Re-check (checkEnvironment(true)) refreshes repo_env as well as core tools.
   await ctrl.checkEnvironment(true);
-  assert.equal(setupCalled, true);
+  assert.equal(setupCalled, 1);
+
+  // Re-detect button (refreshRepoEnv) refreshes repo_env cleanly without throwing.
+  const refreshRes = await ctrl.refreshRepoEnv();
+  assert.equal(refreshRes.ok, true);
+  assert.equal(setupCalled, 2);
+
+  // Targeted JS/TS install passes target: "js_ts_jsx_tsx" to bridge.installDeps.
+  const jsInstallRes = await ctrl.installRepoDeps("js_ts_jsx_tsx");
+  assert.equal(jsInstallRes.ok, true);
+  assert.equal(lastInstallOpts.target, "js_ts_jsx_tsx");
+
+  // Copy button action copies install hint to clipboard.
+  const copied = await ctrl.copyTextToClipboard("sudo apt install -y build-essential");
+  assert.equal(copied, true);
+  assert.equal(copiedText, "sudo apt install -y build-essential");
 });

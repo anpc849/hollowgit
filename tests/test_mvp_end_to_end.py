@@ -2089,6 +2089,68 @@ class CCppSupportTests(unittest.TestCase):
             }
             self.assertEqual(venv_mgr.detect_repo_languages(hybrid_manifest, tmp), ["c_cpp", "python"])
 
+            # 6. README fallback for Node.js version + JS/Python install hints.
+            readme_node = venv_mgr.detect_node_requirement(
+                js_ws,
+                readme_context={"summary": "Requires Node.js 18+ and npm.", "source_path": "README.md"},
+            )
+            self.assertEqual(readme_node["spec"], ">=18")
+            self.assertEqual(readme_node["source"], "README.md")
+            # Prose mentioning cluster "node 1" / "node 2" must NOT false-positive as a Node.js version.
+            self.assertIsNone(
+                venv_mgr.detect_node_requirement(
+                    js_ws,
+                    readme_context={"summary": "Replicates data from node 1 to node 2.", "source_path": "README.md"},
+                )
+            )
+            self.assertIn("nvm install 20", venv_mgr.build_js_install_hint(node_ver=None, req_spec=">=20", ver_match=False, pm="npm", pm_ver=None, platform_name="linux"))
+            self.assertIn("nvm use 18", venv_mgr.build_js_install_hint(node_ver="16.0.0", req_spec=">=18", ver_match=False, pm="npm", pm_ver="8.0.0", platform_name="linux"))
+            self.assertIn("corepack enable", venv_mgr.build_js_install_hint(node_ver="20.0.0", req_spec=">=18", ver_match=True, pm="pnpm", pm_ver=None, platform_name="linux"))
+            self.assertIn("python3-venv", venv_mgr.build_python_install_hint(missing_venv=True, platform_name="linux"))
+            self.assertIn("uv python install >=3.11", venv_mgr.build_python_install_hint(required_python=">=3.11", has_uv=True, platform_name="linux"))
+
+            # 7. Static Web (HTML / CSS only) repo gets a clean static_web card with no venv created.
+            web_ws = os.path.join(tmp, "web_ws")
+            os.makedirs(web_ws, exist_ok=True)
+            web_manifest = {
+                "files": [
+                    {"path": "index.html", "class": "source", "role": "entry", "language": "html", "is_binary": False},
+                    {"path": "styles.css", "class": "source", "role": "core", "language": "css", "is_binary": False},
+                ],
+            }
+            web_env = venv_mgr.ensure_repo_env(web_ws, manifest=web_manifest)
+            self.assertEqual(web_env["kind"], "static_web")
+            self.assertEqual(web_env["languages"], ["static_web"])
+            self.assertTrue(web_env["ready"])
+            self.assertFalse(os.path.exists(os.path.join(web_ws, ".hollowgit", "venv")))
+            self.assertEqual(web_env["environments"][0]["summary"], "No extra runtime required")
+
+            # 8. Container config (.devcontainer/devcontainer.json, Dockerfile) is detected cleanly.
+            dc_ws = os.path.join(tmp, "dc_ws")
+            os.makedirs(os.path.join(dc_ws, ".devcontainer"), exist_ok=True)
+            with open(os.path.join(dc_ws, ".devcontainer", "devcontainer.json"), "w", encoding="utf-8") as f:
+                f.write("{}\n")
+            with open(os.path.join(dc_ws, "Dockerfile"), "w", encoding="utf-8") as f:
+                f.write("FROM ubuntu:24.04\n")
+            dc_env = venv_mgr.ensure_repo_env(dc_ws, manifest=cpp_manifest, clone_blobs=cpp_blobs)
+            self.assertIsNotNone(dc_env["container"])
+            self.assertIn(".devcontainer/devcontainer.json", dc_env["container"]["files"])
+            self.assertIn("Dockerfile", dc_env["container"]["files"])
+            self.assertTrue(dc_env["container"]["has_devcontainer"])
+            self.assertTrue(dc_env["container"]["has_dockerfile"])
+
+            # 9. Targeted install_repo_deps respects --target so hybrid repos install the intended stack.
+            empty_ws = os.path.join(tmp, "empty_ws")
+            os.makedirs(empty_ws, exist_ok=True)
+            py_no_deps = venv_mgr.install_repo_deps(empty_ws, consent=True, workspace_trust=True, target="python")
+            self.assertTrue(py_no_deps["ok"])
+            self.assertEqual(py_no_deps["code"], "no_deps")
+            self.assertIn("requirements.txt", py_no_deps["message"])
+            js_no_deps = venv_mgr.install_repo_deps(empty_ws, consent=True, workspace_trust=True, target="js_ts_jsx_tsx")
+            self.assertTrue(js_no_deps["ok"])
+            self.assertEqual(js_no_deps["code"], "no_deps")
+            self.assertIn("package.json", js_no_deps["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

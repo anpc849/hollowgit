@@ -16,10 +16,12 @@ from .c_cpp import (
     ensure_c_cpp_env,
 )
 from .common import (
+    CONTAINER_CONFIG_FILES,
     VENV_REL_DIR,
     _probe_cmd,
     _read_repo_file_text,
     _sanitized_installer_env,
+    detect_container_files,
     detect_environment,
     ensure_workspace_vscode_settings,
     evaluate_version_spec,
@@ -29,6 +31,7 @@ from .common import (
     venv_python,
 )
 from .js_ts_jsx_tsx import (
+    build_js_install_hint,
     detect_js_package_manager,
     detect_node_requirement,
     ensure_js_env,
@@ -37,6 +40,7 @@ from .js_ts_jsx_tsx import (
 )
 from .python import (
     _needs_python_venv,
+    build_python_install_hint,
     detect_python_requirement,
     ensure_python_venv,
     install_python_deps,
@@ -50,6 +54,51 @@ _PYTHON_MANIFEST_FILES = {"pyproject.toml", "requirements.txt", "setup.py", "set
 _C_CPP_ONLY_MANIFEST_FILES = {"CMakeLists.txt", "meson.build", "vcpkg.json", "conanfile.txt", "conanfile.py"}
 _JS_LANGUAGES = {"javascript", "typescript", "jsx", "tsx"}
 _C_CPP_LANGUAGES = {"c", "cpp"}
+_STATIC_WEB_LANGUAGES = {"html", "css"}
+
+
+def _has_static_web_files(manifest: dict | None, workspace_dir: str) -> bool:
+    if manifest:
+        for entry in manifest.get("files", []):
+            if entry.get("excluded_reason") is not None or entry.get("is_binary"):
+                continue
+            if entry.get("role") in {"fixture", "example", "agent-instruction"}:
+                continue
+            if entry.get("language") in _STATIC_WEB_LANGUAGES:
+                return True
+    if workspace_dir and os.path.isdir(workspace_dir):
+        for fname in ("index.html", "index.htm", "styles.css", "style.css"):
+            if os.path.isfile(os.path.join(workspace_dir, fname)):
+                return True
+    return False
+
+
+def ensure_static_web_env(workspace_dir: str, manifest: dict | None = None) -> dict:
+    """Return a ready environment descriptor for static HTML/CSS-only repositories."""
+    langs: list[str] = []
+    if manifest:
+        seen = {
+            e.get("language")
+            for e in manifest.get("files", [])
+            if e.get("excluded_reason") is None
+            and not e.get("is_binary")
+            and e.get("role") not in {"fixture", "example", "agent-instruction"}
+            and e.get("language") in _STATIC_WEB_LANGUAGES
+        }
+        langs = sorted(seen)
+    return {
+        "kind": "static_web",
+        "label": "Static Web (HTML / CSS)",
+        "ready": True,
+        "languages": langs or ["html", "css"],
+        "summary": "No extra runtime required",
+        "dep_files": [],
+        "checks": [],
+        "warning": None,
+        "install_hint": None,
+        "can_install_deps": False,
+        "deps_installed": False,
+    }
 
 
 def detect_repo_languages(manifest: dict | None, workspace_dir: str) -> list[str]:
@@ -168,8 +217,15 @@ def ensure_repo_env(
                     ws,
                     manifest=manifest,
                     clone_blobs=clone_blobs,
+                    readme_context=readme_context,
                 )
             )
+
+    if not environments and _has_static_web_files(manifest, ws):
+        langs = ["static_web"]
+        environments.append(ensure_static_web_env(ws, manifest=manifest))
+
+    container_info = detect_container_files(ws, manifest=manifest)
 
     dep_files: list[str] = []
     for env_item in environments:
@@ -183,6 +239,7 @@ def ensure_repo_env(
             "kind": "none",
             "languages": [],
             "environments": [],
+            "container": container_info,
             "ready": True,
             "path": None,
             "python_bin": None,
@@ -200,6 +257,7 @@ def ensure_repo_env(
         "kind": primary["kind"],
         "languages": langs,
         "environments": environments,
+        "container": container_info,
         "ready": all(e.get("ready", True) for e in environments),
         "path": py_env["path"] if py_env else None,
         "python_bin": py_env["python_bin"] if py_env else None,
@@ -250,6 +308,7 @@ def install_repo_deps(
     consent: bool = False,
     workspace_trust: bool = False,
     timeout_s: float = 300.0,
+    target: str | None = None,
 ) -> dict:
     """Install repo dependencies strictly inside the learner workspace (consent-gated)."""
     if not consent:
@@ -262,6 +321,16 @@ def install_repo_deps(
     pyproject = os.path.join(ws, "pyproject.toml")
     pkg_json = os.path.join(ws, "package.json")
 
+    if target == "python":
+        if os.path.isfile(req_txt) or os.path.isfile(pyproject):
+            return install_python_deps(ws, dep_files=detect_dependency_files(ws), timeout_s=timeout_s)
+        return {"ok": True, "code": "no_deps", "message": "No installable requirements.txt or pyproject.toml present in learner workspace yet."}
+
+    if target == "js_ts_jsx_tsx":
+        if os.path.isfile(pkg_json):
+            return install_js_deps(ws, timeout_s=timeout_s)
+        return {"ok": True, "code": "no_deps", "message": "No installable package.json present in learner workspace yet."}
+
     if os.path.isfile(req_txt) or os.path.isfile(pyproject):
         return install_python_deps(ws, dep_files=detect_dependency_files(ws), timeout_s=timeout_s)
     if os.path.isfile(pkg_json):
@@ -270,6 +339,7 @@ def install_repo_deps(
 
 
 __all__ = [
+    "CONTAINER_CONFIG_FILES",
     "C_CPP_BUILD_FILES",
     "VENV_REL_DIR",
     "_needs_python_venv",
@@ -277,9 +347,12 @@ __all__ = [
     "_read_repo_file_text",
     "_sanitized_installer_env",
     "build_c_cpp_install_hint",
+    "build_js_install_hint",
+    "build_python_install_hint",
     "check_compiler_standard_compat",
     "detect_c_cpp_dep_files",
     "detect_c_cpp_requirements",
+    "detect_container_files",
     "detect_dependency_files",
     "detect_environment",
     "detect_js_package_manager",
@@ -291,6 +364,7 @@ __all__ = [
     "ensure_python_venv",
     "ensure_repo_env",
     "ensure_repo_venv",
+    "ensure_static_web_env",
     "ensure_workspace_vscode_settings",
     "evaluate_version_spec",
     "install_js_deps",

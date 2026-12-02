@@ -102,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     p_deps.add_argument("--consent", action="store_true")
     p_deps.add_argument("--workspace-trust", action="store_true")
     p_deps.add_argument("--timeout", type=float, default=300.0)
+    p_deps.add_argument("--target", choices=["python", "js_ts_jsx_tsx"])
 
     p_mode = sub.add_parser("set-mode")
     p_mode.add_argument("--workspace", required=True)
@@ -179,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
                 consent=args.consent,
                 workspace_trust=args.workspace_trust,
                 timeout_s=args.timeout,
+                target=args.target,
             )
         elif args.cmd == "set-mode":
             out = set_session_mode(args.workspace, args.mode)

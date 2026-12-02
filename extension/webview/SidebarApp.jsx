@@ -628,6 +628,71 @@ function RoadmapCard({ roadmap, selectedTaskId, projectsCount, onAction }) {
   );
 }
 
+function EnvCheckList({ checks }) {
+  const list = Array.isArray(checks) ? checks : [];
+  if (list.length === 0) return null;
+  return (
+    <VStack gap={0.5}>
+      {list.map((c) => (
+        <div className="hg-env-row" key={c.id}>
+          <div className="hg-env-dot">
+            <StatusDot
+              variant={c.ok ? "success" : (c.required ? "error" : "neutral")}
+              label={c.ok ? "OK" : (c.required ? "Missing" : "Optional")}
+            />
+          </div>
+          <Text size="sm" color="secondary">
+            <Text size="sm" weight="medium">{c.label}: </Text>
+            {c.detail}
+          </Text>
+        </div>
+      ))}
+    </VStack>
+  );
+}
+
+function InstallHintRow({ hint, onAction }) {
+  if (!hint) return null;
+  return (
+    <div className="hg-row-between" style={{ alignItems: "center", gap: 6 }}>
+      <Text size="sm" color="secondary" style={{ flex: 1, minWidth: 0, wordBreak: "break-word" }}>
+        <Text weight="semibold" size="sm">Suggested install: </Text>
+        <Code>{hint}</Code>
+      </Text>
+      <Button
+        variant="ghost"
+        size="sm"
+        label="Copy"
+        onClick={() => onAction({ type: "copyText", text: hint })}
+      />
+    </div>
+  );
+}
+
+function ContainerConfigSubcard({ container }) {
+  if (!container || !Array.isArray(container.files) || container.files.length === 0) return null;
+  const dockerReady = Boolean(container.docker_ready);
+  return (
+    <div className="hg-subcard">
+      <div className="hg-row-between">
+        <Text size="base" weight="semibold">Container Config</Text>
+        <Badge
+          variant={dockerReady ? "success" : "neutral"}
+          label={dockerReady ? "Docker ready" : "Docker not found"}
+        />
+      </div>
+      <Text size="sm" color="secondary">
+        Detected: <Code>{container.files.join(", ")}</Code>
+      </Text>
+      <Text size="sm" color="secondary">
+        {dockerReady
+          ? `${container.docker_version || "Docker detected"} · Ready for devcontainer or containerized builds.`
+          : "Optional: install Docker if you want to build inside this repo's container or devcontainer."}
+      </Text>
+    </div>
+  );
+}
+
 function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
   if (!env || !env.kind || env.kind === "none") return null;
 
@@ -636,6 +701,8 @@ function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
     : [];
 
   if (env.kind === "python") {
+    const depFiles = Array.isArray(env.dep_files) ? env.dep_files : [];
+    const showInstallDeps = env.can_install_deps !== false && depFiles.length > 0;
     return (
       <div className="hg-subcard">
         <div className="hg-row-between">
@@ -652,8 +719,9 @@ function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
           {env.required_python ? (
             <> · Required: <Code>{env.required_python}</Code> ({env.required_source || "repo"})</>
           ) : null}
-          {" · "}Deps: {(env.dep_files || []).join(", ") || "none detected"}
+          {" · "}Deps: {depFiles.join(", ") || "none detected"}
         </Text>
+        <EnvCheckList checks={env.checks} />
         {prereqs.length > 0 ? (
           <Text size="sm" color="secondary">
             <Text weight="semibold" size="sm">README prerequisites: </Text>
@@ -667,9 +735,12 @@ function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
             description={`Click Change Python (with uv installed) to recreate venv with ${env.required_python}.`}
           />
         ) : null}
+        <InstallHintRow hint={env.install_hint} onAction={onAction} />
         <div className="hg-wrap">
           <Button variant="secondary" size="sm" label="Open Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
-          <Button variant="secondary" size="sm" label="Install Deps" onClick={() => onAction({ type: "installRepoDeps" })} />
+          {showInstallDeps ? (
+            <Button variant="secondary" size="sm" label="Install Deps" onClick={() => onAction({ type: "installRepoDeps", target: "python" })} />
+          ) : null}
           <Button variant="secondary" size="sm" label="Change Python" onClick={() => onAction({ type: "changePythonVersion" })} />
         </div>
       </div>
@@ -678,7 +749,6 @@ function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
 
   if (env.kind === "c_cpp") {
     const stds = [env.cpp_standard, env.c_standard].filter(Boolean).join(" / ");
-    const envChecks = Array.isArray(env.checks) ? env.checks : [];
     return (
       <div className="hg-subcard">
         <div className="hg-row-between">
@@ -697,24 +767,7 @@ function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
             <> · CMake: <Code>{env.required_cmake}</Code></>
           ) : null}
         </Text>
-        {envChecks.length > 0 ? (
-          <VStack gap={0.5}>
-            {envChecks.map((c) => (
-              <div className="hg-env-row" key={c.id}>
-                <div className="hg-env-dot">
-                  <StatusDot
-                    variant={c.ok ? "success" : (c.required ? "error" : "neutral")}
-                    label={c.ok ? "OK" : (c.required ? "Missing" : "Optional")}
-                  />
-                </div>
-                <Text size="sm" color="secondary">
-                  <Text size="sm" weight="medium">{c.label}: </Text>
-                  {c.detail}
-                </Text>
-              </div>
-            ))}
-          </VStack>
-        ) : null}
+        <EnvCheckList checks={env.checks} />
         {prereqs.length > 0 ? (
           <Text size="sm" color="secondary">
             <Text weight="semibold" size="sm">README prerequisites: </Text>
@@ -728,12 +781,7 @@ function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
             description={env.warning}
           />
         ) : null}
-        {env.install_hint ? (
-          <Text size="sm" color="secondary">
-            <Text weight="semibold" size="sm">Suggested install: </Text>
-            <Code>{env.install_hint}</Code>
-          </Text>
-        ) : null}
+        <InstallHintRow hint={env.install_hint} onAction={onAction} />
         <div className="hg-wrap">
           <Button variant="secondary" size="sm" label="Open Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
           <Button variant="secondary" size="sm" label="Re-detect Toolchain" onClick={() => onAction({ type: "refreshRepoEnv" })} />
@@ -743,6 +791,7 @@ function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
   }
 
   if (env.kind === "js_ts_jsx_tsx") {
+    const depFiles = Array.isArray(env.dep_files) ? env.dep_files : [];
     return (
       <div className="hg-subcard">
         <div className="hg-row-between">
@@ -757,8 +806,9 @@ function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
           {env.required_node ? (
             <> · Required Node: <Code>{env.required_node}</Code> ({env.required_source || "repo"})</>
           ) : null}
-          {" · "}Deps: {(env.dep_files || []).join(", ") || "none detected"}
+          {" · "}Deps: {depFiles.join(", ") || "none detected"}
         </Text>
+        <EnvCheckList checks={env.checks} />
         {prereqs.length > 0 ? (
           <Text size="sm" color="secondary">
             <Text weight="semibold" size="sm">README prerequisites: </Text>
@@ -772,12 +822,36 @@ function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
             description={env.warning}
           />
         ) : null}
+        <InstallHintRow hint={env.install_hint} onAction={onAction} />
         <div className="hg-wrap">
           <Button variant="secondary" size="sm" label="Open Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
           {env.can_install_deps ? (
-            <Button variant="secondary" size="sm" label="Install Deps" onClick={() => onAction({ type: "installRepoDeps" })} />
+            <Button variant="secondary" size="sm" label="Install Deps" onClick={() => onAction({ type: "installRepoDeps", target: "js_ts_jsx_tsx" })} />
           ) : null}
           <Button variant="secondary" size="sm" label="Re-detect" onClick={() => onAction({ type: "refreshRepoEnv" })} />
+        </div>
+      </div>
+    );
+  }
+
+  if (env.kind === "static_web") {
+    return (
+      <div className="hg-subcard">
+        <div className="hg-row-between">
+          <Text size="base" weight="semibold">{env.label || "Static Web (HTML / CSS)"}</Text>
+          <Badge variant="success" label="Ready" />
+        </div>
+        <Text size="sm" color="secondary">
+          {env.summary || "No extra runtime required"} — edit HTML/CSS files directly and preview in a browser.
+        </Text>
+        {prereqs.length > 0 ? (
+          <Text size="sm" color="secondary">
+            <Text weight="semibold" size="sm">README prerequisites: </Text>
+            {prereqs.join("; ")}
+          </Text>
+        ) : null}
+        <div className="hg-wrap">
+          <Button variant="secondary" size="sm" label="Open Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
         </div>
       </div>
     );
@@ -797,6 +871,7 @@ function EnvironmentCard({ preflight, repoEnv, readmeContext, onAction }) {
     : (repoEnv && repoEnv.kind && repoEnv.kind !== "none" ? [repoEnv] : []);
   const repoEnvReady = repoEnvs.every((e) => e.ready !== false);
   const overallReady = coreReady && repoEnvReady;
+  const containerInfo = repoEnv && repoEnv.container ? repoEnv.container : null;
 
   return (
     <Card padding={3} elevation="low">
@@ -848,6 +923,8 @@ function EnvironmentCard({ preflight, repoEnv, readmeContext, onAction }) {
             onAction={onAction}
           />
         ))}
+
+        <ContainerConfigSubcard container={containerInfo} />
       </VStack>
     </Card>
   );

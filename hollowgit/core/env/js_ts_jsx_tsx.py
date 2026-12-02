@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 
 from .common import (
     _CLAUSE_RE,
@@ -20,6 +21,49 @@ from .common import (
 
 ALLOWED_NODE_PACKAGE_MANAGERS = ("bun", "pnpm", "yarn", "npm")
 _SAFE_NODE_SPEC_RE = re.compile(r"^[0-9a-zA-Z.,<>=!~*\s^v-]+$")
+_README_NODE_RE = re.compile(
+    r"\bnode(?:\.js|js)?\s*(?:version\s+)?(>=|<=|>|<|==|\^)?\s*(v)?([0-9]+(?:\.[0-9]+){0,2})(\+|\.x)?(?:\s+or\s+(?:higher|later|newer|above))?",
+    re.I,
+)
+
+
+def _extract_node_version_token(spec: str | None) -> str | None:
+    if not spec:
+        return None
+    m = re.search(r"(\d+(?:\.\d+){0,2})", spec)
+    return m.group(1) if m else None
+
+
+def build_js_install_hint(
+    *,
+    node_ver: str | None,
+    req_spec: str | None,
+    ver_match: bool,
+    pm: str,
+    pm_ver: str | None,
+    platform_name: str | None = None,
+) -> str | None:
+    """Return a safe, OS-appropriate suggestion when Node.js or the package manager is missing/mismatched."""
+    plat = (platform_name or sys.platform).lower()
+    ver_tok = _extract_node_version_token(req_spec)
+    if not node_ver:
+        if plat == "darwin":
+            return f"brew install node@{ver_tok.split('.')[0]}" if ver_tok else "brew install node"
+        if plat.startswith("win"):
+            return "winget install -e --id OpenJS.NodeJS.LTS"
+        return f"nvm install {ver_tok}" if ver_tok else "nvm install --lts"
+    if not ver_match and req_spec:
+        target = ver_tok or "--lts"
+        return f"nvm install {target} && nvm use {target}"
+    if not pm_ver:
+        if pm == "bun":
+            if plat.startswith("win"):
+                return 'powershell -c "irm bun.sh/install.ps1 | iex"'
+            return "curl -fsSL https://bun.sh/install | bash"
+        if pm in {"pnpm", "yarn"}:
+            return f"corepack enable && corepack prepare {pm}@latest --activate"
+        return "npm install -g npm@latest"
+    return None
 
 
 def sanitize_node_spec(raw: str | None) -> str | None:
@@ -63,8 +107,9 @@ def detect_node_requirement(
     workspace_dir: str,
     *,
     clone_blobs: dict[str, bytes] | None = None,
+    readme_context: dict | None = None,
 ) -> dict | None:
-    """Detect required Node.js version from .nvmrc, .node-version, package.json, or .tool-versions."""
+    """Detect required Node.js version from .nvmrc, .node-version, package.json, .tool-versions, or README."""
     for fname in (".nvmrc", ".node-version"):
         raw = _read_repo_file_text(workspace_dir, fname, clone_blobs)
         if raw:
@@ -98,6 +143,38 @@ def detect_node_requirement(
                 spec = sanitize_node_spec(parts[1])
                 if spec:
                     return {"spec": spec, "source": ".tool-versions", "raw": line.strip()}
+
+    if isinstance(readme_context, dict):
+        corpus_parts = [str(readme_context.get("summary") or "")]
+        for key in ("prerequisites", "architecture_notes", "setup_commands"):
+            vals = readme_context.get(key)
+            if isinstance(vals, list):
+                corpus_parts.extend(str(v) for v in vals)
+        corpus = "\n".join(corpus_parts)
+        src_path = readme_context.get("source_path") or "README.md"
+        for m in _README_NODE_RE.finditer(corpus):
+            op = m.group(1) or ""
+            v_prefix = m.group(2) or ""
+            ver_num = m.group(3)
+            suffix = m.group(4) or ""
+            matched_text = m.group(0)
+            # Avoid false positives on prose like "node 1" or "node 2" (cluster/graph nodes).
+            major = int(ver_num.split(".")[0])
+            explicit_node_js = "node.js" in matched_text.lower() or "nodejs" in matched_text.lower()
+            has_ver_marker = bool(op or v_prefix or suffix or "." in ver_num or "higher" in matched_text.lower() or "later" in matched_text.lower())
+            if major < 10 and not explicit_node_js:
+                continue
+            if not explicit_node_js and not has_ver_marker:
+                continue
+            if suffix == "+" or re.search(r"\bor\s+(?:higher|later|newer|above)\b", matched_text, re.I):
+                candidate = f">={ver_num}"
+            elif op:
+                candidate = f"{op}{ver_num}{suffix}"
+            else:
+                candidate = f"{ver_num}{suffix}"
+            spec = sanitize_node_spec(candidate)
+            if spec:
+                return {"spec": spec, "source": src_path, "raw": matched_text.strip()}
     return None
 
 
@@ -137,6 +214,7 @@ def ensure_js_env(
     *,
     manifest: dict | None = None,
     clone_blobs: dict[str, bytes] | None = None,
+    readme_context: dict | None = None,
 ) -> dict:
     """Probe Node.js and the repository's package manager (npm/pnpm/yarn/bun)."""
     ws = os.path.abspath(workspace_dir)
@@ -145,7 +223,7 @@ def ensure_js_env(
         p for p in ("package.json",)
         if p in manifest_paths or os.path.isfile(os.path.join(ws, p))
     ]
-    req = detect_node_requirement(ws, clone_blobs=clone_blobs)
+    req = detect_node_requirement(ws, clone_blobs=clone_blobs, readme_context=readme_context)
     req_spec = req["spec"] if req else None
     req_source = req["source"] if req else None
     pm = detect_js_package_manager(ws, manifest=manifest, clone_blobs=clone_blobs)
@@ -204,6 +282,14 @@ def ensure_js_env(
     elif not pm_ver:
         warning = f"Package manager '{pm}' not found on PATH."
 
+    install_hint = build_js_install_hint(
+        node_ver=node_ver,
+        req_spec=req_spec,
+        ver_match=ver_match,
+        pm=pm,
+        pm_ver=pm_ver,
+    )
+
     return {
         "kind": "js_ts_jsx_tsx",
         "label": "Node.js / JS Toolchain",
@@ -219,6 +305,7 @@ def ensure_js_env(
         "checks": checks,
         "missing_tools": missing_tools,
         "warning": warning,
+        "install_hint": install_hint,
         "can_install_deps": bool(dep_files),
         "deps_installed": os.path.isdir(os.path.join(ws, "node_modules")),
     }

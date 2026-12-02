@@ -11,6 +11,15 @@ import sys
 
 VENV_REL_DIR = os.path.join(".hollowgit", "venv")
 
+CONTAINER_CONFIG_FILES = (
+    ".devcontainer/devcontainer.json",
+    "Dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+)
+
 _SECRET_ENV_SUBSTRINGS = (
     "API_KEY",
     "SECRET",
@@ -272,3 +281,23 @@ def detect_environment(python_bin: str | None = None) -> dict:
     ]
     ready = all(c["ok"] for c in checks if c["required"])
     return {"ready": ready, "checks": checks}
+
+
+def detect_container_files(workspace_dir: str, manifest: dict | None = None) -> dict | None:
+    """Detect devcontainer / Dockerfile / Compose files in the repository and probe Docker."""
+    ws = os.path.abspath(workspace_dir) if workspace_dir else ""
+    manifest_paths = {f["path"] for f in (manifest or {}).get("files", [])}
+    found: list[str] = []
+    for rel in CONTAINER_CONFIG_FILES:
+        if rel in manifest_paths or (ws and os.path.isfile(os.path.join(ws, *rel.split("/")))):
+            found.append(rel)
+    if not found:
+        return None
+    docker_ok, docker_ver = _probe_cmd(["docker", "--version"])
+    return {
+        "files": found,
+        "has_devcontainer": ".devcontainer/devcontainer.json" in found,
+        "has_dockerfile": "Dockerfile" in found,
+        "docker_ready": docker_ok,
+        "docker_version": docker_ver if docker_ok else None,
+    }
