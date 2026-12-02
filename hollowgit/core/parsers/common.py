@@ -9,6 +9,8 @@ from functools import lru_cache
 
 from tree_sitter import Language, Parser
 
+import tree_sitter_c
+import tree_sitter_cpp
 import tree_sitter_css
 import tree_sitter_html
 import tree_sitter_javascript
@@ -16,6 +18,8 @@ import tree_sitter_python
 import tree_sitter_typescript
 
 
+C = "c"
+CPP = "cpp"
 PYTHON = "python"
 JAVASCRIPT = "javascript"
 TYPESCRIPT = "typescript"
@@ -72,6 +76,10 @@ class Import:
 def _parser(language: str) -> Parser:
     if language == PYTHON:
         lang = Language(tree_sitter_python.language())
+    elif language == C:
+        lang = Language(tree_sitter_c.language())
+    elif language == CPP:
+        lang = Language(tree_sitter_cpp.language())
     elif language in {JAVASCRIPT, "jsx"}:
         lang = Language(tree_sitter_javascript.language())
     elif language == TYPESCRIPT:
@@ -92,6 +100,8 @@ def parser_versions() -> dict[str, str]:
 
     return {
         "tree-sitter": getattr(tree_sitter, "__version__", "unknown"),
+        "c": "tree-sitter-c",
+        "cpp": "tree-sitter-cpp",
         "python": "tree-sitter-python",
         "javascript": "tree-sitter-javascript",
         "typescript": "tree-sitter-typescript",

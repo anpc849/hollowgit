@@ -1708,5 +1708,285 @@ class FullClientServerTests(unittest.TestCase):
         self.assertTrue(any(i.code == "E_SCHEMA" for i in issues))
 
 
+class CCppSupportTests(unittest.TestCase):
+    def test_c_and_cpp_classification_and_header_disambiguation(self):
+        from hollowgit.core import classify
+
+        c_hdr = b"#ifndef MATH_H\n#define MATH_H\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nint add(int a, int b);\n#ifdef __cplusplus\n}\n#endif\n#endif\n"
+        cpp_hdr = b"#pragma once\n#include <vector>\nnamespace app {\nclass Box { public: int size() const; };\n}\n"
+
+        self.assertEqual(classify.classify("src/main.c", b"int main(void) { return 0; }\n"), "source")
+        self.assertEqual(classify.language("src/main.c", b"int main(void) { return 0; }\n", "source"), "c")
+        self.assertEqual(classify.language("include/math.h", c_hdr, "source"), "c")
+        self.assertEqual(classify.language("include/box.h", cpp_hdr, "source"), "cpp")
+        for ext in (".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".inl"):
+            self.assertEqual(classify.classify(f"src/file{ext}", b"int x = 1;\n"), "source")
+            self.assertEqual(classify.language(f"src/file{ext}", b"int x = 1;\n", "source"), "cpp")
+
+        self.assertEqual(classify.role("src/main.c", "source"), "entry")
+        self.assertEqual(classify.role("src/main.cpp", "source"), "entry")
+        self.assertEqual(classify.role("include/math.h", "source"), "utility")
+        self.assertEqual(classify.role("tests/math_test.cpp", "source"), "test")
+        self.assertEqual(classify.role("test_math.c", "source"), "test")
+
+        for cfg in ("CMakeLists.txt", "Makefile", "GNUmakefile", "meson.build", "vcpkg.json"):
+            cls = classify.classify(cfg, b"all:\n\t@echo ok\n")
+            self.assertEqual(cls, "config")
+            self.assertEqual(classify.role(cfg, cls), "bootstrap")
+            self.assertTrue(classify.path_is_authorable(cfg, cls, "bootstrap"))
+
+    def test_c_and_cpp_ast_equality_prefix_and_diff(self):
+        c_target = (
+            b"/* header comment */\n"
+            b"#include <stdio.h>\n"
+            b"#define SCALE 2\n"
+            b"static const unsigned long add_scaled(int *a, int b) {\n"
+            b"    // compute sum\n"
+            b"    int v = *a + b++;\n"
+            b"    return (unsigned long)(v * SCALE);\n"
+            b"}\n"
+        )
+        c_ok = (
+            b"#include <stdio.h>\n"
+            b"#define SCALE   2\n"
+            b"static const unsigned long add_scaled(int* a, int b)\n"
+            b"{\n"
+            b"  int v = *a + b++;\n"
+            b"  return (unsigned long)(v * SCALE);\n"
+            b"}\n"
+        )
+        self.assertTrue(parsers.ast_equal("c", c_ok, c_target))
+        self.assertFalse(parsers.ast_equal("c", c_ok.replace(b"b++", b"++b"), c_target))
+        self.assertFalse(parsers.ast_equal("c", c_ok.replace(b"unsigned long", b"signed long"), c_target))
+        self.assertFalse(parsers.ast_equal("c", c_ok.replace(b"const ", b"volatile "), c_target))
+        self.assertFalse(parsers.ast_equal("c", c_ok.replace(b"SCALE   2", b"SCALE 3"), c_target))
+        self.assertFalse(parsers.ast_equal("c", b"#ifdef FOO\nint x = 1;\n#endif\n", b"#ifndef FOO\nint x = 1;\n#endif\n"))
+        self.assertFalse(parsers.ast_equal("c", b"char c = 'a';\n", b"char c = 'b';\n"))
+
+        c_bug = c_ok.replace(b"* SCALE", b"+ SCALE")
+        diff_msg = parsers.ast_diff_detail("c", c_bug, c_target)
+        self.assertIsNotNone(diff_msg)
+        self.assertIn("line 6", diff_msg)
+        syn_msg = parsers.ast_diff_detail("c", b"int bad( {\n    return 0;\n}\n", c_target)
+        self.assertIn("syntax error at line 1", syn_msg)
+
+        cpp_target = (
+            b"namespace app {\n"
+            b"class Box {\n"
+            b"public:\n"
+            b"    virtual int get(const int& x) const { return x; }\n"
+            b"};\n"
+            b"auto make(int&& v) { return [&v](int k) { return v + k; }; }\n"
+            b"}\n"
+        )
+        cpp_ok = (
+            b"// C++ implementation\n"
+            b"namespace app {\n"
+            b"class Box {\n"
+            b"public:\n"
+            b"  virtual int get(const int &x) const {\n"
+            b"    return x;\n"
+            b"  }\n"
+            b"};\n"
+            b"auto make(int &&v) {\n"
+            b"  return [&v](int k) { return v + k; };\n"
+            b"}\n"
+            b"}\n"
+        )
+        self.assertTrue(parsers.ast_equal("cpp", cpp_ok, cpp_target))
+        self.assertFalse(parsers.ast_equal("cpp", cpp_ok.replace(b"virtual ", b""), cpp_target))
+        self.assertFalse(parsers.ast_equal("cpp", cpp_ok.replace(b"int &&v", b"int &v"), cpp_target))
+        self.assertFalse(parsers.ast_equal("cpp", cpp_ok.replace(b"[&v]", b"[v]"), cpp_target))
+        self.assertFalse(parsers.ast_equal("cpp", b"int *p = nullptr;\n", b"int *p = NULL;\n"))
+
+        # Container-aware prefix matching inside a namespace (append_in slice)
+        ns_prefix = b"namespace app {\nint first(int x) { return x + 1; }\n"
+        ns_full = b"namespace app {\nint first(int x) { return x + 1; }\nint second(int x) { return x + 2; }\n}\n"
+        ns_regressed = b"namespace app {\nint first(int x) { return x + 9; }\nint second(int x) { return x + 2; }\n}\n"
+        self.assertTrue(parsers.ast_prefix_equal("cpp", ns_full, ns_prefix, allow_container_closure=True))
+        self.assertFalse(parsers.ast_prefix_equal("cpp", ns_regressed, ns_prefix, allow_container_closure=True))
+
+    def test_c_and_cpp_symbols_includes_and_directives(self):
+        cpp_src = (
+            b"#ifndef WIDGET_HPP\n"
+            b"#define WIDGET_HPP\n"
+            b"#include <vector>\n"
+            b"#include \"core/base.hpp\"\n"
+            b"#include <myproj/config.h>\n"
+            b"extern \"C\" {\n"
+            b"    void c_entry(void);\n"
+            b"}\n"
+            b"namespace ui {\n"
+            b"using Id = unsigned long;\n"
+            b"template <typename T>\n"
+            b"class Widget {\n"
+            b"public:\n"
+            b"    int render(T v) { return 0; } // NOLINT(readability-convert-member-functions-to-static)\n"
+            b"};\n"
+            b"}\n"
+            b"#endif\n"
+        )
+        files = {"src/widget.hpp", "include/core/base.hpp", "include/myproj/config.h"}
+        imports, warnings = parsers.module_imports("cpp", cpp_src, "src/widget.hpp", files)
+        self.assertEqual(warnings, [])
+        by_raw = {i.raw: i for i in imports}
+        self.assertTrue(by_raw["vector"].external)
+        self.assertIsNone(by_raw["vector"].resolved_path)
+        self.assertEqual(by_raw["core/base.hpp"].resolved_path, "include/core/base.hpp")
+        self.assertFalse(by_raw["core/base.hpp"].external)
+        self.assertEqual(by_raw["myproj/config.h"].resolved_path, "include/myproj/config.h")
+
+        syms = parsers.module_symbols("cpp", cpp_src)
+        sym_pairs = {(s.name, s.kind, s.parent) for s in syms}
+        self.assertIn(("WIDGET_HPP", "macro", None), sym_pairs)
+        self.assertIn(("c_entry", "function", None), sym_pairs)
+        self.assertIn(("ui", "namespace", None), sym_pairs)
+        self.assertIn(("Id", "type", "ui"), sym_pairs)
+        self.assertIn(("Widget", "class", "ui"), sym_pairs)
+        self.assertIn(("render", "method", "Widget"), sym_pairs)
+        widget_sym = next(s for s in syms if s.name == "Widget")
+        self.assertEqual(widget_sym.start_line, 11)  # widened to include template <typename T>
+
+        dirs = parsers.directives("cpp", cpp_src)
+        self.assertEqual(len(dirs), 1)
+        self.assertEqual(dirs[0]["kind"], "c-line")
+        self.assertIn("NOLINT", dirs[0]["text"])
+
+    def test_c_and_cpp_end_to_end_manifest_plan_and_session(self):
+        from hollowgit.core.plan import build_plan_from_manifest
+
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. C++ repo with CMakeLists.txt (enable_testing), ambiguous .h header (C++ ref param),
+            #    #include dependency chain, and a >420-line namespace file for multi-slice verification.
+            cpp_repo = os.path.join(tmp, "cpp_repo")
+            for sub in ("include", "src", "tests"):
+                os.makedirs(os.path.join(cpp_repo, sub), exist_ok=True)
+
+            with open(os.path.join(cpp_repo, "CMakeLists.txt"), "w", encoding="utf-8") as f:
+                f.write(
+                    "cmake_minimum_required(VERSION 3.16)\n"
+                    "project(calc LANGUAGES CXX)\n"
+                    "enable_testing()\n"
+                    "add_executable(calc_test src/calc.cpp src/ops.cpp tests/calc_test.cpp)\n"
+                    "add_test(NAME calc_test COMMAND calc_test)\n"
+                )
+            # No `class`/`namespace` keywords — relies on C++-repo parse fallback for `.h`!
+            with open(os.path.join(cpp_repo, "include", "calc.h"), "w", encoding="utf-8") as f:
+                f.write("#pragma once\nint add_ref(const int& a, int b);\n")
+            with open(os.path.join(cpp_repo, "src", "calc.cpp"), "w", encoding="utf-8") as f:
+                f.write("#include \"calc.h\"\nint add_ref(const int& a, int b) {\n    return a + b;\n}\n")
+            with open(os.path.join(cpp_repo, "src", "main.cpp"), "w", encoding="utf-8") as f:
+                f.write("#include <iostream>\n#include \"calc.h\"\nint main() {\n    std::cout << add_ref(2, 3) << \"\\n\";\n    return 0;\n}\n")
+            with open(os.path.join(cpp_repo, "tests", "calc_test.cpp"), "w", encoding="utf-8") as f:
+                f.write("#include \"calc.h\"\nint main() {\n    return add_ref(2, 3) == 5 ? 0 : 1;\n}\n")
+
+            ops_lines = ["namespace ops {"]
+            for idx in range(60):
+                ops_lines.extend([
+                    f"int op_{idx}(int x) {{",
+                    f"    int a = x + {idx};",
+                    "    int b = a * 2;",
+                    "    int c = b - 1;",
+                    "    int d = c + 3;",
+                    "    int e = d ^ 1;",
+                    "    return e;",
+                    "}",
+                ])
+            ops_lines.append("}")
+            with open(os.path.join(cpp_repo, "src", "ops.cpp"), "w", encoding="utf-8") as f:
+                f.write("\n".join(ops_lines) + "\n")
+
+            subprocess.run(["git", "init", "-b", "main", cpp_repo], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+            subprocess.run(["git", "-C", cpp_repo, "add", "."], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+            subprocess.run(["git", "-C", cpp_repo, "commit", "-m", "init cpp repo"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+
+            ext = manifest.build_manifest(cpp_repo)
+            self.assertEqual(validate.validate_manifest(ext.manifest), [])
+            by_path = {f["path"]: f for f in ext.manifest["files"]}
+            self.assertEqual(by_path["include/calc.h"]["language"], "cpp")
+            self.assertEqual(by_path["src/calc.cpp"]["language"], "cpp")
+            self.assertTrue(any(c["command"] == "ctest --test-dir build --output-on-failure" for c in ext.manifest["tooling"]["test_commands"]))
+
+            plan = build_plan_from_manifest(ext.manifest, blobs=ext.blobs)
+            self.assertEqual(validate.validate_plan(plan, ext.manifest, blobs=ext.blobs), [])
+            task_paths = [t["target"]["files"][0]["path"] for t in plan["tasks"]]
+            self.assertLess(task_paths.index("include/calc.h"), task_paths.index("src/calc.cpp"))
+            self.assertLess(task_paths.index("include/calc.h"), task_paths.index("src/main.cpp"))
+            ops_slices = [t for t in plan["tasks"] if t["target"]["files"][0]["path"] == "src/ops.cpp"]
+            self.assertGreater(len(ops_slices), 1)
+            self.assertEqual(len(plan["milestones"]), 1)
+            self.assertEqual([c["kind"] for c in plan["milestones"][0]["commands"]], ["build", "build", "test"])
+
+            # Verify full local session + save-time AST checks + non-regressing multi-slice prefix check
+            ws_cpp = os.path.join(tmp, "ws_cpp")
+            storage_cpp = os.path.join(tmp, "storage_cpp")
+            state = init_session(
+                cpp_repo, ws_cpp, server_url="local", storage_dir=storage_cpp,
+                teaching_mode="deterministic", enable_milestones=False, setup_venv=False,
+            )
+            self.assertEqual(state["repo_env"]["kind"] if "repo_env" in state else state["session"]["repo_env"]["kind"], "none")
+            for task in state["tasks"]:
+                if task["path"] == "src/ops.cpp":
+                    continue
+                detail = get_task_detail(ws_cpp, task["id"])
+                if task["path"] == "src/calc.cpp":
+                    # Wrong code fails first
+                    bad = save_and_check_file(ws_cpp, task["path"], content='#include "calc.h"\nint add_ref(const int& a, int b) { return a - b; }\n', task_id=task["id"])
+                    self.assertFalse(bad["ok"])
+                    # Equivalent code with custom comments & whitespace passes
+                    good = save_and_check_file(ws_cpp, task["path"], content='// learner comment\n#include "calc.h"\nint add_ref(const int &a, int b) {\n  return a + b;\n}\n', task_id=task["id"])
+                    self.assertTrue(good["ok"], good)
+                else:
+                    res = save_and_check_file(ws_cpp, task["path"], content=detail["expected_prefix"], task_id=task["id"])
+                    self.assertTrue(res["ok"], f"{task['path']} failed: {res}")
+
+            ops_tasks = [t for t in state["tasks"] if t["path"] == "src/ops.cpp"]
+            first_detail = get_task_detail(ws_cpp, ops_tasks[0]["id"])
+            res1 = save_and_check_file(ws_cpp, "src/ops.cpp", content=first_detail["expected_prefix"], task_id=ops_tasks[0]["id"])
+            self.assertTrue(res1["ok"], res1)
+            second_detail = get_task_detail(ws_cpp, ops_tasks[1]["id"])
+            res2 = save_and_check_file(ws_cpp, "src/ops.cpp", content=second_detail["expected_prefix"], task_id=ops_tasks[1]["id"])
+            self.assertTrue(res2["ok"], res2)
+            self.assertEqual(res2["regressed"], [])
+
+            # 2. Pure C repo with Makefile test target
+            c_repo = os.path.join(tmp, "c_repo")
+            os.makedirs(os.path.join(c_repo, "include"), exist_ok=True)
+            os.makedirs(os.path.join(c_repo, "src"), exist_ok=True)
+            with open(os.path.join(c_repo, "Makefile"), "w", encoding="utf-8") as f:
+                f.write("all:\n\t@echo build\ntest:\n\t@echo test\n")
+            with open(os.path.join(c_repo, "include", "sum.h"), "w", encoding="utf-8") as f:
+                f.write("#ifndef SUM_H\n#define SUM_H\nint sum_pair(int a, int b);\n#endif\n")
+            with open(os.path.join(c_repo, "src", "sum.c"), "w", encoding="utf-8") as f:
+                f.write("#include \"sum.h\"\nint sum_pair(int a, int b) { return a + b; }\n")
+            with open(os.path.join(c_repo, "src", "main.c"), "w", encoding="utf-8") as f:
+                f.write("#include <stdio.h>\n#include \"sum.h\"\nint main(void) { printf(\"%d\\n\", sum_pair(1, 2)); return 0; }\n")
+
+            subprocess.run(["git", "init", "-b", "main", c_repo], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+            subprocess.run(["git", "-C", c_repo, "add", "."], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+            subprocess.run(["git", "-C", c_repo, "commit", "-m", "init c repo"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+
+            c_ext = manifest.build_manifest(c_repo)
+            self.assertEqual(validate.validate_manifest(c_ext.manifest), [])
+            c_by_path = {f["path"]: f for f in c_ext.manifest["files"]}
+            self.assertEqual(c_by_path["include/sum.h"]["language"], "c")
+            self.assertEqual(c_by_path["src/sum.c"]["language"], "c")
+            self.assertEqual(c_ext.manifest["tooling"]["test_commands"][0]["command"], "make test")
+            c_plan = build_plan_from_manifest(c_ext.manifest, blobs=c_ext.blobs)
+            self.assertEqual(validate.validate_plan(c_plan, c_ext.manifest, blobs=c_ext.blobs), [])
+            c_order = [t["target"]["files"][0]["path"] for t in c_plan["tasks"]]
+            self.assertEqual(c_order[0], "Makefile")
+            self.assertLess(c_order.index("include/sum.h"), c_order.index("src/sum.c"))
+            self.assertLess(c_order.index("include/sum.h"), c_order.index("src/main.c"))
+
+
 if __name__ == "__main__":
     unittest.main()

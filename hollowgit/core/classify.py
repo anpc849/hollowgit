@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 LOCKFILES = {
     "package-lock.json",
@@ -24,11 +25,34 @@ ASSET_EXT = {
 }
 
 SOURCE_EXT = {
+    ".c": "c", ".h": "c",
+    ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".c++": "cpp",
+    ".hpp": "cpp", ".hh": "cpp", ".hxx": "cpp", ".h++": "cpp",
+    ".inl": "cpp", ".ipp": "cpp", ".tpp": "cpp",
     ".py": "python", ".pyi": "python",
     ".js": "javascript", ".jsx": "jsx", ".mjs": "javascript", ".cjs": "javascript",
     ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx",
     ".html": "html", ".htm": "html", ".css": "css",
 }
+
+_CPP_HEADER_HINT_RE = re.compile(
+    rb"(?:"
+    rb"\bnamespace\s+[A-Za-z_{]"
+    rb"|\btemplate\s*<"
+    rb"|\bclass\s+[A-Za-z_]\w*\s*(?:final\s*)?[:{]"
+    rb"|\bstd::"
+    rb"|\busing\s+namespace\b"
+    rb"|\bconstexpr\b"
+    rb"|\bnullptr\b"
+    rb"|^[ \t]*(?:public|private|protected)[ \t]*:"
+    rb"|^[ \t]*#[ \t]*include[ \t]*<(?:"
+    rb"iostream|vector|string|string_view|memory|map|unordered_map|set|unordered_set|"
+    rb"algorithm|functional|optional|variant|span|filesystem|thread|mutex|atomic|"
+    rb"utility|tuple|array|chrono|sstream|fstream|cstdint|cstddef|cstdio|cstdlib|cstring"
+    rb")>"
+    rb")",
+    re.M,
+)
 
 LANGUAGE_BY_EXT = {
     **SOURCE_EXT,
@@ -43,7 +67,8 @@ CONFIG_NAMES = {
     "package.json", "tsconfig.json", "jsconfig.json",
     "requirements.txt", "pyproject.toml", "setup.py", "setup.cfg",
     "Pipfile", "poetry.lock", "Dockerfile", "docker-compose.yml",
-    "docker-compose.yaml", "Makefile",
+    "docker-compose.yaml", "Makefile", "GNUmakefile",
+    "CMakeLists.txt", "meson.build", "vcpkg.json",
 }
 CONFIG_PREFIXES = ("next.config.", "tailwind.config.", "postcss.config.")
 CONFIG_EXT = {".json", ".jsonc", ".yml", ".yaml", ".toml", ".ini", ".cfg"}
@@ -68,7 +93,7 @@ GENERATED_MARKERS = (
 )
 
 BINARY_EXT = ASSET_EXT | {
-    ".exe", ".dll", ".so", ".dylib", ".a", ".o", ".class", ".jar",
+    ".exe", ".dll", ".so", ".dylib", ".a", ".o", ".obj", ".lib", ".out", ".class", ".jar",
     ".7z", ".gz", ".tar", ".bz2", ".xz", ".db", ".sqlite",
 }
 
@@ -142,11 +167,15 @@ def classify(path: str, data: bytes, mode: str = "100644") -> str:
 def language(path: str, data: bytes, cls: str) -> str:
     if cls == "asset" or is_binary(data, path):
         return "binary"
+    if basename(path) in LEGAL_NAMES or basename(path) in {
+        "Dockerfile", "Makefile", "GNUmakefile", "CMakeLists.txt", "meson.build",
+    }:
+        return "text"
     e = ext(path)
+    if e == ".h":
+        return "cpp" if _CPP_HEADER_HINT_RE.search(data[:65536]) else "c"
     if e in LANGUAGE_BY_EXT:
         return LANGUAGE_BY_EXT[e]
-    if basename(path) in LEGAL_NAMES or basename(path) in {"Dockerfile", "Makefile"}:
-        return "text"
     if cls == "unknown":
         return "unknown"
     return "text"
@@ -171,7 +200,9 @@ def role(path: str, cls: str) -> str:
         return "unknown"
     if (
         "/tests/" in lower or lower.startswith("tests/")
-        or name.startswith("test_") or name.endswith("_test.py")
+        or "/test/" in lower or lower.startswith("test/")
+        or name.startswith("test_")
+        or name.endswith(("_test.py", "_test.c", "_test.cpp", "_test.cc", "_test.cxx"))
         or ".test." in lower or ".spec." in lower
     ):
         return "test"
@@ -182,9 +213,15 @@ def role(path: str, cls: str) -> str:
         "not-found", "default", "route",
     }:
         return "entry"
-    if name in {"main.py", "main.js", "main.ts", "__main__.py", "index.js", "index.ts", "index.html"}:
+    if name in {
+        "main.py", "main.js", "main.ts", "main.c", "main.cpp", "main.cc", "main.cxx",
+        "__main__.py", "index.js", "index.ts", "index.html",
+    }:
         return "entry"
-    if lower.startswith(("utils/", "lib/", "src/lib/", "src/utils/", "src/hooks/", "scripts/", "card/lib/")):
+    if lower.startswith((
+        "utils/", "lib/", "src/lib/", "src/utils/", "src/hooks/", "scripts/", "card/lib/",
+        "include/", "inc/", "headers/",
+    )):
         return "utility"
     if lower.startswith(("cli/", "src/app/", "src/pages/")) and (
         name.split(".", 1)[0] in {
@@ -219,6 +256,7 @@ def excluded_reason(cls: str, path: str, data: bytes, mode: str = "100644") -> s
 RUN_CRITICAL_CONFIG_NAMES = {
     "package.json", "tsconfig.json", "jsconfig.json",
     "requirements.txt", "pyproject.toml", "Cargo.toml", "go.mod",
+    "CMakeLists.txt", "Makefile", "GNUmakefile", "meson.build", "vcpkg.json",
     "next.config.js", "next.config.mjs", "next.config.ts",
     "postcss.config.js", "postcss.config.mjs", "postcss.config.cjs",
     "tailwind.config.js", "tailwind.config.ts", "tailwind.config.mjs",

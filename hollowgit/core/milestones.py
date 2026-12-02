@@ -82,10 +82,13 @@ def _minimal_env(workspace: str, venv_dir: str | None = None) -> dict[str, str]:
         extra_paths.extend([os.path.join(system_root, "System32"), system_root])
     else:
         extra_paths.extend([bindir, "/usr/local/bin", "/usr/bin", "/bin"])
-    # Preserve Node bin dir if present on PATH so npm/bun/node test commands work.
+    # Preserve Node and C/C++ toolchain bin dirs if present on PATH so test/build commands work.
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         low = entry.lower()
-        if entry and ("nvm" in low or "node" in low or "bun" in low or "npm" in low or "pnpm" in low or "yarn" in low) and entry not in extra_paths:
+        if entry and any(
+            tok in low
+            for tok in ("nvm", "node", "bun", "npm", "pnpm", "yarn", "cmake", "mingw", "msys", "llvm", "clang", "ninja")
+        ) and entry not in extra_paths:
             extra_paths.append(entry)
     env = {
         "PATH": os.pathsep.join(extra_paths),

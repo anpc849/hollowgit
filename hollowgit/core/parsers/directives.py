@@ -7,10 +7,10 @@ import io
 import re
 import tokenize
 
-from .common import JAVASCRIPT, PYTHON, TSX, TYPESCRIPT, tree
+from .common import C, CPP, JAVASCRIPT, PYTHON, TSX, TYPESCRIPT, tree
 
 
-DIRECTIVE_LANGUAGES = {PYTHON, JAVASCRIPT, TYPESCRIPT, TSX, "jsx"}
+DIRECTIVE_LANGUAGES = {C, CPP, PYTHON, JAVASCRIPT, TYPESCRIPT, TSX, "jsx"}
 
 
 def _normalise_directive_text(text: str) -> str:
@@ -71,6 +71,23 @@ def _directive_kind(text: str, language: str, line: int) -> str | None:
         body = stripped.lstrip("#").strip()
         if re.match(r"^(type:|noqa\b|pylint:|pyright:|mypy:|fmt:|isort:|pragma\b)", body):
             return "python-line"
+        return None
+    if language in {C, CPP}:
+        if stripped.startswith("//"):
+            body = stripped[2:].lstrip()
+            if re.match(
+                r"^(NOLINT(?:NEXTLINE|BEGIN|END)?\b|clang-format\s+(?:off|on)\b|LCOV_EXCL_\w+\b)",
+                body,
+            ):
+                return "c-line"
+            return None
+        if stripped.startswith("/*"):
+            if re.match(
+                r"^/\*+\s*(?:NOLINT(?:NEXTLINE|BEGIN|END)?\b|clang-format\s+(?:off|on)\b|LCOV_EXCL_\w+\b|fallthrough\b)",
+                stripped,
+                re.I,
+            ):
+                return "c-block"
         return None
     if stripped.startswith("//"):
         body = stripped[2:].lstrip()
@@ -169,7 +186,7 @@ def _tree_directives(language: str, data: bytes) -> list[dict]:
                     node.start_byte,
                 ))
             return
-        if node.type == "string":
+        if node.type in {"string", "string_literal", "raw_string_literal"}:
             code_tokens.append((
                 "STRING", "", node.start_byte, node.end_byte,
                 node.start_point[0] + 1, node.end_point[0] + 1,

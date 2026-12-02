@@ -489,6 +489,7 @@ def run_checks(
                     expected = blobs[path][: target_file["source_ref"]["end_byte"]]
                     language = lang_by_path.get(path, "unknown")
                     allow_closure = language in {
+                        parsers.C, parsers.CPP,
                         parsers.JAVASCRIPT, parsers.TYPESCRIPT, parsers.TSX, "jsx",
                     }
                     ok = parsers.compare_code(

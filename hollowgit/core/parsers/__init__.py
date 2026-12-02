@@ -16,7 +16,10 @@ from .ast_match import (
     parse_ok,
     parse_status,
 )
+from .c_cpp import c_cpp_imports, c_cpp_symbols, resolve_c_include
 from .common import (
+    C,
+    CPP,
     CSS,
     HTML,
     JAVASCRIPT,
@@ -56,6 +59,8 @@ def module_imports(language: str, data: bytes, path: str, files: set[str],
                    aliases: list[tuple[str, str]] | None = None) -> tuple[list[Import], list[str]]:
     if language == PYTHON:
         return python_imports(data, path, files)
+    if language in {C, CPP}:
+        return c_cpp_imports(data, path, files, language)
     if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"}:
         return js_imports(data, path, files, language, aliases)
     if language == CSS:
@@ -68,6 +73,8 @@ def module_imports(language: str, data: bytes, path: str, files: set[str],
 def module_symbols(language: str, data: bytes) -> list[Symbol]:
     if language == PYTHON:
         return python_symbols(data)
+    if language in {C, CPP}:
+        return c_cpp_symbols(data, language)
     if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"}:
         return js_symbols(data, language)
     if language == CSS:
@@ -84,6 +91,8 @@ def module_aliases(language: str, data: bytes) -> list[tuple[str, str]]:
 
 
 __all__ = [
+    "C",
+    "CPP",
     "CSS",
     "DEFAULT_COMPARE_MODE",
     "DIRECTIVE_LANGUAGES",
@@ -99,6 +108,8 @@ __all__ = [
     "ast_diff_detail",
     "ast_equal",
     "ast_prefix_equal",
+    "c_cpp_imports",
+    "c_cpp_symbols",
     "canonical_ast",
     "compare_code",
     "css_imports",
@@ -123,6 +134,7 @@ __all__ = [
     "python_ast_prefix_equal",
     "python_imports",
     "python_symbols",
+    "resolve_c_include",
     "resolve_js_path",
     "text_equal",
     "text_normalise",

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import re
 
+from .c_cpp import C_CPP_LANGUAGES, c_cpp_canonical_node, c_cpp_closure_candidates
 from .common import (
+    C,
+    CPP,
     CSS,
     HTML,
     JAVASCRIPT,
@@ -31,6 +34,11 @@ LEAF_TEXT_TYPES = {
     "jsx_identifier", "tag_name", "attribute_name", "namespace_name", "function_name",
     "property_name", "class_name", "string_fragment", "string_content", "escape_sequence",
     "unit", "keyframes_name", "css_property_name",
+    # C / C++ leaf tokens
+    "primitive_type", "type_qualifier", "storage_class_specifier", "access_specifier",
+    "virtual_specifier", "field_identifier", "namespace_identifier", "destructor_name",
+    "operator_name", "character", "raw_string_content", "system_lib_string",
+    "preproc_directive", "preproc_arg", "null",
 }
 
 
@@ -74,11 +82,16 @@ def parse_ok(data: bytes, language: str, allow_container_closure: bool = False) 
         result2 = tree(language, candidate)
         if not result2.root_node.has_error:
             return True, {"synthetic_closure": True, "appended_closing_braces": max(0, opens)}
+    if allow_container_closure and language in C_CPP_LANGUAGES:
+        for candidate in c_cpp_closure_candidates(data):
+            result2 = tree(language, candidate)
+            if not result2.root_node.has_error:
+                return True, {"synthetic_closure": True}
     return False, {"reason": "parse_error"}
 
 
 def parse_status(language: str, data: bytes, allow_container_closure: bool = False) -> dict:
-    if language in {PYTHON, JAVASCRIPT, TYPESCRIPT, TSX, "jsx", HTML, CSS}:
+    if language in {C, CPP, PYTHON, JAVASCRIPT, TYPESCRIPT, TSX, "jsx", HTML, CSS}:
         ok, meta = parse_ok(data, language, allow_container_closure)
         return {"ok": ok, **meta}
     return {"ok": True, "skipped": True}
@@ -98,6 +111,9 @@ def _canonical_node(language: str, data: bytes, node):
     ntype = node.type
     if ntype in {"comment", "html_comment", "line_comment", "block_comment"}:
         return None
+    handled, c_cpp_val = c_cpp_canonical_node(language, data, node, _canonical_node)
+    if handled:
+        return c_cpp_val
     if ntype in {"parenthesized_expression"}:
         inner = [
             c for c in node.named_children
@@ -163,16 +179,35 @@ def _canonical_node(language: str, data: bytes, node):
     return (ntype, children)
 
 
+def _apply_container_closure(language: str, data: bytes) -> bytes:
+    if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"}:
+        try:
+            if tree(language, data).root_node.has_error:
+                return _close_braces(data)
+        except Exception:
+            return _close_braces(data)
+        return data
+    if language in C_CPP_LANGUAGES:
+        try:
+            if not tree(language, data).root_node.has_error:
+                return data
+        except Exception:
+            pass
+        for candidate in c_cpp_closure_candidates(data):
+            try:
+                if not tree(language, candidate).root_node.has_error:
+                    return candidate
+            except Exception:
+                continue
+    return data
+
+
 def canonical_ast(language: str, data: bytes, allow_container_closure: bool = False):
     data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     if language == CSS:
         data = _css_parse_data(data)
-    if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"} and allow_container_closure:
-        try:
-            if tree(language, data).root_node.has_error:
-                data = _close_braces(data)
-        except Exception:
-            data = _close_braces(data)
+    if allow_container_closure:
+        data = _apply_container_closure(language, data)
     try:
         result = tree(language, data)
     except ValueError:
@@ -230,21 +265,16 @@ def ast_diff_detail(
     """Return a language-aware AST mismatch description with an accurate line number."""
     if language == PYTHON:
         return python_ast_diff_detail(actual, expected)
-    if language not in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx", CSS}:
+    if language not in {C, CPP, JAVASCRIPT, TYPESCRIPT, TSX, "jsx", CSS}:
         return None
     a_data = actual.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     e_data = expected.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     if language == CSS:
         a_data = _css_parse_data(a_data)
         e_data = _css_parse_data(e_data)
-    if language in {JAVASCRIPT, TYPESCRIPT, TSX, "jsx"} and allow_container_closure:
-        try:
-            if tree(language, a_data).root_node.has_error:
-                a_data = _close_braces(a_data)
-            if tree(language, e_data).root_node.has_error:
-                e_data = _close_braces(e_data)
-        except Exception:
-            pass
+    if allow_container_closure:
+        a_data = _apply_container_closure(language, a_data)
+        e_data = _apply_container_closure(language, e_data)
     try:
         a_tree = tree(language, a_data)
         e_tree = tree(language, e_data)
@@ -267,6 +297,29 @@ def ast_equal(language: str, actual: bytes, expected: bytes,
     return left is not None and left == right
 
 
+def _tuple_prefix_match(left, right) -> bool:
+    if left is None:
+        return False
+    if left == right:
+        return True
+    if (
+        isinstance(left, tuple) and isinstance(right, tuple)
+        and len(left) == len(right) and len(left) >= 2
+        and left[:-1] == right[:-1]
+        and isinstance(left[-1], tuple) and isinstance(right[-1], tuple)
+    ):
+        left_kids = left[-1]
+        right_kids = right[-1]
+        n = len(right_kids)
+        if len(left_kids) < n:
+            return False
+        if left_kids[:n] == right_kids:
+            return True
+        if n >= 1 and left_kids[: n - 1] == right_kids[: n - 1]:
+            return _tuple_prefix_match(left_kids[n - 1], right_kids[n - 1])
+    return False
+
+
 def ast_prefix_equal(language: str, actual: bytes, expected: bytes,
                      allow_container_closure: bool = False) -> bool:
     """Return True if ``actual`` starts with the canonical AST statements of ``expected``."""
@@ -276,29 +329,14 @@ def ast_prefix_equal(language: str, actual: bytes, expected: bytes,
     if right is None:
         return False
 
-    def _matches(left) -> bool:
-        if left is None:
-            return False
-        if left == right:
-            return True
-        if (
-            isinstance(left, tuple) and len(left) == 2
-            and isinstance(right, tuple) and len(right) == 2
-            and left[0] == right[0]
-            and isinstance(left[1], tuple) and isinstance(right[1], tuple)
-        ):
-            n = len(right[1])
-            return len(left[1]) >= n and left[1][:n] == right[1]
-        return False
-
     left = canonical_ast(language, actual, allow_container_closure)
-    if _matches(left):
+    if _tuple_prefix_match(left, right):
         return True
     # Fallback when a later slice has an incomplete syntax error: try cutting at expected line count.
     act_lines = actual.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
     exp_line_count = len(expected.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"))
     if 0 < exp_line_count <= len(act_lines):
         cut_bytes = b"\n".join(act_lines[:exp_line_count])
-        if _matches(canonical_ast(language, cut_bytes, allow_container_closure)):
+        if _tuple_prefix_match(canonical_ast(language, cut_bytes, allow_container_closure), right):
             return True
     return False

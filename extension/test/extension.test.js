@@ -2433,3 +2433,37 @@ test("character-level typo diff & distinct Extra / Missing / Wrong decorations w
     blockCtrl.dispose();
   }
 });
+
+test("Ghost text treats C/C++ preprocessor directives as code, not comments", () => {
+  const target = [
+    "#pragma once",
+    "#include <stdio.h>",
+    "#define STR(x) #x",
+    "struct Point {",
+    "    int x;",
+    "};",
+  ].join("\n");
+
+  // Exact match on preprocessor lines (including `#x` stringize operator) advances cleanly.
+  const exactDoc = [
+    "#pragma once",
+    "#include <stdio.h>",
+    "#define STR(x) #x",
+    "",
+  ];
+  assert.equal(findLineMismatches(exactDoc, target, 3).length, 0);
+  const nextHint = computeGhostSuggestion(exactDoc, 3, 0, target, 2);
+  assert.equal(nextHint.kind, "inline");
+  assert.equal(nextHint.text, "struct Point {\n    int x;");
+
+  // A typo on `#include` must be reported as a mismatch instead of silently skipped as a `#` comment.
+  const typoDoc = [
+    "#pragma once",
+    "#include <stido.h>",
+    "#define STR(x) #x",
+  ];
+  const mismatches = findLineMismatches(typoDoc, target, 3);
+  assert.equal(mismatches.length, 1);
+  assert.equal(mismatches[0].docLine0, 1);
+  assert.equal(mismatches[0].targetLine, "#include <stdio.h>");
+});

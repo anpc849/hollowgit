@@ -315,7 +315,8 @@ def _estimate_tokens(text: str) -> int:
 
 
 _STRUCT_DEF_RE = re.compile(
-    r"^\s*(?:async\s+def|def|class|export\s+(?:default\s+)?(?:async\s+)?(?:function|class)|function|if\s+__name__\s*==)\b"
+    r"^\s*(?:async\s+def|def|class|struct|union|enum|namespace|template\s*<|typedef|using\s+\w+\s*=|#\s*define|"
+    r"export\s+(?:default\s+)?(?:async\s+)?(?:function|class)|function|if\s+__name__\s*==)\b"
 )
 
 

@@ -37,7 +37,17 @@ PHASES_JS = [
     ("p5", "Docs", "Documentation is provisioned by default."),
 ]
 
+PHASES_C = [
+    ("p0", "Bootstrap", "Add build configuration and project setup files."),
+    ("p1", "Headers & Utilities", "Define shared headers, types, and utility helpers."),
+    ("p2", "Core", "Implement the core C/C++ modules and data structures."),
+    ("p3", "Entry", "Build the application entry points and CLI."),
+    ("p4", "Tests", "Add the test suites after the code they exercise."),
+    ("p5", "Docs", "Documentation is provisioned by default."),
+]
+
 CODE_LANGUAGES = {
+    parsers.C, parsers.CPP,
     parsers.PYTHON, parsers.JAVASCRIPT, parsers.TYPESCRIPT, parsers.TSX, "jsx",
     parsers.CSS, parsers.HTML,
 }
@@ -190,15 +200,24 @@ def _file_role_rank(path: str, file_entry: dict) -> int:
     return ROLE_RANK.get(file_entry.get("role", "unknown"), 3)
 
 
-def _phase_for(path: str, file_entry: dict, js_profile: bool = False) -> str:
+def _phase_for(path: str, file_entry: dict, js_profile: bool = False, c_profile: bool = False) -> str:
     name = path.rsplit("/", 1)[-1]
     if name in {"__init__.py"} or path in {
         "requirements.txt", "package.json", "tsconfig.json", "jsconfig.json",
         "pyproject.toml", "Cargo.toml", "go.mod",
+        "CMakeLists.txt", "Makefile", "GNUmakefile", "meson.build", "vcpkg.json",
     } or name.startswith(("next.config.", "postcss.config.", "tailwind.config.")):
         return "p0"
-    if file_entry.get("role") == "test" or "/tests/" in path or path.startswith("tests/") or "/test/" in path:
-        return "p4" if js_profile else "p2"
+    if file_entry.get("role") == "test" or "/tests/" in path or path.startswith("tests/") or "/test/" in path or path.startswith("test/"):
+        return "p4" if (js_profile or c_profile) else "p2"
+    if c_profile:
+        if file_entry.get("class") == "doc":
+            return "p5"
+        if file_entry.get("role") == "entry":
+            return "p3"
+        if file_entry.get("role") == "utility" or classify.ext(path) in {".h", ".hpp", ".hh", ".hxx", ".h++", ".inl", ".ipp", ".tpp"}:
+            return "p1"
+        return "p2"
     if js_profile:
         if path.startswith(("src/lib/", "src/utils/", "src/hooks/", "scripts/", "card/lib/")):
             return "p1"
@@ -417,6 +436,8 @@ def _default_teaching(path: str, file_entry: dict, history_degraded: bool) -> di
 
 def _normalizer_for(language: str) -> str:
     return {
+        parsers.C: "c-tree-sitter-v1",
+        parsers.CPP: "cpp-tree-sitter-v1",
         parsers.PYTHON: "py-tree-sitter-v1",
         parsers.JAVASCRIPT: "js-tree-sitter-v1",
         parsers.TYPESCRIPT: "ts-tree-sitter-v1",
@@ -490,7 +511,7 @@ def _place_milestones(plan_tasks: list[dict], by_path: dict[str, dict], manifest
         "after_task_id": last["id"],
         "commands": [
             {
-                "kind": "test",
+                "kind": c.get("kind", "test"),
                 "command": c["command"],
                 "cwd": c.get("cwd", "."),
                 "timeout_s": 600,
@@ -571,6 +592,10 @@ def build_plan_from_manifest(
         f["language"] in {parsers.JAVASCRIPT, parsers.TYPESCRIPT, parsers.TSX, "jsx"}
         for f in source_files
     )
+    c_profile = (not js_profile) and any(
+        f["language"] in {parsers.C, parsers.CPP}
+        for f in source_files
+    )
 
     graph, graph_warnings = build_graph(authorable, by_path)
     sccs_before = [c for c in _strongly_connected(authorable, graph) if len(c) > 1]
@@ -578,11 +603,11 @@ def build_plan_from_manifest(
     sccs_after = [c for c in _strongly_connected(authorable, graph) if len(c) > 1]
     ordered_files = base_order(authorable, graph, by_path, ignore_history=history_degraded)
 
-    phase_defs = PHASES_JS if js_profile else PHASES_PY
+    phase_defs = PHASES_JS if js_profile else (PHASES_C if c_profile else PHASES_PY)
     phase_index = {pid: idx for idx, (pid, _, _) in enumerate(phase_defs)}
     phase_by_file: dict[str, str] = {}
     for path in ordered_files:
-        base_pid = _phase_for(path, by_path[path], js_profile=js_profile)
+        base_pid = _phase_for(path, by_path[path], js_profile=js_profile, c_profile=c_profile)
         dep_pids = [phase_by_file[d] for d in graph[path] if d in phase_by_file]
         if dep_pids:
             max_dep = max(dep_pids, key=lambda pid: phase_index[pid])
