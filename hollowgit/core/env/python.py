@@ -28,7 +28,11 @@ _SAFE_SPEC_RE = re.compile(r"^[0-9a-zA-Z.,<>=!~*\s]+$")
 def _needs_python_venv(manifest: dict | None, workspace_dir: str) -> bool:
     if manifest:
         for entry in manifest.get("files", []):
-            if entry.get("language") == "python" or entry.get("path") in {"pyproject.toml", "requirements.txt"}:
+            if entry.get("excluded_reason") is not None or entry.get("is_binary"):
+                continue
+            if entry.get("role") in {"fixture", "example", "agent-instruction"}:
+                continue
+            if entry.get("language") == "python" or entry.get("path") in {"pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile"}:
                 return True
     return any(
         os.path.isfile(os.path.join(workspace_dir, p))
@@ -205,10 +209,12 @@ def ensure_python_venv(
             shutil.rmtree(target, ignore_errors=True)
 
     existing_py = venv_python(ws)
+    can_install = any(f in dep_files for f in ("requirements.txt", "pyproject.toml"))
     if existing_py:
         actual_ver = probe_python_version(existing_py)
         return {
             "kind": "python",
+            "label": "Isolated Repo Env",
             "ready": True,
             "path": target,
             "python_bin": existing_py,
@@ -218,6 +224,7 @@ def ensure_python_venv(
             "version_match": version_satisfies_spec(actual_ver, clean_req),
             "creator": "existing",
             "dep_files": dep_files,
+            "can_install_deps": can_install,
             "deps_installed": False,
         }
 
@@ -275,6 +282,7 @@ def ensure_python_venv(
         if proc.returncode != 0:
             return {
                 "kind": "python",
+                "label": "Isolated Repo Env",
                 "ready": False,
                 "path": target,
                 "python_bin": None,
@@ -284,6 +292,7 @@ def ensure_python_venv(
                 "version_match": False,
                 "creator": "venv",
                 "dep_files": dep_files,
+                "can_install_deps": can_install,
                 "deps_installed": False,
                 "error": (proc.stderr or proc.stdout or "venv creation failed").strip()[:400],
             }
@@ -293,6 +302,7 @@ def ensure_python_venv(
     ver_match = version_satisfies_spec(actual_ver, clean_req)
     out = {
         "kind": "python",
+        "label": "Isolated Repo Env",
         "ready": True,
         "path": target,
         "python_bin": py_bin,
@@ -302,6 +312,7 @@ def ensure_python_venv(
         "version_match": ver_match,
         "creator": creator,
         "dep_files": dep_files,
+        "can_install_deps": can_install,
         "deps_installed": False,
     }
     if warning_msg and not ver_match:

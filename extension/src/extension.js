@@ -351,6 +351,7 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "checkEnvironment") await checkEnvironment(true);
       else if (msg.type === "openIsolatedTerminal") await openIsolatedTerminal();
       else if (msg.type === "installRepoDeps") await installRepoDeps();
+      else if (msg.type === "refreshRepoEnv") await refreshRepoEnv();
       else if (msg.type === "changePythonVersion") await changePythonVersion();
       else if (msg.type === "switchProjectDir") await switchProjectDir(msg.dir);
       else if (msg.type === "deleteProjectDir") await deleteProject(msg.dir);
@@ -1337,6 +1338,29 @@ function createController(vscode, context, overrides = {}) {
     });
   }
 
+  async function refreshRepoEnv() {
+    return runExclusive("envSetup", async () => {
+      const ws = workspaceRoot();
+      if (!ws || typeof bridge.setupEnv !== "function") return null;
+      const res = await withSidebarActivity(
+        "Detecting repo environment",
+        "Checking language toolchains & version requirements...",
+        () => bridge.setupEnv(ws),
+      );
+      if (res && res.roadmap) {
+        lastRoadmap = res.roadmap;
+      }
+      await applyWorkspacePythonIntegration(ws, res && res.repo_env);
+      syncSidebar();
+      pushNotice({
+        level: res && res.ok ? "success" : "warning",
+        title: res && res.ok ? "Repo environment ready" : "Repo environment needs attention",
+        detail: (res && res.repo_env && res.repo_env.warning) || "Language toolchain detection updated.",
+      });
+      return res;
+    });
+  }
+
   async function openIsolatedTerminal({ preserveFocus = false, reuseExisting = false } = {}) {
     const ws = workspaceRoot();
     if (!ws) {
@@ -1345,22 +1369,28 @@ function createController(vscode, context, overrides = {}) {
     }
     const existingList = Array.isArray(vscode.window.terminals) ? vscode.window.terminals : [];
     const existing = existingList.find(
-      (t) => t && (t.name === "HollowGit (Isolated venv)" || t.name === "HollowGit"),
+      (t) => t && (
+        t.name === "HollowGit (Isolated venv)"
+        || t.name === "HollowGit (C/C++)"
+        || t.name === "HollowGit (Node.js)"
+        || t.name === "HollowGit"
+      ),
     );
     if (reuseExisting && existing) {
       return existing;
     }
-    let venvPath = lastRoadmap && lastRoadmap.session && lastRoadmap.session.repo_env && lastRoadmap.session.repo_env.path;
-    if (!venvPath && typeof bridge.setupEnv === "function") {
+    let repoEnv = lastRoadmap && lastRoadmap.session ? lastRoadmap.session.repo_env : null;
+    if (!repoEnv && typeof bridge.setupEnv === "function") {
       try {
         const envRes = await bridge.setupEnv(ws);
         if (envRes.roadmap) lastRoadmap = envRes.roadmap;
-        venvPath = envRes.repo_env && envRes.repo_env.path;
+        repoEnv = envRes.repo_env || null;
         syncSidebar();
       } catch {
         // Fall back to workspace-only terminal if no session exists yet.
       }
     }
+    const venvPath = repoEnv && (repoEnv.kind === "python" || repoEnv.python_bin) ? repoEnv.path : null;
     const env = {};
     if (venvPath) {
       const binDir = fs.existsSync(path.join(venvPath, "Scripts"))
@@ -1370,8 +1400,16 @@ function createController(vscode, context, overrides = {}) {
       env.VIRTUAL_ENV = venvPath;
       env[pathKey] = `${binDir}${path.delimiter}${process.env[pathKey] || ""}`;
     }
+    let termName = "HollowGit";
+    if (venvPath) {
+      termName = "HollowGit (Isolated venv)";
+    } else if (repoEnv && repoEnv.kind === "c_cpp") {
+      termName = "HollowGit (C/C++)";
+    } else if (repoEnv && repoEnv.kind === "js_ts_jsx_tsx") {
+      termName = "HollowGit (Node.js)";
+    }
     const term = vscode.window.createTerminal({
-      name: venvPath ? "HollowGit (Isolated venv)" : "HollowGit",
+      name: termName,
       cwd: ws,
       env,
     });

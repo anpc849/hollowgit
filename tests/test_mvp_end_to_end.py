@@ -1988,6 +1988,83 @@ class CCppSupportTests(unittest.TestCase):
             self.assertLess(c_order.index("include/sum.h"), c_order.index("src/sum.c"))
             self.assertLess(c_order.index("include/sum.h"), c_order.index("src/main.c"))
 
+    def test_language_scoped_env_detection_c_cpp_python_js_and_vendored_ignore(self):
+        # 1. Core preflight checks contain only universal tools (never forcing venv or node).
+        core_report = venv_mgr.detect_environment()
+        core_ids = {c["id"] for c in core_report["checks"]}
+        self.assertEqual(core_ids, {"git", "python", "tree_sitter", "gh"})
+        self.assertTrue(core_report["ready"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2. Pure C++ repo with a vendored third_party/*.py must NOT trigger Python venv or JS!
+            cpp_ws = os.path.join(tmp, "cpp_ws")
+            os.makedirs(cpp_ws, exist_ok=True)
+            cpp_manifest = {
+                "files": [
+                    {"path": "Makefile", "class": "config", "role": "bootstrap", "language": "text", "is_binary": False},
+                    {"path": "src/main.cpp", "class": "source", "role": "entry", "language": "cpp", "is_binary": False},
+                    {"path": "include/cache.hpp", "class": "source", "role": "utility", "language": "cpp", "is_binary": False},
+                    {"path": "third_party/plot.py", "class": "vendored", "role": "unknown", "language": "python", "excluded_reason": "vendored", "is_binary": False},
+                    {"path": "examples/demo.py", "class": "source", "role": "fixture", "language": "python", "is_binary": False},
+                ],
+            }
+            cpp_blobs = {"Makefile": b"CXXFLAGS = -O2 -std=c++17 -Wall\nall:\n\tg++ $(CXXFLAGS) src/main.cpp\n"}
+            langs = venv_mgr.detect_repo_languages(cpp_manifest, cpp_ws)
+            self.assertEqual(langs, ["c_cpp"])
+
+            env_info = venv_mgr.ensure_repo_env(cpp_ws, manifest=cpp_manifest, clone_blobs=cpp_blobs)
+            self.assertEqual(env_info["kind"], "c_cpp")
+            self.assertEqual(env_info["languages"], ["c_cpp"])
+            self.assertIsNone(env_info["path"])
+            self.assertIsNone(env_info["python_bin"])
+            self.assertFalse(os.path.exists(os.path.join(cpp_ws, ".hollowgit", "venv")))
+            c_env = env_info["environments"][0]
+            self.assertEqual(c_env["build_system"], "make")
+            self.assertEqual(c_env["cpp_standard"], "C++17")
+            self.assertEqual(c_env["standard_source"], "Makefile")
+            self.assertEqual(c_env["dep_files"], ["Makefile"])
+
+            # 3. CMake C++ repo extracts CMake minimum version and C++20 standard.
+            cmake_req = venv_mgr.detect_c_cpp_requirements(
+                cpp_ws,
+                manifest={"files": [
+                    {"path": "CMakeLists.txt", "class": "config", "role": "bootstrap", "language": "text", "is_binary": False},
+                    {"path": "src/app.cpp", "class": "source", "role": "core", "language": "cpp", "is_binary": False},
+                ]},
+                clone_blobs={"CMakeLists.txt": b"cmake_minimum_required(VERSION 3.16)\nset(CMAKE_CXX_STANDARD 20)\n"},
+            )
+            self.assertEqual(cmake_req["build_system"], "cmake")
+            self.assertEqual(cmake_req["required_cmake"], ">=3.16")
+            self.assertEqual(cmake_req["cpp_standard"], "C++20")
+
+            # 4. JS/TS repo detects only js_ts_jsx_tsx (no Python/C++), Node version, and packageManager.
+            js_ws = os.path.join(tmp, "js_ws")
+            os.makedirs(js_ws, exist_ok=True)
+            js_manifest = {
+                "files": [
+                    {"path": "package.json", "class": "config", "role": "bootstrap", "language": "json", "is_binary": False},
+                    {"path": "src/index.ts", "class": "source", "role": "entry", "language": "typescript", "is_binary": False},
+                ],
+            }
+            js_blobs = {
+                ".nvmrc": b"v20.11.0\n",
+                "package.json": b'{"packageManager":"pnpm@9.0.0","engines":{"node":">=18.0.0"}}\n',
+            }
+            self.assertEqual(venv_mgr.detect_repo_languages(js_manifest, js_ws), ["js_ts_jsx_tsx"])
+            self.assertEqual(venv_mgr.detect_node_requirement(js_ws, clone_blobs=js_blobs)["spec"], "20.11.0")
+            self.assertEqual(venv_mgr.detect_js_package_manager(js_ws, manifest=js_manifest, clone_blobs=js_blobs), "pnpm")
+
+            # 5. Hybrid C++ + Python repo activates both providers, ordered by primary source count.
+            hybrid_manifest = {
+                "files": [
+                    {"path": "src/a.cpp", "class": "source", "role": "core", "language": "cpp", "is_binary": False},
+                    {"path": "src/b.cpp", "class": "source", "role": "core", "language": "cpp", "is_binary": False},
+                    {"path": "bindings/py.py", "class": "source", "role": "core", "language": "python", "is_binary": False},
+                    {"path": "pyproject.toml", "class": "config", "role": "bootstrap", "language": "toml", "is_binary": False},
+                ],
+            }
+            self.assertEqual(venv_mgr.detect_repo_languages(hybrid_manifest, tmp), ["c_cpp", "python"])
+
 
 if __name__ == "__main__":
     unittest.main()

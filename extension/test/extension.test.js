@@ -2467,3 +2467,129 @@ test("Ghost text treats C/C++ preprocessor directives as code, not comments", ()
   assert.equal(mismatches[0].docLine0, 1);
   assert.equal(mismatches[0].targetLine, "#include <stdio.h>");
 });
+
+test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without Python venv clutter", async () => {
+  const cppHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "system",
+    preflight: {
+      ready: true,
+      missingCount: 0,
+      checks: [
+        { id: "git", label: "Git", required: true, ok: true, detail: "git version 2.43.0" },
+        { id: "python", label: "HollowGit Python runtime", required: true, ok: true, detail: "Python 3.12.3" },
+        { id: "tree_sitter", label: "tree-sitter & hollowgit", required: true, ok: true, detail: "tree-sitter + hollowgit ok" },
+        { id: "server", label: "Planning engine", required: true, ok: true, detail: "Local-First" },
+      ],
+    },
+    roadmap: {
+      repo: { owner: "acme", name: "PrediCache", head_sha: "abc1234" },
+      readme_context: { prerequisites: ["gcc for compilation", "libaio-dev"] },
+      session: {
+        repo_env: {
+          kind: "c_cpp",
+          ready: true,
+          languages: ["c_cpp"],
+          environments: [
+            {
+              kind: "c_cpp",
+              label: "C/C++ Toolchain",
+              ready: true,
+              build_system: "make",
+              dep_files: ["Makefile"],
+              cpp_standard: "C++17",
+              standard_source: "Makefile",
+              summary: "g++ 13.3.0 · make 4.3.0",
+              checks: [
+                { id: "cpp_compiler", label: "C++ compiler", required: true, ok: true, detail: "g++ 13.3.0" },
+                { id: "make", label: "Make", required: true, ok: true, detail: "make 4.3.0" },
+              ],
+            },
+          ],
+        },
+      },
+      phases: [],
+      tasks: [],
+      progress: { passed: 0, total: 0, percent: 0 },
+    },
+  });
+  assert.match(cppHtml, /C\/C\+\+ Toolchain/);
+  assert.match(cppHtml, /g\+\+ 13\.3\.0/);
+  assert.match(cppHtml, /C\+\+17/);
+  assert.match(cppHtml, /Makefile/);
+  assert.match(cppHtml, /libaio-dev/);
+  assert.match(cppHtml, /Re-detect Toolchain/);
+  assert.doesNotMatch(cppHtml, /Change Python/);
+  assert.doesNotMatch(cppHtml, /\.hollowgit\/venv/);
+
+  const jsHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "system",
+    preflight: { ready: true, missingCount: 0, checks: [] },
+    roadmap: {
+      repo: { owner: "acme", name: "web-app", head_sha: "abc1234" },
+      session: {
+        repo_env: {
+          kind: "js_ts_jsx_tsx",
+          ready: true,
+          languages: ["js_ts_jsx_tsx"],
+          environments: [
+            {
+              kind: "js_ts_jsx_tsx",
+              label: "Node.js / JS Toolchain",
+              ready: true,
+              package_manager: "pnpm",
+              required_node: ">=20.0.0",
+              required_source: ".nvmrc",
+              dep_files: ["package.json"],
+              summary: "Node v26.13.1 · pnpm 9.0.0",
+              can_install_deps: true,
+            },
+          ],
+        },
+      },
+      phases: [],
+      tasks: [],
+      progress: { passed: 0, total: 0, percent: 0 },
+    },
+  });
+  assert.match(jsHtml, /Node\.js \/ JS Toolchain/);
+  assert.match(jsHtml, /pnpm/);
+  assert.match(jsHtml, /Install Deps/);
+  assert.doesNotMatch(jsHtml, /Change Python/);
+
+  // openIsolatedTerminal on a C++ repo opens "HollowGit (C/C++)" with no VIRTUAL_ENV and no setupEnv call.
+  let setupCalled = false;
+  const mockVscode = makeMockVscode();
+  const ctrl = createController(mockVscode, null, {
+    preflightRunner: readyPreflight,
+    bridge: {
+      async getRoadmap() {
+        return {
+          ok: true,
+          roadmap: {
+            repo: { owner: "acme", name: "PrediCache", head_sha: "abc1234" },
+            session: {
+              workspace_dir: "/tmp/learner-ws",
+              repo_env: { kind: "c_cpp", ready: true, path: null, python_bin: null, languages: ["c_cpp"] },
+            },
+            phases: [],
+            tasks: [],
+            progress: { passed: 0, total: 0, percent: 0 },
+          },
+        };
+      },
+      async setupEnv() {
+        setupCalled = true;
+        return { ok: true };
+      },
+      dispose() {},
+    },
+  });
+  await ctrl.refreshRoadmap();
+  await ctrl.openIsolatedTerminal();
+  assert.equal(setupCalled, false);
+  const created = mockVscode.terminals[mockVscode.terminals.length - 1];
+  assert.equal(created.name, "HollowGit (C/C++)");
+  assert.equal(created.env.VIRTUAL_ENV, undefined);
+});

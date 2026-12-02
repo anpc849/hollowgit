@@ -339,27 +339,24 @@ def init_session(
     workspace_abs = os.path.abspath(workspace_dir)
     os.makedirs(workspace_abs, exist_ok=True)
     provisioned = materialize_provisioning(workspace_abs, plan, final_clone) if materialize_now else []
-    py_req = env_mgr.detect_python_requirement(
-        workspace_abs,
-        clone_blobs=extraction.blobs,
-        readme_context=plan.get("readme_context"),
-    )
     repo_env = (
-        env_mgr.ensure_repo_venv(
+        env_mgr.ensure_repo_env(
             workspace_abs,
             manifest=extraction.manifest,
-            required_python=py_req["spec"] if py_req else None,
-            required_source=py_req["source"] if py_req else None,
+            clone_blobs=extraction.blobs,
+            readme_context=plan.get("readme_context"),
         )
         if setup_venv
         else {
             "kind": "none",
-            "ready": False,
+            "languages": env_mgr.detect_repo_languages(extraction.manifest, workspace_abs),
+            "environments": [],
+            "ready": True,
             "path": None,
             "python_bin": None,
             "python_version": None,
-            "required_python": py_req["spec"] if py_req else None,
-            "required_source": py_req["source"] if py_req else None,
+            "required_python": None,
+            "required_source": None,
             "version_match": True,
             "creator": None,
             "dep_files": env_mgr.detect_dependency_files(workspace_abs, extraction.manifest),
@@ -999,7 +996,11 @@ def enrich_next_session_window(
 
 
 def _load_config_blobs_from_clone(clone_dir: str, manifest: dict) -> dict[str, bytes]:
-    config_names = {".python-version", "pyproject.toml", "setup.cfg", "runtime.txt", ".tool-versions"}
+    config_names = {
+        ".python-version", "pyproject.toml", "setup.cfg", "runtime.txt", ".tool-versions",
+        ".nvmrc", ".node-version", "package.json",
+        "CMakeLists.txt", "Makefile", "GNUmakefile", "meson.build", "vcpkg.json",
+    }
     out: dict[str, bytes] = {}
     for entry in manifest.get("files", []):
         path = entry.get("path")
@@ -1048,29 +1049,23 @@ def setup_session_env(
     python_version: str | None = None,
     recreate: bool = False,
 ) -> dict:
-    """Create, verify, or recreate the isolated per-repo virtualenv inside the learner workspace."""
+    """Detect, verify, or recreate the language-scoped environment(s) for this repository."""
     session, plan, manifest = load_session_bundle(workspace_dir)
     ws = session["workspace_dir"]
+    clone_blobs = _load_config_blobs_from_clone(session["clone_dir"], manifest)
     req_spec: str | None = None
     req_source: str | None = None
+    explicit_python = bool(python_version)
     if python_version and python_version.strip().lower() != "auto":
         req_spec = python_version.strip()
         req_source = "user"
-    else:
-        clone_blobs = _load_config_blobs_from_clone(session["clone_dir"], manifest)
-        py_req = env_mgr.detect_python_requirement(
-            ws,
-            clone_blobs=clone_blobs,
-            readme_context=plan.get("readme_context"),
-        )
-        if py_req:
-            req_spec = py_req["spec"]
-            req_source = py_req["source"]
 
-    info = env_mgr.ensure_repo_venv(
+    info = env_mgr.ensure_repo_env(
         ws,
         manifest=manifest,
-        force_python=True,
+        clone_blobs=clone_blobs,
+        readme_context=plan.get("readme_context"),
+        force_python=explicit_python,
         required_python=req_spec,
         required_source=req_source,
         recreate=recreate,

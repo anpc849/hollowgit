@@ -222,16 +222,15 @@ def ensure_workspace_vscode_settings(
 
 
 def detect_environment(python_bin: str | None = None) -> dict:
-    """Check installed tools required/recommended for HollowGit."""
+    """Check core tools required for ALL HollowGit repositories (language-agnostic)."""
     py = python_bin or sys.executable
     git_ok, git_ver = _probe_cmd(["git", "--version"])
     gh_ok, gh_ver = _probe_cmd(["gh", "--version"])
     py_ok, py_ver = _probe_cmd([py, "--version"])
-    venv_ok, _ = _probe_cmd([py, "-m", "venv", "--help"])
-    uv_ok, uv_ver = _probe_cmd(["uv", "--version"])
-    node_ok, node_ver = _probe_cmd(["node", "--version"])
-    npm_ok, npm_ver = _probe_cmd(["npm", "--version"])
-    ts_ok, ts_ver = _probe_cmd([py, "-c", "import tree_sitter; print('tree-sitter ok')"])
+    ts_ok, ts_ver = _probe_cmd([
+        py, "-c",
+        "import tree_sitter, tree_sitter_c, tree_sitter_cpp, hollowgit; print('tree-sitter + hollowgit ok')",
+    ])
 
     checks = [
         {
@@ -253,21 +252,7 @@ def detect_environment(python_bin: str | None = None) -> dict:
             "label": "tree-sitter grammars",
             "required": True,
             "ok": ts_ok,
-            "detail": ts_ver if ts_ok else "tree-sitter not installed in configured Python",
-        },
-        {
-            "id": "venv",
-            "label": "Python venv / uv (isolated repo envs)",
-            "required": True,
-            "ok": uv_ok or venv_ok,
-            "detail": (f"uv ({uv_ver})" if uv_ok else "python -m venv available") if (uv_ok or venv_ok) else "neither uv nor python -m venv is available",
-        },
-        {
-            "id": "uv",
-            "label": "uv (fast Python env manager)",
-            "required": False,
-            "ok": uv_ok,
-            "detail": uv_ver if uv_ok else "optional (falls back to python -m venv)",
+            "detail": ts_ver if ts_ok else "tree-sitter grammars not installed in configured Python",
         },
         {
             "id": "gh",
@@ -275,13 +260,6 @@ def detect_environment(python_bin: str | None = None) -> dict:
             "required": False,
             "ok": gh_ok,
             "detail": gh_ver if gh_ok else "optional (public HTTPS git clone works without gh)",
-        },
-        {
-            "id": "node",
-            "label": "Node.js / npm (JS/TS repos)",
-            "required": False,
-            "ok": node_ok and npm_ok,
-            "detail": f"node {node_ver}, npm {npm_ver}" if (node_ok and npm_ok) else "optional (needed for JS/TS tests)",
         },
     ]
     ready = all(c["ok"] for c in checks if c["required"])
