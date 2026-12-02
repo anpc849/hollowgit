@@ -9,6 +9,8 @@ import os
 
 from .c_cpp import (
     C_CPP_BUILD_FILES,
+    build_c_cpp_install_hint,
+    check_compiler_standard_compat,
     detect_c_cpp_dep_files,
     detect_c_cpp_requirements,
     ensure_c_cpp_env,
@@ -274,6 +276,8 @@ __all__ = [
     "_probe_cmd",
     "_read_repo_file_text",
     "_sanitized_installer_env",
+    "build_c_cpp_install_hint",
+    "check_compiler_standard_compat",
     "detect_c_cpp_dep_files",
     "detect_c_cpp_requirements",
     "detect_dependency_files",

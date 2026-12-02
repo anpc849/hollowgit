@@ -10,7 +10,6 @@ import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Selector } from "@astryxdesign/core/Selector";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
-import { Switch } from "@astryxdesign/core/Switch";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import { Theme } from "@astryxdesign/core/theme";
@@ -729,6 +728,12 @@ function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
             description={env.warning}
           />
         ) : null}
+        {env.install_hint ? (
+          <Text size="sm" color="secondary">
+            <Text weight="semibold" size="sm">Suggested install: </Text>
+            <Code>{env.install_hint}</Code>
+          </Text>
+        ) : null}
         <div className="hg-wrap">
           <Button variant="secondary" size="sm" label="Open Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
           <Button variant="secondary" size="sm" label="Re-detect Toolchain" onClick={() => onAction({ type: "refreshRepoEnv" })} />
@@ -807,38 +812,32 @@ function EnvironmentCard({ preflight, repoEnv, readmeContext, onAction }) {
           </div>
         </div>
 
-        <Collapsible
-          defaultIsOpen={!coreReady}
-          trigger={(
-            <Text size="sm" color="secondary">
-              Core tools ({checks.length > 0 ? `${okCount}/${checks.length} OK` : "click Re-check"})
-            </Text>
-          )}
-        >
-          <VStack gap={1} paddingBlockStart={1}>
-            {checks.length > 0 ? (
-              checks.map((c) => (
-                <div className="hg-env-row" key={c.id}>
-                  <div className="hg-env-dot">
-                    <StatusDot
-                      variant={c.ok ? "success" : (c.required ? "error" : "neutral")}
-                      label={c.ok ? "OK" : (c.required ? "Missing" : "Optional")}
-                    />
-                  </div>
-                  <VStack gap={0.5} style={{ flex: 1, minWidth: 0 }}>
-                    <Text size="base" weight="medium">
-                      {c.label}
-                      {!c.required ? <Text size="sm" color="secondary"> (optional)</Text> : null}
-                    </Text>
-                    <Text size="sm" color="secondary">{c.detail}</Text>
-                  </VStack>
+        <Text size="sm" color="secondary">
+          Core tools ({checks.length > 0 ? `${okCount}/${checks.length} OK` : "click Re-check"})
+        </Text>
+        <VStack gap={1}>
+          {checks.length > 0 ? (
+            checks.map((c) => (
+              <div className="hg-env-row" key={c.id}>
+                <div className="hg-env-dot">
+                  <StatusDot
+                    variant={c.ok ? "success" : (c.required ? "error" : "neutral")}
+                    label={c.ok ? "OK" : (c.required ? "Missing" : "Optional")}
+                  />
                 </div>
-              ))
-            ) : (
-              <Text size="sm" color="secondary">Click Re-check to inspect local tools.</Text>
-            )}
-          </VStack>
-        </Collapsible>
+                <VStack gap={0.5} style={{ flex: 1, minWidth: 0 }}>
+                  <Text size="base" weight="medium">
+                    {c.label}
+                    {!c.required ? <Text size="sm" color="secondary"> (optional)</Text> : null}
+                  </Text>
+                  <Text size="sm" color="secondary">{c.detail}</Text>
+                </VStack>
+              </div>
+            ))
+          ) : (
+            <Text size="sm" color="secondary">Click Re-check to inspect local tools.</Text>
+          )}
+        </VStack>
 
         {repoEnvs.map((envItem, idx) => (
           <RepoEnvSubcard
@@ -865,9 +864,7 @@ function SettingsView(props) {
     llmBaseUrl = "",
     hasApiKey = false,
     vscodeLmModels = [],
-    serverUrl = "local",
     settingsTab = "ai",
-    fileCompletionSound = true,
     onAction,
   } = props;
 
@@ -891,7 +888,6 @@ function SettingsView(props) {
   const isVscodeLm = activeProviderMeta.id === "vscode-lm";
   const effectiveModel = llmModel || activeProviderMeta.defaultModel || "provider default";
   const effectiveBaseUrl = llmBaseUrl || activeProviderMeta.defaultBaseUrl || "not set";
-  const isLocalMode = !serverUrl || ["local", "direct", "in-process"].includes(String(serverUrl).trim().toLowerCase());
 
   const keyBadgeProps = isVscodeLm
     ? (vscodeLmModels.length > 0
@@ -1072,50 +1068,12 @@ function SettingsView(props) {
       ) : null}
 
       {activeTab === "system" ? (
-        <>
-          <Card padding={3} elevation="low">
-            <Switch
-              label="File completion sound"
-              size="sm"
-              width="100%"
-              labelPosition="start"
-              labelSpacing="spread"
-              value={fileCompletionSound}
-              onChange={(enabled) => onAction({ type: "setFileCompletionSound", value: enabled })}
-            />
-          </Card>
-
-          <EnvironmentCard
-            preflight={preflight}
-            repoEnv={repoEnv}
-            readmeContext={roadmap ? roadmap.readme_context : null}
-            onAction={onAction}
-          />
-
-          <Card padding={3} elevation="low">
-            <Collapsible
-              defaultIsOpen={!isLocalMode}
-              trigger={(
-                <div className="hg-phase-trigger">
-                  <span className="hg-kicker">Advanced · Planning Mode</span>
-                  <Badge
-                    variant={isLocalMode ? "success" : "info"}
-                    label={isLocalMode ? "Local-First" : "Self-Hosted"}
-                  />
-                </div>
-              )}
-            >
-              <VStack gap={1.5} paddingBlockStart={2}>
-                <Text size="sm" color="secondary">
-                  Target: <Code>{isLocalMode ? "local (in-process)" : serverUrl}</Code>
-                </Text>
-                <div className="hg-wrap">
-                  <Button variant="secondary" size="sm" label="Change Server Mode" onClick={() => onAction({ type: "editServerUrl" })} />
-                </div>
-              </VStack>
-            </Collapsible>
-          </Card>
-        </>
+        <EnvironmentCard
+          preflight={preflight}
+          repoEnv={repoEnv}
+          readmeContext={roadmap ? roadmap.readme_context : null}
+          onAction={onAction}
+        />
       ) : null}
     </VStack>
   );

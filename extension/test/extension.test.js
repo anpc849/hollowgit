@@ -388,12 +388,9 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
   assert.ok(settingsSystemHtml.includes("README.md (LLM)"));
   assert.ok(settingsSystemHtml.includes("python3-tk"));
   assert.ok(settingsSystemHtml.includes("Change Python"));
-  assert.ok(settingsSystemHtml.includes("File completion sound"));
-  const mutedSystemHtml = renderSidebarHtml({
-    ...baseState, settingsOpen: true, settingsTab: "system", fileCompletionSound: false,
-  });
-  assert.match(settingsSystemHtml, /role="switch"[^>]*checked=""/);
-  assert.doesNotMatch(mutedSystemHtml, /role="switch"[^>]*checked=""/);
+  assert.equal(settingsSystemHtml.includes("File completion sound"), false);
+  assert.equal(settingsSystemHtml.includes("Planning Mode"), false);
+  assert.doesNotMatch(settingsSystemHtml, /role="switch"/);
 });
 
 test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and milestone gates", async (t) => {
@@ -1137,9 +1134,18 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
   const settingsSysHtml = renderSidebarHtml({
     settingsOpen: true,
     settingsTab: "system",
-    serverUrl: "local",
+    preflight: {
+      ready: true,
+      missingCount: 0,
+      checks: [
+        { id: "server", label: "Planning engine", required: true, ok: true, detail: "Local-First (built-in)" },
+        { id: "docker", label: "Docker", required: false, ok: false, detail: "optional (for devcontainers and containerized builds)" },
+      ],
+    },
   });
   assert.ok(settingsSysHtml.includes("Local-First"));
+  assert.ok(settingsSysHtml.includes("Docker"));
+  assert.equal(settingsSysHtml.includes("Planning Mode"), false);
 
   // 3. SecretStorage stores API key out of workspace settings & injects env into bridge
   const secretMap = new Map();
@@ -2500,6 +2506,7 @@ test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without
               cpp_standard: "C++17",
               standard_source: "Makefile",
               summary: "g++ 13.3.0 · make 4.3.0",
+              install_hint: "sudo apt update && sudo apt install -y build-essential",
               checks: [
                 { id: "cpp_compiler", label: "C++ compiler", required: true, ok: true, detail: "g++ 13.3.0" },
                 { id: "make", label: "Make", required: true, ok: true, detail: "make 4.3.0" },
@@ -2519,6 +2526,8 @@ test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without
   assert.match(cppHtml, /Makefile/);
   assert.match(cppHtml, /libaio-dev/);
   assert.match(cppHtml, /Re-detect Toolchain/);
+  assert.match(cppHtml, /Suggested install:/);
+  assert.match(cppHtml, /build-essential/);
   assert.doesNotMatch(cppHtml, /Change Python/);
   assert.doesNotMatch(cppHtml, /\.hollowgit\/venv/);
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 
 from .common import _probe_cmd, _read_repo_file_text, evaluate_version_spec, parse_version_tuple
 
@@ -18,6 +19,110 @@ C_CPP_BUILD_FILES = (
     "conanfile.txt",
     "conanfile.py",
 )
+
+# Minimum compiler versions for full support of each C/C++ language standard.
+_MIN_CXX_COMPILER_FOR_STD: dict[str, dict[str, str]] = {
+    "C++11": {"gcc": ">=4.8.1", "clang": ">=3.3"},
+    "C++14": {"gcc": ">=5.0", "clang": ">=3.4"},
+    "C++17": {"gcc": ">=7.0", "clang": ">=5.0"},
+    "C++20": {"gcc": ">=10.0", "clang": ">=10.0"},
+    "C++23": {"gcc": ">=12.0", "clang": ">=16.0"},
+    "C++26": {"gcc": ">=14.0", "clang": ">=18.0"},
+}
+
+_MIN_C_COMPILER_FOR_STD: dict[str, dict[str, str]] = {
+    "C99": {"gcc": ">=4.5", "clang": ">=3.0"},
+    "C11": {"gcc": ">=4.9", "clang": ">=3.1"},
+    "C17": {"gcc": ">=8.0", "clang": ">=6.0"},
+    "C23": {"gcc": ">=14.0", "clang": ">=18.0"},
+}
+
+
+def _compiler_family(compiler_info: dict | None) -> str | None:
+    if not compiler_info:
+        return None
+    name = str(compiler_info.get("name") or "").lower()
+    detail = str(compiler_info.get("detail") or "").lower()
+    if "clang" in name or "clang" in detail:
+        return "clang"
+    if any(tok in name for tok in ("gcc", "g++")) or "gcc" in detail or "free software foundation" in detail:
+        return "gcc"
+    return None
+
+
+def check_compiler_standard_compat(
+    compiler_info: dict | None,
+    standard: str | None,
+    *,
+    is_cpp: bool,
+) -> tuple[bool, str | None]:
+    """Return ``(compatible, required_spec)`` for a detected compiler and C/C++ standard."""
+    if not compiler_info or not standard:
+        return True, None
+    family = _compiler_family(compiler_info)
+    if not family:
+        return True, None
+    table = _MIN_CXX_COMPILER_FOR_STD if is_cpp else _MIN_C_COMPILER_FOR_STD
+    req_spec = (table.get(standard.upper()) or {}).get(family)
+    if not req_spec:
+        return True, None
+    ver = compiler_info.get("version")
+    if not ver:
+        return True, req_spec
+    return evaluate_version_spec(ver, req_spec), req_spec
+
+
+def build_c_cpp_install_hint(
+    missing_tools: list[str],
+    *,
+    build_system: str,
+    platform_name: str | None = None,
+) -> str | None:
+    """Return a safe, OS-appropriate install command suggestion (never executed automatically)."""
+    if not missing_tools:
+        return None
+    plat = (platform_name or sys.platform).lower()
+    joined = " ".join(missing_tools).lower()
+    need_compiler = "compiler" in joined or "gcc" in joined or "g++" in joined
+    need_cmake = "cmake" in joined or build_system == "cmake"
+    need_make = "make" in joined
+    need_meson = "meson" in joined
+    need_ninja = "ninja" in joined
+
+    if plat.startswith("linux"):
+        pkgs: list[str] = []
+        if need_compiler or need_make:
+            pkgs.append("build-essential")
+        if need_cmake:
+            pkgs.append("cmake")
+        if need_meson:
+            pkgs.append("meson")
+        if need_ninja:
+            pkgs.append("ninja-build")
+        if not pkgs:
+            pkgs.append("build-essential")
+        return f"sudo apt update && sudo apt install -y {' '.join(pkgs)}"
+
+    if plat == "darwin":
+        cmds: list[str] = []
+        if need_compiler or need_make:
+            cmds.append("xcode-select --install")
+        brew_pkgs = [p for p, needed in (("cmake", need_cmake), ("meson", need_meson), ("ninja", need_ninja)) if needed]
+        if brew_pkgs:
+            cmds.append(f"brew install {' '.join(brew_pkgs)}")
+        return " && ".join(cmds) if cmds else "xcode-select --install"
+
+    if plat.startswith("win"):
+        cmds = []
+        if need_compiler or need_make:
+            cmds.append("winget install -e --id MSYS2.MSYS2")
+        if need_cmake:
+            cmds.append("winget install -e --id Kitware.CMake")
+        if need_ninja:
+            cmds.append("winget install -e --id Ninja-build.Ninja")
+        return " ; ".join(cmds) if cmds else "winget install -e --id MSYS2.MSYS2"
+
+    return None
 
 _CMAKE_MIN_RE = re.compile(r"cmake_minimum_required\s*\(\s*VERSION\s+([0-9]+(?:\.[0-9]+){1,2})", re.I)
 _CMAKE_CXX_STD_RE = re.compile(r"CMAKE_CXX_STANDARD\s+(\d{2})\b|\bcxx_std_(\d{2})\b", re.I)
@@ -217,6 +322,7 @@ def ensure_c_cpp_env(
     cpp_compiler = None
     build_tool = None
     cmake_version_match = True
+    compiler_standard_match = True
 
     if req["uses_c"]:
         c_compiler = _probe_tool((
@@ -225,20 +331,25 @@ def ensure_c_cpp_env(
             ("cc", ["--version"]),
             ("cl", []),
         ))
+        c_std_ok, c_min_spec = check_compiler_standard_compat(c_compiler, req["c_standard"], is_cpp=False)
+        if not c_std_ok:
+            compiler_standard_match = False
+        if c_compiler is None:
+            c_detail = "gcc or clang not found on PATH"
+            missing_tools.append("C compiler (gcc/clang)")
+        elif not c_std_ok:
+            c_detail = f"{c_compiler['name']} {c_compiler['version']} (needs {c_min_spec} for {req['c_standard']})"
+            missing_tools.append(f"{c_compiler['name']} {c_min_spec} ({req['c_standard']})")
+        else:
+            c_detail = f"{c_compiler['name']} {c_compiler['version'] or ''}".strip()
         checks.append({
             "id": "c_compiler",
             "label": "C compiler",
             "required": True,
-            "ok": c_compiler is not None,
+            "ok": c_compiler is not None and c_std_ok,
             "version": c_compiler["version"] if c_compiler else None,
-            "detail": (
-                f"{c_compiler['name']} {c_compiler['version'] or ''}".strip()
-                if c_compiler
-                else "gcc or clang not found on PATH"
-            ),
+            "detail": c_detail,
         })
-        if c_compiler is None:
-            missing_tools.append("C compiler (gcc/clang)")
 
     if req["uses_cpp"]:
         cpp_compiler = _probe_tool((
@@ -247,20 +358,25 @@ def ensure_c_cpp_env(
             ("c++", ["--version"]),
             ("cl", []),
         ))
+        cpp_std_ok, cpp_min_spec = check_compiler_standard_compat(cpp_compiler, req["cpp_standard"], is_cpp=True)
+        if not cpp_std_ok:
+            compiler_standard_match = False
+        if cpp_compiler is None:
+            cpp_detail = "g++ or clang++ not found on PATH"
+            missing_tools.append("C++ compiler (g++/clang++)")
+        elif not cpp_std_ok:
+            cpp_detail = f"{cpp_compiler['name']} {cpp_compiler['version']} (needs {cpp_min_spec} for {req['cpp_standard']})"
+            missing_tools.append(f"{cpp_compiler['name']} {cpp_min_spec} ({req['cpp_standard']})")
+        else:
+            cpp_detail = f"{cpp_compiler['name']} {cpp_compiler['version'] or ''}".strip()
         checks.append({
             "id": "cpp_compiler",
             "label": "C++ compiler",
             "required": True,
-            "ok": cpp_compiler is not None,
+            "ok": cpp_compiler is not None and cpp_std_ok,
             "version": cpp_compiler["version"] if cpp_compiler else None,
-            "detail": (
-                f"{cpp_compiler['name']} {cpp_compiler['version'] or ''}".strip()
-                if cpp_compiler
-                else "g++ or clang++ not found on PATH"
-            ),
+            "detail": cpp_detail,
         })
-        if cpp_compiler is None:
-            missing_tools.append("C++ compiler (g++/clang++)")
 
     build_system = req["build_system"]
     if build_system == "cmake":
@@ -345,8 +461,10 @@ def ensure_c_cpp_env(
     summary = " · ".join(summary_parts) if summary_parts else "toolchain missing"
 
     warning = None
+    install_hint = None
     if missing_tools:
-        warning = f"Missing required C/C++ toolchain tool(s): {', '.join(missing_tools)}."
+        warning = f"Missing or outdated C/C++ toolchain tool(s): {', '.join(missing_tools)}."
+        install_hint = build_c_cpp_install_hint(missing_tools, build_system=build_system)
 
     return {
         "kind": "c_cpp",
@@ -356,6 +474,7 @@ def ensure_c_cpp_env(
         "c_standard": req["c_standard"],
         "cpp_standard": req["cpp_standard"],
         "standard_source": req["standard_source"],
+        "compiler_standard_match": compiler_standard_match,
         "build_system": build_system,
         "dep_files": req["dep_files"],
         "required_cmake": req["required_cmake"],
@@ -368,6 +487,7 @@ def ensure_c_cpp_env(
         "checks": checks,
         "missing_tools": missing_tools,
         "warning": warning,
+        "install_hint": install_hint,
         "can_install_deps": False,
         "deps_installed": False,
     }

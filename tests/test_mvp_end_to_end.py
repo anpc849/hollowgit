@@ -1989,11 +1989,35 @@ class CCppSupportTests(unittest.TestCase):
             self.assertLess(c_order.index("include/sum.h"), c_order.index("src/main.c"))
 
     def test_language_scoped_env_detection_c_cpp_python_js_and_vendored_ignore(self):
-        # 1. Core preflight checks contain only universal tools (never forcing venv or node).
+        # 1. Core preflight checks contain only universal tools (incl. optional Docker; never forcing venv or node).
         core_report = venv_mgr.detect_environment()
         core_ids = {c["id"] for c in core_report["checks"]}
-        self.assertEqual(core_ids, {"git", "python", "tree_sitter", "gh"})
+        self.assertEqual(core_ids, {"git", "python", "tree_sitter", "gh", "docker"})
+        docker_chk = next(c for c in core_report["checks"] if c["id"] == "docker")
+        self.assertFalse(docker_chk["required"])
         self.assertTrue(core_report["ready"])
+
+        # 1b. C/C++ compiler standard compatibility checks & OS install hints.
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "g++", "version": "13.3.0"}, "C++20", is_cpp=True),
+            (True, ">=10.0"),
+        )
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "g++", "version": "7.5.0"}, "C++20", is_cpp=True),
+            (False, ">=10.0"),
+        )
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "clang++", "version": "16.0.6"}, "C++23", is_cpp=True),
+            (True, ">=16.0"),
+        )
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "gcc", "version": "4.8.5"}, "C11", is_cpp=False),
+            (False, ">=4.9"),
+        )
+        self.assertIn("build-essential", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)", "cmake"], build_system="cmake", platform_name="linux"))
+        self.assertIn("cmake", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)", "cmake"], build_system="cmake", platform_name="linux"))
+        self.assertIn("xcode-select --install", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)"], build_system="make", platform_name="darwin"))
+        self.assertIn("winget install", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)"], build_system="make", platform_name="win32"))
 
         with tempfile.TemporaryDirectory() as tmp:
             # 2. Pure C++ repo with a vendored third_party/*.py must NOT trigger Python venv or JS!

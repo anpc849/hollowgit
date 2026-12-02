@@ -62,9 +62,10 @@ async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectR
       : projectRoot;
   }
 
-  const [gitRes, ghRes, pyRes, tsRes, srvRes] = await Promise.all([
+  const [gitRes, ghRes, dockerRes, pyRes, tsRes, srvRes] = await Promise.all([
     probeCommand("git", ["--version"], process.env),
     probeCommand("gh", ["--version"], process.env),
+    probeCommand("docker", ["--version"], process.env),
     probeCommand(pythonPath, ["--version"], pyEnv),
     probeCommand(
       pythonPath,
@@ -109,6 +110,13 @@ async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectR
       required: false,
       ok: ghRes.ok,
       detail: ghRes.ok ? ghRes.detail : "optional (public HTTPS git clone works without gh)",
+    },
+    {
+      id: "docker",
+      label: "Docker",
+      required: false,
+      ok: dockerRes.ok,
+      detail: dockerRes.ok ? dockerRes.detail : "optional (for devcontainers and containerized builds)",
     },
   ];
 

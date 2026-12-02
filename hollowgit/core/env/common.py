@@ -226,6 +226,7 @@ def detect_environment(python_bin: str | None = None) -> dict:
     py = python_bin or sys.executable
     git_ok, git_ver = _probe_cmd(["git", "--version"])
     gh_ok, gh_ver = _probe_cmd(["gh", "--version"])
+    docker_ok, docker_ver = _probe_cmd(["docker", "--version"])
     py_ok, py_ver = _probe_cmd([py, "--version"])
     ts_ok, ts_ver = _probe_cmd([
         py, "-c",
@@ -260,6 +261,13 @@ def detect_environment(python_bin: str | None = None) -> dict:
             "required": False,
             "ok": gh_ok,
             "detail": gh_ver if gh_ok else "optional (public HTTPS git clone works without gh)",
+        },
+        {
+            "id": "docker",
+            "label": "Docker",
+            "required": False,
+            "ok": docker_ok,
+            "detail": docker_ver if docker_ok else "optional (for devcontainers and containerized builds)",
         },
     ]
     ready = all(c["ok"] for c in checks if c["required"])
