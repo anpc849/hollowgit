@@ -2592,4 +2592,8 @@ test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without
   const created = mockVscode.terminals[mockVscode.terminals.length - 1];
   assert.equal(created.name, "HollowGit (C/C++)");
   assert.equal(created.env.VIRTUAL_ENV, undefined);
+
+  // Clicking Re-check (checkEnvironment(true)) refreshes repo_env as well as core tools.
+  await ctrl.checkEnvironment(true);
+  assert.equal(setupCalled, true);
 });

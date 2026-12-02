@@ -921,23 +921,52 @@ function createController(vscode, context, overrides = {}) {
       projectRoot: rt.projectRoot,
       serverUrl: currentServerUrl(),
     });
+    const ws = workspaceRoot();
+    let repoEnvWarning = "";
+    if (showNotification && ws && lastRoadmap && typeof bridge.setupEnv === "function") {
+      try {
+        const envRes = await bridge.setupEnv(ws);
+        if (envRes && envRes.roadmap) {
+          lastRoadmap = envRes.roadmap;
+        } else if (envRes && envRes.repo_env && lastRoadmap && lastRoadmap.session) {
+          lastRoadmap = {
+            ...lastRoadmap,
+            session: { ...lastRoadmap.session, repo_env: envRes.repo_env },
+          };
+        }
+        if (envRes && envRes.repo_env) {
+          await applyWorkspacePythonIntegration(ws, envRes.repo_env);
+          if (envRes.repo_env.ready === false && envRes.repo_env.warning) {
+            repoEnvWarning = envRes.repo_env.warning;
+          }
+        }
+      } catch {
+        // Non-fatal: keep core preflight result even if repo env refresh fails.
+      }
+    }
     if (showNotification) {
       settingsOpen = true;
       settingsTab = "system";
     }
     if (showNotification) {
-      if (lastPreflight.ready) {
+      if (lastPreflight.ready && !repoEnvWarning) {
         pushNotice({
           level: "success",
           title: "Environment check passed",
           detail: "All required tools are ready.",
         });
-      } else {
+      } else if (!lastPreflight.ready) {
         const missing = lastPreflight.checks.filter((c) => c.required && !c.ok).map((c) => c.label).join(", ");
         pushNotice({
           level: "warning",
           title: `Missing required tools: ${missing}`,
           detail: "Review Environment & Isolation below.",
+        });
+      } else {
+        pushNotice({
+          level: "warning",
+          title: "Repo toolchain needs attention",
+          detail: repoEnvWarning,
         });
       }
     } else {
