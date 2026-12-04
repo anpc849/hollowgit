@@ -162,16 +162,113 @@ function validateProjectDeletion(workspaceRoot, targetDir) {
   };
 }
 
+function readSessionMeta(projectDir) {
+  const sessionPath = path.join(projectDir, ".hollowgit", "session.json");
+  if (!fs.existsSync(sessionPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(sessionPath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isStrictlyInside(parentDir, childPath) {
+  if (!parentDir || !childPath) return false;
+  try {
+    const realParent = fs.realpathSync(parentDir);
+    const realChild = fs.realpathSync(childPath);
+    const rel = path.relative(realParent, realChild);
+    return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+function pruneEmptyParentDirs(startDir, stopRoot) {
+  if (!startDir || !stopRoot) return;
+  let cur = path.dirname(path.resolve(startDir));
+  const resolvedStop = path.resolve(stopRoot);
+  while (cur && !pathsEqual(cur, resolvedStop)) {
+    const rel = path.relative(resolvedStop, cur);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) break;
+    try {
+      const entries = fs.readdirSync(cur);
+      if (entries.length > 0) break;
+      fs.rmdirSync(cur);
+    } catch {
+      break;
+    }
+    cur = path.dirname(cur);
+  }
+}
+
 function deleteProjectDir(workspaceRoot, targetDir) {
   const check = validateProjectDeletion(workspaceRoot, targetDir);
   if (!check.ok) return check;
+
+  const targetMeta = readSessionMeta(check.targetDir);
+  const cloneDir = targetMeta && typeof targetMeta.clone_dir === "string" ? targetMeta.clone_dir.trim() : "";
+  const storageDir = targetMeta && typeof targetMeta.storage_dir === "string" ? targetMeta.storage_dir.trim() : "";
+  const planId = targetMeta && typeof targetMeta.plan_id === "string" ? targetMeta.plan_id.trim() : "";
+
+  // Check sibling HollowGit projects so we never delete a clone or cached plan still used by another copy.
+  let cloneStillUsed = false;
+  let planStillUsed = false;
+  if (cloneDir || planId) {
+    try {
+      const entries = fs.readdirSync(check.practiceRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+        const siblingDir = path.join(check.practiceRoot, entry.name);
+        let realSibling = path.resolve(siblingDir);
+        try {
+          realSibling = fs.realpathSync(siblingDir);
+        } catch {
+          continue;
+        }
+        if (pathsEqual(realSibling, check.targetDir)) continue;
+        const sibMeta = readSessionMeta(realSibling);
+        if (!sibMeta) continue;
+        if (cloneDir && typeof sibMeta.clone_dir === "string" && pathsEqual(sibMeta.clone_dir, cloneDir)) {
+          cloneStillUsed = true;
+        }
+        if (planId && typeof sibMeta.plan_id === "string" && sibMeta.plan_id === planId) {
+          planStillUsed = true;
+        }
+      }
+    } catch {
+      // Conservative fallback: if sibling scan fails, avoid deleting shared storage artifacts.
+      cloneStillUsed = true;
+      planStillUsed = true;
+    }
+  }
+
   fs.rmSync(check.targetDir, { recursive: true, force: true });
+
+  let deletedCloneDir = "";
+  if (cloneDir && !cloneStillUsed && storageDir) {
+    const clonesRoot = path.join(storageDir, "clones");
+    if (fs.existsSync(clonesRoot) && fs.existsSync(cloneDir) && isStrictlyInside(clonesRoot, cloneDir)) {
+      try {
+        fs.rmSync(cloneDir, { recursive: true, force: true });
+        pruneEmptyParentDirs(cloneDir, clonesRoot);
+        deletedCloneDir = cloneDir;
+      } catch {
+        // Non-fatal storage cleanup error.
+      }
+    }
+  }
+
   return {
     ok: true,
     deletedDir: check.targetDir,
     folderName: check.folderName,
     practiceRoot: check.practiceRoot,
     wasCurrent: check.wasCurrent,
+    deletedCloneDir,
+    planIdToEvict: planId && !planStillUsed ? planId : "",
+    storageDir,
   };
 }
 

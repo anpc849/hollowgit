@@ -3139,4 +3139,55 @@ test("Local CLI LLM providers (Antigravity, Codex, OpenCode): probing, env wirin
   assert.match(codexMissingHtml, /not installed/);
   assert.match(codexMissingHtml, /npm install -g @openai\/codex/);
   assert.match(codexMissingHtml, /Copy/);
+
+  // 6. deleteProjectDir removes unshared clone_dir + returns planIdToEvict, while preserving shared siblings
+  const { deleteProjectDir } = require("../src/projects");
+  const delRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-delproj-"));
+  try {
+    const storageDir = path.join(delRoot, "storage");
+    const cloneA = path.join(storageDir, "clones", "demo", "pong", "sha111");
+    const cloneShared = path.join(storageDir, "clones", "demo", "shared", "sha222");
+    fs.mkdirSync(cloneA, { recursive: true });
+    fs.writeFileSync(path.join(cloneA, "HEAD"), "ref: refs/heads/main\n");
+    fs.mkdirSync(cloneShared, { recursive: true });
+    fs.writeFileSync(path.join(cloneShared, "HEAD"), "ref: refs/heads/main\n");
+
+    const projA = path.join(delRoot, "pong");
+    const projS1 = path.join(delRoot, "shared-1");
+    const projS2 = path.join(delRoot, "shared-2");
+    for (const [dir, cloneDir, planId] of [
+      [projA, cloneA, "plan-pong"],
+      [projS1, cloneShared, "plan-shared"],
+      [projS2, cloneShared, "plan-shared"],
+    ]) {
+      fs.mkdirSync(path.join(dir, ".hollowgit"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, ".hollowgit", "session.json"),
+        JSON.stringify({ clone_dir: cloneDir, storage_dir: storageDir, plan_id: planId }),
+      );
+    }
+
+    // Deleting projA removes projA + cloneA + empty parent dirs and flags plan-pong for eviction.
+    const resA = deleteProjectDir(delRoot, projA);
+    assert.equal(resA.ok, true);
+    assert.equal(fs.existsSync(projA), false);
+    assert.equal(fs.existsSync(cloneA), false);
+    assert.equal(fs.existsSync(path.join(storageDir, "clones", "demo", "pong")), false);
+    assert.equal(resA.planIdToEvict, "plan-pong");
+
+    // Deleting projS1 keeps cloneShared and does NOT evict plan-shared because projS2 still uses them.
+    const resS1 = deleteProjectDir(delRoot, projS1);
+    assert.equal(resS1.ok, true);
+    assert.equal(fs.existsSync(projS1), false);
+    assert.equal(fs.existsSync(cloneShared), true);
+    assert.equal(resS1.planIdToEvict, "");
+
+    // Deleting last sibling projS2 now removes cloneShared and evicts plan-shared!
+    const resS2 = deleteProjectDir(delRoot, projS2);
+    assert.equal(resS2.ok, true);
+    assert.equal(fs.existsSync(cloneShared), false);
+    assert.equal(resS2.planIdToEvict, "plan-shared");
+  } finally {
+    fs.rmSync(delRoot, { recursive: true, force: true });
+  }
 });

@@ -20,14 +20,25 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import urllib.parse
 from typing import Any
 
-CLI_BATCH_SIZE = 5
+CLI_BATCH_SIZE = 2
 CLI_MAX_WORKERS = 1
 CLI_BATCH_TIMEOUT_S = 120.0
 MAX_CLI_OUTPUT_BYTES = 4 * 1024 * 1024  # 4 MB cap, matching HTTP LLM responses
+LOG_PREFIX = "HOLLOWGIT_LOG:"
+
+
+def _emit_llm_log(message: str) -> None:
+    try:
+        sys.stderr.write(f"{LOG_PREFIX}{message}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
 
 CLI_PROVIDERS: dict[str, dict[str, Any]] = {
     "antigravity": {
@@ -683,6 +694,10 @@ def call_cli_chat(
                 "--json",
                 "-o",
                 out_file,
+                "-c",
+                "check_for_update_on_startup=false",
+                "-c",
+                "mcp_optional_startup_grace_ms=0",
             ]
             if clean_model:
                 argv.extend(["-m", clean_model])
@@ -707,14 +722,26 @@ def call_cli_chat(
             extra_env["OPENCODE_DISABLE_DEFAULT_PLUGINS"] = "true"
 
         child_env = _build_child_env(extra_env, base_env=dict(env_source))
-        exit_code, stdout_text, stderr_text = _run_cli_subprocess(
-            argv,
-            prompt=prompt,
-            cwd=tmpdir,
-            env=child_env,
-            timeout_s=timeout_s,
-            provider=prov,
+        started = time.monotonic()
+        _emit_llm_log(
+            f"[LLM CLI] start provider={prov} bin={bin_path} model={clean_model or '(CLI default)'} "
+            f"prompt_chars={len(prompt)} timeout={timeout_s:g}s"
         )
+        try:
+            exit_code, stdout_text, stderr_text = _run_cli_subprocess(
+                argv,
+                prompt=prompt,
+                cwd=tmpdir,
+                env=child_env,
+                timeout_s=timeout_s,
+                provider=prov,
+            )
+        except Exception as exc:
+            _emit_llm_log(
+                f"[LLM CLI] error provider={prov} model={clean_model or '(CLI default)'} "
+                f"wall={time.monotonic() - started:.1f}s err={exc}"
+            )
+            raise
 
         last_msg_text = ""
         if out_file and os.path.isfile(out_file):
@@ -724,6 +751,7 @@ def call_cli_chat(
             except OSError:
                 last_msg_text = ""
 
+    wall_s = time.monotonic() - started
     if prov == "antigravity":
         content, in_tok, out_tok = parse_antigravity_output(stdout_text, stderr_text)
     elif prov == "codex":
@@ -732,8 +760,17 @@ def call_cli_chat(
         content, in_tok, out_tok = parse_opencode_output(stdout_text, stderr_text)
 
     if exit_code != 0 and not content:
-        raise _classify_cli_failure(prov, exit_code, stderr_text, stdout_text)
+        err = _classify_cli_failure(prov, exit_code, stderr_text, stdout_text)
+        _emit_llm_log(
+            f"[LLM CLI] failed provider={prov} model={clean_model or '(CLI default)'} "
+            f"wall={wall_s:.1f}s exit={exit_code} code={err.code} fatal={err.fatal}"
+        )
+        raise err
     if not content:
+        _emit_llm_log(
+            f"[LLM CLI] empty provider={prov} model={clean_model or '(CLI default)'} "
+            f"wall={wall_s:.1f}s exit={exit_code}"
+        )
         raise CliProviderError(
             prov,
             f"{prov} CLI returned an empty response.",
@@ -744,4 +781,8 @@ def call_cli_chat(
 
     final_in = in_tok if in_tok is not None else _estimate_tokens(prompt)
     final_out = out_tok if out_tok is not None else _estimate_tokens(content)
+    _emit_llm_log(
+        f"[LLM CLI] done provider={prov} model={clean_model or '(CLI default)'} "
+        f"wall={wall_s:.1f}s exit={exit_code} in_tok={final_in} out_tok={final_out} resp_chars={len(content)}"
+    )
     return content, final_in, final_out

@@ -26,7 +26,7 @@ from .session import (
     set_session_mode,
     setup_session_env,
 )
-from .storage import load_session_bundle
+from .storage import default_storage_dir, load_session_bundle
 from .url_check import resolve_source
 
 
@@ -119,6 +119,10 @@ def main(argv: list[str] | None = None) -> int:
     p_mode.add_argument("--workspace", required=True)
     p_mode.add_argument("--mode", required=True, choices=["free-edit", "strict", "reset"])
 
+    p_del_cache = sub.add_parser("delete-cached-plan")
+    p_del_cache.add_argument("--plan-id", required=True)
+    p_del_cache.add_argument("--storage-dir")
+
     args = parser.parse_args(argv)
     default_env_storage = os.environ.get("HOLLOWGIT_STORAGE_DIR") or None
     try:
@@ -203,6 +207,19 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "set-mode":
             out = set_session_mode(args.workspace, args.mode)
+        elif args.cmd == "delete-cached-plan":
+            from hollowgit.server.cache import PlanCache
+
+            storage = args.storage_dir or default_env_storage or default_storage_dir()
+            cache_path = os.path.join(storage, "local-cache.sqlite3")
+            deleted = 0
+            if os.path.isfile(cache_path):
+                cache = PlanCache(cache_path)
+                try:
+                    deleted = cache.delete_plan(args.plan_id)
+                finally:
+                    cache.close()
+            out = {"ok": True, "deleted": deleted, "plan_id": args.plan_id}
         else:
             out = {"ok": False, "error": "E_CMD", "message": f"unknown command {args.cmd}"}
         print(json.dumps(out, ensure_ascii=False))

@@ -7,6 +7,7 @@ const { defaultPythonBinary } = require("./pathUtils");
 const MAX_STDOUT_BYTES = 32 * 1024 * 1024; // 32 MB
 const MAX_STDERR_BYTES = 4 * 1024 * 1024;  // 4 MB
 const PROGRESS_PREFIX = "HOLLOWGIT_PROGRESS:";
+const LOG_PREFIX = "HOLLOWGIT_LOG:";
 
 function parseProgressLine(line) {
   if (typeof line !== "string" || !line.startsWith(PROGRESS_PREFIX)) {
@@ -36,6 +37,7 @@ class ClientBridge {
     this.storageDir = options.storageDir || "";
     this.getExtraEnv = typeof options.getExtraEnv === "function" ? options.getExtraEnv : null;
     this.getConfig = typeof options.getConfig === "function" ? options.getConfig : null;
+    this.onLog = typeof options.onLog === "function" ? options.onLog : null;
     this._activeChildren = new Set();
   }
 
@@ -69,8 +71,16 @@ class ClientBridge {
         ...process.env,
         PYTHONUTF8: "1",
         PYTHONIOENCODING: "utf-8",
-        ...(extraEnv || {}),
       };
+      if (needsLlm) {
+        // Prevent stale shell HOLLOWGIT_LLM_* vars from leaking across provider switches.
+        delete env.HOLLOWGIT_LLM_PROVIDER;
+        delete env.HOLLOWGIT_LLM_MODEL;
+        delete env.HOLLOWGIT_LLM_BASE_URL;
+        delete env.HOLLOWGIT_LLM_API_KEY;
+        delete env.HOLLOWGIT_LLM_CLI_PATH;
+      }
+      Object.assign(env, extraEnv || {});
       if (projectRoot) {
         env.PYTHONPATH = env.PYTHONPATH
           ? `${projectRoot}${path.delimiter}${env.PYTHONPATH}`
@@ -118,6 +128,16 @@ class ClientBridge {
 
       const handleStderrLine = (rawLine) => {
         const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (line.startsWith(LOG_PREFIX)) {
+          if (this.onLog) {
+            try {
+              this.onLog(line.slice(LOG_PREFIX.length));
+            } catch {
+              // Ignore log callback failures.
+            }
+          }
+          return;
+        }
         const progress = parseProgressLine(line);
         if (progress) {
           if (typeof onProgress === "function") {
@@ -310,6 +330,14 @@ class ClientBridge {
   setMode(workspace, mode) {
     return this.run(["set-mode", "--workspace", workspace, "--mode", mode]);
   }
+
+  deleteCachedPlan({ planId, storageDir } = {}) {
+    if (!planId) return Promise.resolve({ ok: true, deleted: 0 });
+    const args = ["delete-cached-plan", "--plan-id", String(planId)];
+    const effectiveStorage = storageDir || this.storageDir;
+    if (effectiveStorage) args.push("--storage-dir", String(effectiveStorage));
+    return this.run(args);
+  }
 }
 
-module.exports = { ClientBridge, PROGRESS_PREFIX, parseProgressLine };
+module.exports = { ClientBridge, PROGRESS_PREFIX, LOG_PREFIX, parseProgressLine };

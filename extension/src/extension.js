@@ -303,6 +303,7 @@ function createController(vscode, context, overrides = {}) {
       const lmRes = await lmProxy.getBridgeEnv(model);
       if (lmRes.ok) {
         lmWarnedMissing = false;
+        outputChannel.appendLine(`[HollowGit LLM] provider=vscode-lm model=${(lmRes.env && lmRes.env.HOLLOWGIT_LLM_MODEL) || model || "auto"}`);
         return lmRes.env;
       }
       outputChannel.appendLine(`[HollowGit vscode.lm] ${lmRes.reason}`);
@@ -327,6 +328,7 @@ function createController(vscode, context, overrides = {}) {
       env.HOLLOWGIT_LLM_PROVIDER = provider;
       if (model) env.HOLLOWGIT_LLM_MODEL = model;
       if (cliPath) env.HOLLOWGIT_LLM_CLI_PATH = cliPath;
+      outputChannel.appendLine(`[HollowGit LLM] provider=${provider} model=${model || "(CLI default)"} bin=${status.path || cliPath || provider}`);
       return env;
     }
 
@@ -340,6 +342,7 @@ function createController(vscode, context, overrides = {}) {
     env.HOLLOWGIT_LLM_PROVIDER = provider;
     if (model) env.HOLLOWGIT_LLM_MODEL = model;
     if (apiKey) env.HOLLOWGIT_LLM_API_KEY = apiKey;
+    outputChannel.appendLine(`[HollowGit LLM] provider=${provider} model=${model || "(default)"} baseUrl=${env.HOLLOWGIT_LLM_BASE_URL || "(default)"}`);
     return env;
   }
 
@@ -349,6 +352,7 @@ function createController(vscode, context, overrides = {}) {
     storageDir,
     getExtraEnv: buildLlmEnv,
     getConfig: resolveBridgeRuntimeConfig,
+    onLog: (line) => outputChannel.appendLine(line),
   });
   const preflightRunner = overrides.preflightRunner || runPreflightChecks;
 
@@ -1502,6 +1506,21 @@ function createController(vscode, context, overrides = {}) {
       pushNotice({ level: "error", title: "Failed to delete project", detail: res.error });
       return res;
     }
+    if (res.planIdToEvict && typeof bridge.deleteCachedPlan === "function") {
+      try {
+        await bridge.deleteCachedPlan({
+          planId: res.planIdToEvict,
+          storageDir: res.storageDir || storageDir,
+        });
+      } catch (err) {
+        outputChannel.appendLine(`[HollowGit deleteProject] cache cleanup skipped: ${err && err.message ? err.message : String(err)}`);
+      }
+    }
+    outputChannel.appendLine(
+      `[HollowGit deleteProject] deleted=${res.deletedDir}`
+      + `${res.deletedCloneDir ? ` clone=${res.deletedCloneDir}` : ""}`
+      + `${res.planIdToEvict ? ` evicted_plan=${res.planIdToEvict}` : ""}`,
+    );
     refreshProjectsCache(ws);
     pushNotice({
       level: "success",

@@ -484,6 +484,35 @@ class CliLlmTests(unittest.TestCase):
             # Incomplete workspace directory was not left behind.
             self.assertFalse(os.path.exists(ws))
 
+    def test_delete_cached_plan_bridge_and_cache(self):
+        from hollowgit.client.bridge import main as bridge_main
+        from hollowgit.server.cache import PlanCache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = os.path.join(tmp, "local-cache.sqlite3")
+            cache = PlanCache(cache_path)
+            try:
+                plan = {
+                    "plan_id": "plan-pong-123",
+                    "repo": {"head_sha": "abc1234"},
+                    "manifest_hash": "mh1",
+                    "planner_version": "0.1.0",
+                }
+                cache.put(plan, "github.com/demo/pong", teaching_mode="llm:vi")
+                cache.put(plan, "github.com/demo/pong", teaching_mode="deterministic")
+                self.assertEqual(cache.count(), 2)
+            finally:
+                cache.close()
+
+            rc = bridge_main(["delete-cached-plan", "--plan-id", "plan-pong-123", "--storage-dir", tmp])
+            self.assertEqual(rc, 0)
+
+            cache2 = PlanCache(cache_path)
+            try:
+                self.assertEqual(cache2.count(), 0)
+            finally:
+                cache2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

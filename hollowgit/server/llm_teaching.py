@@ -37,6 +37,7 @@ from hollowgit.server.cli_llm import (
     CLI_MAX_WORKERS,
     CLI_PROVIDERS,
     CliProviderError,
+    _emit_llm_log,
     call_cli_chat,
     is_cli_provider,
 )
@@ -1241,6 +1242,11 @@ class OpenAICompatibleEnricher:
             headers["X-Title"] = "HollowGit"
 
         body = json.dumps(req_body).encode("utf-8")
+        started_http = time.monotonic()
+        _emit_llm_log(
+            f"[LLM HTTP] start provider={self.provider} model={self.model} endpoint={self.endpoint_url} "
+            f"prompt_chars={len(system_prompt) + len(user_payload)}"
+        )
         req = urllib.request.Request(self.endpoint_url, data=body, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             raw = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
@@ -1254,6 +1260,10 @@ class OpenAICompatibleEnricher:
         usage = data.get("usage") or {}
         in_tok = int(usage.get("prompt_tokens") or _estimate_tokens(system_prompt + user_payload))
         out_tok = int(usage.get("completion_tokens") or _estimate_tokens(content))
+        _emit_llm_log(
+            f"[LLM HTTP] done provider={self.provider} model={self.model} "
+            f"wall={time.monotonic() - started_http:.1f}s in_tok={in_tok} out_tok={out_tok} resp_chars={len(content)}"
+        )
         return content, in_tok, out_tok
 
     def _enrich_single_subbatch(
@@ -1608,6 +1618,10 @@ class OpenAICompatibleEnricher:
             warnings=warnings,
         )
 
+    def _provider_tag(self) -> str:
+        prov = self.provider or "llm"
+        return f"{prov} ({self.model})" if self.model else prov
+
     def enrich_plan(
         self,
         plan: dict,
@@ -1617,6 +1631,8 @@ class OpenAICompatibleEnricher:
         on_progress=None,
     ) -> tuple[dict, LlmStats]:
         """Enrich README context, phase labels, and the first ``initial_window`` tasks concurrently."""
+        provider_tag = self._provider_tag()
+
         def _emit(percent: int, detail: str) -> None:
             if on_progress is None:
                 return
@@ -1628,7 +1644,11 @@ class OpenAICompatibleEnricher:
                     "percent": percent,
                     "label": "Generating AI teaching",
                     "detail": detail,
-                    "meta": {"tasks": len(plan.get("tasks", []))},
+                    "meta": {
+                        "tasks": len(plan.get("tasks", [])),
+                        "provider": self.provider,
+                        "model": self.model,
+                    },
                 })
             except Exception:
                 pass
@@ -1660,7 +1680,7 @@ class OpenAICompatibleEnricher:
         readme_path = find_readme_path(bounded_excerpts.keys())
         readme_ctx: dict | None = None
         if readme_path and bounded_excerpts.get(readme_path):
-            _emit(58, f"Extracting project context from {readme_path}...")
+            _emit(58, f"Extracting project context from {readme_path} via {provider_tag}...")
             readme_text = bounded_excerpts[readme_path]
             readme_schema_str = json.dumps({
                 "readme_context": {
@@ -1721,7 +1741,7 @@ class OpenAICompatibleEnricher:
         # 1. Phase labels (1 call + 1 repair max; skipped immediately if endpoint already hit fatal auth/rate-limit/connection error)
         non_empty_phases = [p for p in enriched["phases"] if p.get("task_count", 0) > 0]
         if not fatal_error:
-            _emit(63, f"Labeling {len(non_empty_phases)} roadmap phases...")
+            _emit(63, f"Labeling {len(non_empty_phases)} roadmap phases via {provider_tag}...")
             phase_schema_str = json.dumps({
                 "phases": [{"id": non_empty_phases[0]["id"] if non_empty_phases else "p0", "name": "short localized phase name", "summary": "1 sentence localized phase summary"}]
             }, ensure_ascii=False)
@@ -1804,8 +1824,8 @@ class OpenAICompatibleEnricher:
         dep_paths_by_id = {t["id"]: t["target"]["files"][0]["path"] for t in tasks}
         if window > 0 and not fatal_error:
             initial_tasks = tasks[:window]
-            _emit(67, f"Generating teaching for first {len(initial_tasks)} tasks...")
-            # Process in rolling chunks of MAX_BATCH_WINDOW (each runs up to 2 x 5-task batches concurrently)
+            _emit(67, f"Generating teaching for first {len(initial_tasks)} tasks via {provider_tag}...")
+            # Process in rolling chunks of MAX_BATCH_WINDOW
             completed_before_chunk = 0
             for chunk_start in range(0, len(initial_tasks), MAX_BATCH_WINDOW):
                 chunk = initial_tasks[chunk_start : chunk_start + MAX_BATCH_WINDOW]
@@ -1815,7 +1835,7 @@ class OpenAICompatibleEnricher:
                     pct = 67 + int(17 * overall_done / max(1, len(initial_tasks)))
                     _emit(
                         min(84, pct),
-                        f"Generating teaching ({overall_done}/{len(initial_tasks)} tasks · batch {done_b}/{total_b})...",
+                        f"Generating teaching via {provider_tag} ({overall_done}/{len(initial_tasks)} tasks · batch {done_b}/{total_b})...",
                     )
 
                 updates, batch_stats = self.enrich_task_batch(
