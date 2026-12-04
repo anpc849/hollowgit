@@ -25,6 +25,7 @@ from hollowgit.core.plan import PlanRejected, build_plan_from_manifest
 from hollowgit.core.validate import validate_manifest, validate_plan
 
 from .cache import PlanCache
+from .cli_llm import is_cli_provider, is_loopback_host
 from .github_verify import GitHubVerifier
 from .llm_teaching import (
     MAX_BATCH_WINDOW,
@@ -54,11 +55,12 @@ class ServerConfig:
     openrouter_api_key: str | None = None
     openrouter_model: str = "google/gemini-2.5-flash"
     openrouter_url: str = "https://openrouter.ai/api/v1/chat/completions"
-    # Provider-agnostic OpenAI-compatible LLM fields (Ollama, LM Studio, OpenAI, Gemini, OpenRouter, Custom)
+    # Provider-agnostic OpenAI-compatible & local CLI LLM fields
     llm_provider: str | None = None
     llm_base_url: str | None = None
     llm_api_key: str | None = None
     llm_model: str | None = None
+    llm_cli_path: str | None = None
     llm_config: LLMConfig | None = None
     initial_enrichment_window: int = PREGEN_WINDOW
 
@@ -81,7 +83,8 @@ class AicoreService:
                 provider=config.llm_provider,
                 base_url=config.llm_base_url,
                 api_key=config.llm_api_key or config.openrouter_api_key,
-                model=config.llm_model or config.openrouter_model,
+                model=config.llm_model if is_cli_provider(config.llm_provider) else (config.llm_model or config.openrouter_model),
+                cli_path=config.llm_cli_path,
             )
             self.enricher = OpenAICompatibleEnricher.from_config(resolved)
         else:
@@ -102,6 +105,7 @@ class AicoreService:
             "github_verify_enabled": self.verifier.enabled,
             "llm_enabled": self.enricher.configured,
             "llm_provider": self.enricher.provider if self.enricher.configured else "off",
+            "llm_transport": self.enricher.transport if self.enricher.configured else "off",
             "llm_model": self.enricher.model if self.enricher.configured else "",
             "rolling_pregen_window": self.config.initial_enrichment_window,
             "supported_languages": SUPPORTED_LANGUAGES,
@@ -481,6 +485,15 @@ def _make_handler(service: AicoreService):
 
 def create_http_server(config: ServerConfig) -> tuple[ThreadingHTTPServer, AicoreService]:
     service = AicoreService(config)
+    if service.enricher.configured and service.enricher.transport == "cli" and not is_loopback_host(config.host):
+        provider_name = service.enricher.provider
+        service.close()
+        raise ValueError(
+            f"CLI LLM provider {provider_name!r} is restricted to single-user local/loopback usage "
+            f"(127.0.0.1 / localhost) to comply with provider Terms of Service. "
+            f"Refusing to bind on {config.host!r}; use an API-key provider (openrouter, openai, gemini) "
+            "for shared servers."
+        )
     httpd = ThreadingHTTPServer((config.host, config.port), _make_handler(service))
     return httpd, service
 

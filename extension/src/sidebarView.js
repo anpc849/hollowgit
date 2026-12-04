@@ -48,6 +48,8 @@ class HollowGitSidebarProvider {
       llmProvider: "vscode-lm",
       llmModel: "",
       llmBaseUrl: "",
+      llmCliPath: "",
+      cliProviderStatus: null,
       hasApiKey: false,
       serverUrl: "local",
       prefetching: false,

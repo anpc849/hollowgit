@@ -25,7 +25,7 @@ function parseProgressLine(line) {
 function defaultTimeoutForCommand(cmd) {
   if (cmd === "init" || cmd === "install-deps" || cmd === "setup-env") return 600_000;
   if (cmd === "run-milestone") return 720_000;
-  if (cmd === "enrich-next" || cmd === "refresh-language") return 180_000;
+  if (cmd === "enrich-next" || cmd === "refresh-language") return 360_000;
   return 45_000;
 }
 

@@ -367,7 +367,7 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
   // Settings view (3 compact tabs): AI, Projects, and System (focused, no redundant editor toggles)
   const settingsAiHtml = renderSidebarHtml({ ...baseState, settingsOpen: true, settingsTab: "ai" });
   assert.equal(LLM_LANGUAGES.length, 10);
-  assert.deepEqual(LLM_PROVIDERS.map((p) => p.id), ["vscode-lm", "custom"]);
+  assert.deepEqual(LLM_PROVIDERS.map((p) => p.id), ["vscode-lm", "antigravity", "codex", "opencode", "custom"]);
   assert.ok(settingsAiHtml.includes("AI Teaching"));
   assert.ok(settingsAiHtml.includes("Required"));
   assert.ok(settingsAiHtml.includes("language_llm"));
@@ -1118,7 +1118,7 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
   assert.ok(localProbe.detail.includes("Local-First"));
 
   // 2. Settings view renders AI Teaching (Required) with streamlined vscode-lm + custom providers
-  assert.deepEqual(LLM_PROVIDERS.map((p) => p.id), ["vscode-lm", "custom"]);
+  assert.deepEqual(LLM_PROVIDERS.map((p) => p.id), ["vscode-lm", "antigravity", "codex", "opencode", "custom"]);
   const settingsAiHtml = renderSidebarHtml({
     settingsOpen: true,
     settingsTab: "ai",
@@ -2808,4 +2808,194 @@ test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without
   const copied = await ctrl.copyTextToClipboard("sudo apt install -y build-essential");
   assert.equal(copied, true);
   assert.equal(copiedText, "sudo apt install -y build-essential");
+});
+
+test("Local CLI LLM providers (Antigravity, Codex, OpenCode): probing, env wiring, model pick, and Settings UI", async () => {
+  const {
+    isCliProvider,
+    normalizeCliProvider,
+    getInstallHint,
+    resolveCliBinary,
+    parseModelListOutput,
+    probeCliProvider,
+  } = require("../src/cliProviders");
+
+  // 1. Normalization & install hints
+  assert.equal(isCliProvider("antigravity"), true);
+  assert.equal(isCliProvider("agy"), true);
+  assert.equal(isCliProvider("codex"), true);
+  assert.equal(isCliProvider("opencode"), true);
+  assert.equal(isCliProvider("vscode-lm"), false);
+  assert.equal(normalizeCliProvider("agy"), "antigravity");
+  assert.match(getInstallHint("antigravity", "linux"), /antigravity\.google\/cli\/install\.sh/);
+  assert.match(getInstallHint("codex", "win32"), /@openai\/codex/);
+  assert.match(getInstallHint("opencode", "linux"), /opencode\.ai\/install/);
+
+  // 2. Model output parser ignores headers/decorations and extracts clean model IDs
+  const parsedModels = parseModelListOutput([
+    "Available models:",
+    "------------------",
+    "* openai/gpt-4o   Fast general model",
+    "  anthropic/claude-sonnet-4-5",
+    "gemini-2.5-flash",
+  ].join("\n"));
+  assert.deepEqual(parsedModels, ["openai/gpt-4o", "anthropic/claude-sonnet-4-5", "gemini-2.5-flash"]);
+
+  // 3. Binary resolver + probeCliProvider (codex not signed in vs signed in vs missing)
+  const tmpBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-cli-bin-"));
+  try {
+    const fakeCodex = path.join(tmpBinDir, process.platform === "win32" ? "codex.exe" : "codex");
+    fs.writeFileSync(fakeCodex, "#!/bin/sh\n");
+    const resolved = resolveCliBinary("codex", { cliPath: fakeCodex });
+    assert.equal(resolved, path.resolve(fakeCodex));
+
+    const notLoggedIn = await probeCliProvider("codex", {
+      cliPath: fakeCodex,
+      env: {},
+      execFileFn(_bin, args, _opts, cb) {
+        if (args[0] === "--version") return cb(null, "codex-cli 0.99.0\n", "");
+        if (args[0] === "login") return cb(Object.assign(new Error("exit 1"), { code: 1 }), "", "Not logged in\n");
+        return cb(null, "", "");
+      },
+    });
+    assert.equal(notLoggedIn.installed, true);
+    assert.equal(notLoggedIn.authOk, false);
+    assert.equal(notLoggedIn.ok, false);
+    assert.match(notLoggedIn.detail, /codex login/i);
+
+    const loggedIn = await probeCliProvider("codex", {
+      cliPath: fakeCodex,
+      env: {},
+      execFileFn(_bin, args, _opts, cb) {
+        if (args[0] === "--version") return cb(null, "codex-cli 0.99.0\n", "");
+        if (args[0] === "login") return cb(null, "Logged in using ChatGPT\n", "");
+        return cb(null, "", "");
+      },
+    });
+    assert.equal(loggedIn.installed, true);
+    assert.equal(loggedIn.authOk, true);
+    assert.equal(loggedIn.ok, true);
+
+    const missingAgy = await probeCliProvider("antigravity", {
+      cliPath: path.join(tmpBinDir, "does-not-exist-agy"),
+      env: { PATH: "" },
+    });
+    assert.equal(missingAgy.installed, false);
+    assert.equal(missingAgy.ok, false);
+    assert.ok(missingAgy.installHint.length > 0);
+  } finally {
+    fs.rmSync(tmpBinDir, { recursive: true, force: true });
+  }
+
+  // 4. Controller integration: setLlmProvider, checkLlmReady, buildLlmEnv, editLlmModel, editLlmCliPath
+  let quickPickItems = null;
+  const mockVscode = makeMockVscode();
+  mockVscode.window.showQuickPick = async (items) => {
+    quickPickItems = items;
+    return items.find((i) => i.value === "openai/gpt-4o") || items[0];
+  };
+  mockVscode.window.showInputBox = async () => "/opt/bin/opencode";
+
+  const statusMap = {
+    antigravity: {
+      ok: true,
+      installed: true,
+      authOk: null,
+      provider: "antigravity",
+      binary: "agy",
+      path: "/home/u/.local/bin/agy",
+      version: "agy 1.2.0",
+      detail: "agy 1.2.0 · /home/u/.local/bin/agy",
+      installHint: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+      policyNote: "Runs your unmodified local agy CLI in single-user mode.",
+    },
+    codex: {
+      ok: false,
+      installed: false,
+      authOk: null,
+      provider: "codex",
+      binary: "codex",
+      path: "",
+      version: "",
+      detail: "OpenAI Codex CLI ('codex') not found on PATH.",
+      installHint: "npm install -g @openai/codex",
+      policyNote: "Runs your local codex exec CLI in single-user mode.",
+    },
+    opencode: {
+      ok: true,
+      installed: true,
+      authOk: null,
+      provider: "opencode",
+      binary: "opencode",
+      path: "/opt/bin/opencode",
+      version: "opencode 0.8.0",
+      detail: "opencode 0.8.0 · /opt/bin/opencode",
+      installHint: "curl -fsSL https://opencode.ai/install | bash",
+      policyNote: "Runs your local opencode CLI with tools disabled.",
+    },
+  };
+
+  const ctrl = createController(mockVscode, null, {
+    preflightRunner: readyPreflight,
+    async probeCliProvider(prov) { return statusMap[prov]; },
+    async listCliModels(prov) {
+      return prov === "opencode" ? ["openai/gpt-4o", "anthropic/claude-sonnet-4-5"] : [];
+    },
+    bridge: {
+      async getRoadmap() { return { ok: true, roadmap: null }; },
+      dispose() {},
+    },
+  });
+
+  await ctrl.setLlmProvider("antigravity");
+  const agyReady = await ctrl.checkLlmReady();
+  assert.equal(agyReady.ok, true);
+  assert.equal(agyReady.provider, "antigravity");
+  const agyEnv = await ctrl.buildLlmEnv();
+  assert.deepEqual(agyEnv, { HOLLOWGIT_LLM_PROVIDER: "antigravity" });
+
+  await ctrl.setLlmProvider("codex");
+  const codexReady = await ctrl.checkLlmReady();
+  assert.equal(codexReady.ok, false);
+  await assert.rejects(() => ctrl.buildLlmEnv(), /codex/i);
+
+  await ctrl.setLlmProvider("opencode");
+  const pickedModel = await ctrl.editLlmModel();
+  assert.equal(pickedModel, "openai/gpt-4o");
+  assert.ok(Array.isArray(quickPickItems) && quickPickItems.some((i) => i.value === "openai/gpt-4o"));
+
+  const updatedCliPath = await ctrl.editLlmCliPath();
+  assert.equal(updatedCliPath, "/opt/bin/opencode");
+  const ocEnv = await ctrl.buildLlmEnv();
+  assert.deepEqual(ocEnv, {
+    HOLLOWGIT_LLM_PROVIDER: "opencode",
+    HOLLOWGIT_LLM_MODEL: "openai/gpt-4o",
+    HOLLOWGIT_LLM_CLI_PATH: "/opt/bin/opencode",
+  });
+
+  // 5. Settings -> AI SSR renders CLI status badge, Re-check, install hint (when missing), and policy note
+  const agyHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "ai",
+    llmProvider: "antigravity",
+    llmModel: "gemini-2.5-flash",
+    cliProviderStatus: statusMap.antigravity,
+  });
+  assert.match(agyHtml, /Antigravity CLI \(agy\)/);
+  assert.match(agyHtml, /ready/);
+  assert.match(agyHtml, /gemini-2\.5-flash/);
+  assert.match(agyHtml, /Re-check/);
+  assert.match(agyHtml, /CLI Path/);
+
+  const codexMissingHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "ai",
+    llmProvider: "codex",
+    llmModel: "",
+    cliProviderStatus: statusMap.codex,
+  });
+  assert.match(codexMissingHtml, /OpenAI Codex CLI \(codex\)/);
+  assert.match(codexMissingHtml, /not installed/);
+  assert.match(codexMissingHtml, /npm install -g @openai\/codex/);
+  assert.match(codexMissingHtml, /Copy/);
 });

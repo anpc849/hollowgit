@@ -29,8 +29,35 @@ export const LLM_LANGUAGES = [
 ];
 
 export const LLM_PROVIDERS = [
-  { id: "vscode-lm", label: "VS Code Built-in AI (Copilot / vscode.lm)", defaultModel: "auto (VS Code model)", defaultBaseUrl: "vscode.lm (built-in)" },
-  { id: "custom", label: "Custom OpenAI-Compatible", defaultModel: "gpt-4o-mini", defaultBaseUrl: "" },
+  { id: "vscode-lm", label: "VS Code Built-in AI (Copilot / vscode.lm)", kind: "vscode-lm", defaultModel: "auto (VS Code model)", defaultBaseUrl: "vscode.lm (built-in)" },
+  {
+    id: "antigravity",
+    label: "Antigravity CLI (agy)",
+    kind: "cli",
+    binary: "agy",
+    defaultModel: "agy default",
+    defaultBaseUrl: "",
+    policyNote: "Runs your unmodified local agy CLI in single-user mode (no OAuth token extraction). Subject to your Antigravity plan limits.",
+  },
+  {
+    id: "codex",
+    label: "OpenAI Codex CLI (codex)",
+    kind: "cli",
+    binary: "codex",
+    defaultModel: "codex default",
+    defaultBaseUrl: "",
+    policyNote: "Runs your local codex exec CLI in single-user mode (no credential extraction). Shares your ChatGPT/Codex usage pool unless OPENAI_API_KEY is set.",
+  },
+  {
+    id: "opencode",
+    label: "OpenCode CLI (opencode)",
+    kind: "cli",
+    binary: "opencode",
+    defaultModel: "opencode default",
+    defaultBaseUrl: "",
+    policyNote: "Runs your local opencode CLI with tools disabled using your configured OpenCode providers/API keys (avoid unofficial third-party OAuth plugins).",
+  },
+  { id: "custom", label: "Custom OpenAI-Compatible", kind: "http", defaultModel: "gpt-4o-mini", defaultBaseUrl: "" },
 ];
 
 const STATUS_META = {
@@ -1043,6 +1070,8 @@ function SettingsView(props) {
     llmProvider = "vscode-lm",
     llmModel = "",
     llmBaseUrl = "",
+    llmCliPath = "",
+    cliProviderStatus = null,
     hasApiKey = false,
     vscodeLmModels = [],
     settingsTab = "ai",
@@ -1067,16 +1096,28 @@ function SettingsView(props) {
 
   const activeProviderMeta = LLM_PROVIDERS.find((p) => p.id === llmProvider) || LLM_PROVIDERS[0];
   const isVscodeLm = activeProviderMeta.id === "vscode-lm";
+  const isCli = activeProviderMeta.kind === "cli";
   const effectiveModel = llmModel || activeProviderMeta.defaultModel || "provider default";
   const effectiveBaseUrl = llmBaseUrl || activeProviderMeta.defaultBaseUrl || "not set";
+  const cliStatus = isCli && cliProviderStatus && cliProviderStatus.provider === activeProviderMeta.id
+    ? cliProviderStatus
+    : null;
 
   const keyBadgeProps = isVscodeLm
     ? (vscodeLmModels.length > 0
       ? { variant: "success", label: `${vscodeLmModels.length} model(s) ready` }
       : { variant: "error", label: "sign in required" })
-    : (llmBaseUrl
-      ? { variant: "success", label: hasApiKey ? "configured + key" : "configured" }
-      : { variant: "error", label: "base URL required" });
+    : isCli
+      ? (!cliStatus
+        ? { variant: "neutral", label: "checking…" }
+        : cliStatus.ok
+          ? { variant: "success", label: "ready" }
+          : (cliStatus.installed && cliStatus.authOk === false
+            ? { variant: "warning", label: "sign in required" }
+            : { variant: "error", label: "not installed" }))
+      : (llmBaseUrl
+        ? { variant: "success", label: hasApiKey ? "configured + key" : "configured" }
+        : { variant: "error", label: "base URL required" });
 
   return (
     <VStack gap={2}>
@@ -1116,8 +1157,15 @@ function SettingsView(props) {
 
             <div className="hg-subcard">
               <div className="hg-row-between">
-                <Text size="sm" weight="semibold">{isVscodeLm ? "VS Code Language Model" : "Custom OpenAI Endpoint"}</Text>
-                <Badge variant={keyBadgeProps.variant} label={keyBadgeProps.label} />
+                <Text size="sm" weight="semibold">
+                  {isVscodeLm ? "VS Code Language Model" : (isCli ? activeProviderMeta.label : "Custom OpenAI Endpoint")}
+                </Text>
+                <div className="hg-row">
+                  <Badge variant={keyBadgeProps.variant} label={keyBadgeProps.label} />
+                  {isCli ? (
+                    <Button variant="ghost" size="sm" label="Re-check" onClick={() => onAction({ type: "checkCliProvider" })} />
+                  ) : null}
+                </div>
               </div>
               {isVscodeLm ? (
                 <>
@@ -1126,6 +1174,28 @@ function SettingsView(props) {
                   </Text>
                   <div className="hg-wrap">
                     <Button variant="secondary" size="sm" label="Choose VS Code Model" onClick={() => onAction({ type: "editLlmModel" })} />
+                  </div>
+                </>
+              ) : isCli ? (
+                <>
+                  <Text size="sm" color="secondary">
+                    Model: <Code>{effectiveModel}</Code>
+                    {llmCliPath ? <> · CLI: <Code>{llmCliPath}</Code></> : null}
+                  </Text>
+                  {cliStatus && cliStatus.detail ? (
+                    <Text size="sm" color={cliStatus.ok ? "secondary" : "error"}>
+                      {cliStatus.detail}
+                    </Text>
+                  ) : null}
+                  {cliStatus && !cliStatus.installed && cliStatus.installHint ? (
+                    <InstallHintRow hint={cliStatus.installHint} onAction={onAction} />
+                  ) : null}
+                  <Text size="sm" color="secondary">
+                    {(cliStatus && cliStatus.policyNote) || activeProviderMeta.policyNote}
+                  </Text>
+                  <div className="hg-wrap">
+                    <Button variant="secondary" size="sm" label="Model" onClick={() => onAction({ type: "editLlmModel" })} />
+                    <Button variant="secondary" size="sm" label="CLI Path" onClick={() => onAction({ type: "editLlmCliPath" })} />
                   </div>
                 </>
               ) : (

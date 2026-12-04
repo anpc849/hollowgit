@@ -31,6 +31,15 @@ from dataclasses import dataclass
 
 from hollowgit.core.manifest import find_readme_path
 from hollowgit.core.env import sanitize_python_spec
+from hollowgit.server.cli_llm import (
+    CLI_BATCH_SIZE,
+    CLI_BATCH_TIMEOUT_S,
+    CLI_MAX_WORKERS,
+    CLI_PROVIDERS,
+    CliProviderError,
+    call_cli_chat,
+    is_cli_provider,
+)
 
 PREGEN_WINDOW = 10
 PREFETCH_THRESHOLD = 4
@@ -79,7 +88,13 @@ LLM_PROVIDERS: dict[str, dict] = {
         "base_url": "",
         "default_model": "gpt-4o-mini",
         "requires_key": False,
+        "transport": "http",
     },
+    **CLI_PROVIDERS,
+}
+
+_PROVIDER_ALIASES: dict[str, str] = {
+    "agy": "antigravity",
 }
 
 SUPPORTED_LANGUAGES: dict[str, str] = {
@@ -146,11 +161,17 @@ class LLMConfig:
     model: str = ""
     requires_api_key: bool = True
     timeout_s: float = BATCH_TIMEOUT_S
+    transport: str = "http"
+    cli_path: str = ""
+    batch_size: int = BATCH_SIZE
+    max_workers: int = 3
 
     @property
     def configured(self) -> bool:
         if self.provider in {"", "off", "deterministic", "none"}:
             return False
+        if self.transport == "cli" or is_cli_provider(self.provider):
+            return True
         if not self.endpoint_url:
             return False
         if self.requires_api_key and not self.api_key:
@@ -165,16 +186,21 @@ def resolve_llm_config(
     endpoint_url: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
-    timeout_s: float = BATCH_TIMEOUT_S,
+    cli_path: str | None = None,
+    timeout_s: float | None = None,
+    batch_size: int | None = None,
+    max_workers: int | None = None,
 ) -> LLMConfig:
     """Resolve an ``LLMConfig`` from explicit arguments (without reading os.environ)."""
-    prov = (provider or "auto").strip().lower()
+    raw_prov = (provider or "auto").strip().lower()
+    prov = _PROVIDER_ALIASES.get(raw_prov, raw_prov)
     clean_key = (api_key or "").strip()
     clean_url = normalize_chat_endpoint(endpoint_url or base_url)
     clean_model = (model or "").strip()
+    clean_cli_path = (cli_path or "").strip()
 
     if prov in {"off", "deterministic", "none"}:
-        return LLMConfig(provider="off", timeout_s=timeout_s)
+        return LLMConfig(provider="off", timeout_s=BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s))
 
     if prov == "auto":
         if clean_url and not clean_key:
@@ -182,12 +208,26 @@ def resolve_llm_config(
         elif clean_url or clean_key:
             prov = "openrouter"
         else:
-            return LLMConfig(provider="off", timeout_s=timeout_s)
+            return LLMConfig(provider="off", timeout_s=BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s))
 
     preset = LLM_PROVIDERS.get(prov)
     if preset is None:
         preset = LLM_PROVIDERS["custom"]
         prov = "custom"
+
+    if is_cli_provider(prov):
+        return LLMConfig(
+            provider=prov,
+            endpoint_url="",
+            api_key="",
+            model=clean_model or str(preset.get("default_model") or ""),
+            requires_api_key=False,
+            timeout_s=CLI_BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s),
+            transport="cli",
+            cli_path=clean_cli_path,
+            batch_size=CLI_BATCH_SIZE if batch_size is None else max(1, int(batch_size)),
+            max_workers=CLI_MAX_WORKERS if max_workers is None else max(1, int(max_workers)),
+        )
 
     resolved_url = clean_url or normalize_chat_endpoint(preset["base_url"])
     resolved_model = clean_model or preset["default_model"]
@@ -202,27 +242,67 @@ def resolve_llm_config(
         api_key=clean_key,
         model=resolved_model,
         requires_api_key=requires_key,
-        timeout_s=timeout_s,
+        timeout_s=BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s),
+        transport="http",
+        cli_path="",
+        batch_size=BATCH_SIZE if batch_size is None else max(1, int(batch_size)),
+        max_workers=3 if max_workers is None else max(1, int(max_workers)),
     )
 
 
+def _parse_optional_float(raw: str | None, *, lo: float, hi: float) -> float | None:
+    if not raw:
+        return None
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return None
+    if val != val:  # NaN
+        return None
+    return max(lo, min(hi, val))
+
+
+def _parse_optional_int(raw: str | None, *, lo: int, hi: int) -> int | None:
+    if not raw:
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return None
+    return max(lo, min(hi, val))
+
+
 def resolve_llm_config_from_env(environ: dict[str, str] | None = None) -> LLMConfig:
-    """Resolve an ``LLMConfig`` from environment variables (BYOK + local LLM + OpenRouter fallback).
+    """Resolve an ``LLMConfig`` from environment variables (BYOK + local LLM + local CLI + OpenRouter fallback).
 
     Precedence:
-    1. ``HOLLOWGIT_LLM_PROVIDER`` (``auto`` | ``openrouter`` | ``openai`` | ``gemini`` | ``ollama`` | ``lmstudio`` | ``custom`` | ``off``)
-    2. ``HOLLOWGIT_LLM_BASE_URL``, ``HOLLOWGIT_LLM_API_KEY``, ``HOLLOWGIT_LLM_MODEL``
+    1. ``HOLLOWGIT_LLM_PROVIDER`` (``auto`` | ``openrouter`` | ``openai`` | ``gemini`` | ``ollama`` | ``lmstudio`` |
+       ``antigravity`` | ``codex`` | ``opencode`` | ``custom`` | ``off``)
+    2. ``HOLLOWGIT_LLM_BASE_URL``, ``HOLLOWGIT_LLM_API_KEY``, ``HOLLOWGIT_LLM_MODEL``, ``HOLLOWGIT_LLM_CLI_PATH``
     3. Legacy/provider-specific env vars: ``OPENROUTER_API_KEY`` / ``OPENROUTER_KEY`` / ``OPENROUTER_MODEL``,
        ``OPENAI_API_KEY`` / ``OPENAI_MODEL``, ``GEMINI_API_KEY`` / ``GEMINI_MODEL``, ``OLLAMA_MODEL`` / ``OLLAMA_HOST``.
     """
     env = os.environ if environ is None else environ
-    prov = (env.get("HOLLOWGIT_LLM_PROVIDER") or "auto").strip().lower()
+    raw_prov = (env.get("HOLLOWGIT_LLM_PROVIDER") or "auto").strip().lower()
+    prov = _PROVIDER_ALIASES.get(raw_prov, raw_prov)
     if prov in {"off", "deterministic", "none"}:
         return LLMConfig(provider="off")
 
     explicit_url = (env.get("HOLLOWGIT_LLM_BASE_URL") or "").strip()
     explicit_key = (env.get("HOLLOWGIT_LLM_API_KEY") or "").strip()
     explicit_model = (env.get("HOLLOWGIT_LLM_MODEL") or "").strip()
+    explicit_cli_path = (env.get("HOLLOWGIT_LLM_CLI_PATH") or "").strip()
+    explicit_timeout = _parse_optional_float(env.get("HOLLOWGIT_LLM_TIMEOUT_S"), lo=5.0, hi=600.0)
+    explicit_workers = _parse_optional_int(env.get("HOLLOWGIT_LLM_MAX_WORKERS"), lo=1, hi=4)
+
+    if is_cli_provider(prov):
+        return resolve_llm_config(
+            provider=prov,
+            model=explicit_model,
+            cli_path=explicit_cli_path,
+            timeout_s=explicit_timeout,
+            max_workers=explicit_workers,
+        )
 
     or_key = (env.get("OPENROUTER_API_KEY") or env.get("OPENROUTER_KEY") or "").strip()
     openai_key = (env.get("OPENAI_API_KEY") or "").strip()
@@ -268,6 +348,8 @@ def resolve_llm_config_from_env(environ: dict[str, str] | None = None) -> LLMCon
         base_url=base_url,
         api_key=key,
         model=model,
+        timeout_s=explicit_timeout,
+        max_workers=explicit_workers,
     )
 
 
@@ -1041,6 +1123,8 @@ def _is_fatal_llm_error(exc: Exception | None) -> bool:
     """Return True for auth/permission/rate-limit/unreachable errors where retrying immediately only wastes quota."""
     if exc is None:
         return False
+    if isinstance(exc, CliProviderError):
+        return bool(exc.fatal)
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in {401, 402, 403, 404, 429}
     if isinstance(exc, urllib.error.URLError):
@@ -1054,7 +1138,7 @@ def _is_fatal_llm_error(exc: Exception | None) -> bool:
 
 
 class OpenAICompatibleEnricher:
-    """Enrich phase labels and task teaching via any OpenAI-compatible chat completions API."""
+    """Enrich phase labels and task teaching via OpenAI-compatible HTTP APIs or local headless CLIs."""
 
     def __init__(
         self,
@@ -1065,7 +1149,8 @@ class OpenAICompatibleEnricher:
         base_url: str | None = None,
         provider: str | None = None,
         requires_api_key: bool | None = None,
-        timeout_s: float = BATCH_TIMEOUT_S,
+        timeout_s: float | None = None,
+        cli_path: str | None = None,
         config: LLMConfig | None = None,
     ):
         if config is not None:
@@ -1075,20 +1160,40 @@ class OpenAICompatibleEnricher:
             self.endpoint_url = config.endpoint_url
             self.requires_api_key = config.requires_api_key
             self.timeout_s = config.timeout_s
+            self.transport = "cli" if (config.transport == "cli" or is_cli_provider(config.provider)) else "http"
+            self.cli_path = config.cli_path
+            self.batch_size = max(1, int(config.batch_size or (CLI_BATCH_SIZE if self.transport == "cli" else BATCH_SIZE)))
+            self.max_workers = max(1, int(config.max_workers or (CLI_MAX_WORKERS if self.transport == "cli" else 3)))
         else:
-            prov = (provider or ("openrouter" if "openrouter.ai" in (base_url or endpoint_url) else "custom")).strip().lower()
+            raw_prov = (provider or ("openrouter" if "openrouter.ai" in (base_url or endpoint_url) else "custom")).strip().lower()
+            prov = _PROVIDER_ALIASES.get(raw_prov, raw_prov)
             preset = LLM_PROVIDERS.get(prov)
             self.provider = prov
-            self.api_key = (api_key or "").strip()
-            self.model = (model or (preset["default_model"] if preset else "google/gemini-2.5-flash")).strip()
-            self.endpoint_url = normalize_chat_endpoint(base_url or endpoint_url)
-            if requires_api_key is not None:
-                self.requires_api_key = bool(requires_api_key)
-            elif preset is not None:
-                self.requires_api_key = bool(preset["requires_key"])
+            if is_cli_provider(prov):
+                self.transport = "cli"
+                self.api_key = ""
+                self.model = (model or "").strip() if model != "google/gemini-2.5-flash" else ""
+                self.endpoint_url = ""
+                self.requires_api_key = False
+                self.timeout_s = CLI_BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s)
+                self.cli_path = (cli_path or "").strip()
+                self.batch_size = CLI_BATCH_SIZE
+                self.max_workers = CLI_MAX_WORKERS
             else:
-                self.requires_api_key = True
-            self.timeout_s = timeout_s
+                self.transport = "http"
+                self.api_key = (api_key or "").strip()
+                self.model = (model or (preset["default_model"] if preset else "google/gemini-2.5-flash")).strip()
+                self.endpoint_url = normalize_chat_endpoint(base_url or endpoint_url)
+                if requires_api_key is not None:
+                    self.requires_api_key = bool(requires_api_key)
+                elif preset is not None:
+                    self.requires_api_key = bool(preset["requires_key"])
+                else:
+                    self.requires_api_key = True
+                self.timeout_s = BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s)
+                self.cli_path = ""
+                self.batch_size = BATCH_SIZE
+                self.max_workers = 3
 
     @classmethod
     def from_config(cls, config: LLMConfig) -> OpenAICompatibleEnricher:
@@ -1098,6 +1203,8 @@ class OpenAICompatibleEnricher:
     def configured(self) -> bool:
         if self.provider in {"", "off", "deterministic", "none"}:
             return False
+        if self.transport == "cli":
+            return True
         if not self.endpoint_url:
             return False
         if self.requires_api_key and not self.api_key:
@@ -1105,6 +1212,15 @@ class OpenAICompatibleEnricher:
         return True
 
     def _call_chat(self, system_prompt: str, user_payload: str) -> tuple[str, int, int]:
+        if self.transport == "cli":
+            return call_cli_chat(
+                self.provider,
+                system_prompt,
+                user_payload,
+                model=self.model,
+                cli_path=self.cli_path,
+                timeout_s=self.timeout_s,
+            )
         parsed_ep = urllib.parse.urlparse(self.endpoint_url)
         if parsed_ep.scheme not in {"http", "https"} or not parsed_ep.netloc:
             raise ValueError(f"LLM endpoint must use http:// or https:// scheme: {self.endpoint_url!r}")
@@ -1269,7 +1385,7 @@ class OpenAICompatibleEnricher:
                 if not t_list:
                     return 0
                 return _collect(t_list, [bi["id"] for bi in items_subset])
-            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
+            except (CliProviderError, urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
                 last_exc = exc
                 return 0
 
@@ -1404,31 +1520,36 @@ class OpenAICompatibleEnricher:
         for t in batch_tasks:
             dep_map.setdefault(t["id"], t["target"]["files"][0]["path"])
 
-        subbatches = [batch_tasks[i : i + BATCH_SIZE] for i in range(0, len(batch_tasks), BATCH_SIZE)]
+        effective_batch_size = max(1, int(self.batch_size or BATCH_SIZE))
+        subbatches = [batch_tasks[i : i + effective_batch_size] for i in range(0, len(batch_tasks), effective_batch_size)]
         results_by_idx: dict[int, dict] = {}
         total_subbatches = len(subbatches)
         total_batch_tasks = len(batch_tasks)
         done_subbatches = 0
         done_tasks = 0
-        max_workers = min(3, len(subbatches))
+        max_workers = min(max(1, int(self.max_workers or 1)), len(subbatches))
         if max_workers <= 1:
-            results_by_idx[0] = self._enrich_single_subbatch(
-                subbatches[0],
-                batch_label="1",
-                system_prompt=system_prompt,
-                lang_code=lang_code,
-                lang_name=lang_name,
-                compact_readme_ctx=compact_readme,
-                bounded_excerpts=bounded_excerpts,
-                dep_paths_by_id=dep_map,
-            )
-            done_subbatches = 1
-            done_tasks = len(subbatches[0])
-            if on_subbatch_done is not None:
-                try:
-                    on_subbatch_done(done_subbatches, total_subbatches, done_tasks, total_batch_tasks)
-                except Exception:
-                    pass
+            for sb_idx, sb in enumerate(subbatches):
+                sb_res = self._enrich_single_subbatch(
+                    sb,
+                    batch_label=str(sb_idx + 1),
+                    system_prompt=system_prompt,
+                    lang_code=lang_code,
+                    lang_name=lang_name,
+                    compact_readme_ctx=compact_readme,
+                    bounded_excerpts=bounded_excerpts,
+                    dep_paths_by_id=dep_map,
+                )
+                results_by_idx[sb_idx] = sb_res
+                done_subbatches += 1
+                done_tasks += len(sb)
+                if on_subbatch_done is not None:
+                    try:
+                        on_subbatch_done(done_subbatches, total_subbatches, done_tasks, total_batch_tasks)
+                    except Exception:
+                        pass
+                if sb_res.get("fatal_error"):
+                    break
         else:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futs = {
@@ -1587,7 +1708,7 @@ class OpenAICompatibleEnricher:
                 if raw_readme_ctx is not None:
                     readme_ctx = _sanitise_readme_context(raw_readme_ctx, readme_path, "llm")
                     enriched_any = True
-            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
+            except (CliProviderError, urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
                 warnings.append(f"readme extraction failed: {exc}")
                 if _is_fatal_llm_error(exc):
                     fatal_error = True
@@ -1669,7 +1790,7 @@ class OpenAICompatibleEnricher:
                         pid = task["phase"]["id"]
                         if pid in by_pid:
                             task["phase"]["name"] = by_pid[pid][0]
-            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
+            except (CliProviderError, urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
                 warnings.append(f"phase labelling failed: {exc}")
                 if _is_fatal_llm_error(exc):
                     fatal_error = True
