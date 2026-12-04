@@ -6,6 +6,7 @@ const path = require("path");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { validateGitHubUrl, validateSourceInput } = require("../src/urlValidator");
+const { parseProgressLine, PROGRESS_PREFIX } = require("../src/bridge");
 const { createController } = require("../src/extension");
 const {
   computeGhostSuggestion,
@@ -2472,6 +2473,99 @@ test("Ghost text treats C/C++ preprocessor directives as code, not comments", ()
   assert.equal(mismatches.length, 1);
   assert.equal(mismatches[0].docLine0, 1);
   assert.equal(mismatches[0].targetLine, "#include <stdio.h>");
+});
+
+test("Repo loading streams structured progress to Sidebar + VS Code notification and supports cancellation", async () => {
+  // 1. parseProgressLine parses HOLLOWGIT_PROGRESS JSON and ignores ordinary stderr lines.
+  assert.deepEqual(
+    parseProgressLine(`${PROGRESS_PREFIX}{"stage":"manifest","percent":35,"detail":"Analyzing files (10/20)..."}`),
+    { stage: "manifest", percent: 35, detail: "Analyzing files (10/20)..." },
+  );
+  assert.equal(parseProgressLine("regular git stderr line"), null);
+  assert.equal(parseProgressLine(`${PROGRESS_PREFIX}{not-json`), null);
+
+  // 2. Sidebar SSR renders determinate progress bar, stage stepper, metadata pills, and Cancel button.
+  const loadingHtml = renderSidebarHtml({
+    activity: {
+      id: 1,
+      title: "Preparing demo-repo",
+      detail: "Analyzing files (45/180)...",
+      startedAt: Date.now() - 5000,
+      percent: 38,
+      step: 2,
+      totalSteps: 5,
+      stage: "manifest",
+      stages: [
+        { id: "clone", label: "Clone", status: "done" },
+        { id: "manifest", label: "Analyze", status: "active" },
+        { id: "plan", label: "Roadmap", status: "pending" },
+        { id: "teaching", label: "Teaching", status: "pending" },
+        { id: "workspace", label: "Workspace", status: "pending" },
+      ],
+      meta: { total_files: 180, authorable: 42 },
+      cancellable: true,
+    },
+  });
+  assert.match(loadingHtml, /Preparing demo-repo/);
+  assert.match(loadingHtml, /38%/);
+  assert.match(loadingHtml, /Step 2\/5/);
+  assert.match(loadingHtml, /Analyzing files \(45\/180\)\.\.\./);
+  assert.match(loadingHtml, /180 files/);
+  assert.match(loadingHtml, /42 authorable/);
+  assert.match(loadingHtml, /Cancel/);
+  assert.match(loadingHtml, /role="progressbar"/);
+
+  // 3. openRepo forwards live onProgress events to both Sidebar & vscode.window.withProgress,
+  //    and cancelling cleans up cleanly with an info notice.
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hg-progress-test-"));
+  try {
+    const mockVscode = makeMockVscode();
+    mockVscode.ProgressLocation = { Notification: 15 };
+    mockVscode.workspace.workspaceFolders = [{ uri: { fsPath: tmpRoot } }];
+    mockVscode.window.showInputBox = async () => "https://github.com/octocat/demo-c";
+    const nativeReports = [];
+    let cancelFromNative = null;
+    mockVscode.window.withProgress = async (_opts, task) => {
+      const progress = { report: (r) => nativeReports.push(r) };
+      const token = {
+        onCancellationRequested: (fn) => { cancelFromNative = fn; },
+      };
+      return task(progress, token);
+    };
+
+    const fakeBridge = {
+      initSession: async ({ workspace, onProgress, cancelToken }) => {
+        fs.mkdirSync(workspace, { recursive: true });
+        onProgress({ stage: "clone", step: 1, total_steps: 5, percent: 15, label: "Cloning repository", detail: "Cloning octocat/demo-c..." });
+        onProgress({ stage: "manifest", step: 2, total_steps: 5, percent: 40, label: "Analyzing repository", detail: "Analyzing files (12/12)...", meta: { total_files: 12 } });
+        // Trigger cancellation mid-flight via VS Code native Cancel button.
+        assert.equal(typeof cancelFromNative, "function");
+        cancelFromNative();
+        assert.equal(cancelToken.aborted, true);
+        const err = new Error("Repository setup cancelled.");
+        err.code = "E_CANCELLED";
+        throw err;
+      },
+      dispose() {},
+    };
+
+    const ctrl = createController(mockVscode, null, {
+      bridge: fakeBridge,
+      preflightRunner: readyPreflight,
+    });
+    mockVscode.configStore.llmProvider = "custom";
+    mockVscode.configStore.llmBaseUrl = "http://127.0.0.1:11434/v1";
+    mockVscode.configStore.llmModel = "local-model";
+
+    const res = await ctrl.openRepo();
+    assert.equal(res, null);
+    assert.ok(nativeReports.some((r) => /Cloning octocat\/demo-c/.test(r.message) && r.increment === 15));
+    assert.ok(nativeReports.some((r) => /Analyzing files \(12\/12\)/.test(r.message) && r.increment === 25));
+    // Half-created empty target folder was cleaned up on cancel.
+    assert.equal(fs.existsSync(path.join(tmpRoot, "demo-c")), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without Python venv clutter", async () => {

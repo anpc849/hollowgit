@@ -45,26 +45,130 @@ function statusFor(key) {
   return STATUS_META[key] || STATUS_META.locked;
 }
 
-function ActivityBanner({ activity }) {
+function formatElapsedSeconds(totalSec) {
+  const sec = Math.max(0, Math.floor(Number(totalSec) || 0));
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+function ActivityBanner({ activity, onAction }) {
+  const startedAt = activity && typeof activity.startedAt === "number" ? activity.startedAt : null;
+  const [elapsedSec, setElapsedSec] = useState(() => (startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : 0));
+
+  useEffect(() => {
+    if (!startedAt) {
+      setElapsedSec(0);
+      return undefined;
+    }
+    const update = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [startedAt]);
+
   if (!activity || !activity.title) return null;
+
+  const hasPercent = typeof activity.percent === "number";
+  const pct = hasPercent ? Math.max(0, Math.min(100, Math.round(activity.percent))) : null;
+  const stages = Array.isArray(activity.stages) ? activity.stages : null;
+  const meta = activity.meta && typeof activity.meta === "object" ? activity.meta : null;
+  const stepTag = (activity.step && activity.totalSteps) ? `Step ${activity.step}/${activity.totalSteps}` : "";
+
+  const metaPills = [];
+  if (meta) {
+    if (typeof meta.total_files === "number" && meta.total_files > 0) {
+      metaPills.push(`${meta.total_files} files`);
+    }
+    if (typeof meta.authorable === "number" && meta.authorable > 0) {
+      metaPills.push(`${meta.authorable} authorable`);
+    }
+    if (typeof meta.tasks === "number" && meta.tasks > 0) {
+      metaPills.push(`${meta.tasks} tasks`);
+    }
+  }
+
   return (
     <div className="hg-activity-card" role="status" aria-live="polite">
-      <div className="hg-row">
-        <StatusDot variant="accent" label="Working" isPulsing />
-        <div className="hg-truncate" style={{ flex: 1 }}>
-          <Text as="div" size="base" weight="semibold">
-            {activity.title}
-          </Text>
+      <div className="hg-row-between">
+        <div className="hg-row" style={{ flex: 1 }}>
+          <StatusDot variant="accent" label="Working" isPulsing />
+          <div className="hg-truncate" style={{ flex: 1 }}>
+            <Text as="div" size="base" weight="semibold">
+              {activity.title}
+            </Text>
+          </div>
+        </div>
+        <div className="hg-row" style={{ flexShrink: 0 }}>
+          {hasPercent ? (
+            <Badge variant="info" size="sm" label={`${pct}%`} />
+          ) : null}
+          {startedAt ? (
+            <span className="hg-activity-elapsed" title="Elapsed time">
+              {formatElapsedSeconds(elapsedSec)}
+            </span>
+          ) : null}
+          {activity.cancellable ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              label="Cancel"
+              onClick={() => onAction && onAction({ type: "cancelActivity" })}
+            />
+          ) : null}
         </div>
       </div>
-      {activity.detail ? (
-        <Text as="div" size="sm" color="secondary">
-          {activity.detail}
-        </Text>
+
+      {hasPercent ? (
+        <div
+          className="hg-progress-track"
+          role="progressbar"
+          aria-valuenow={pct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div className="hg-progress-fill" style={{ width: `${pct}%` }} />
+        </div>
+      ) : (
+        <div className="hg-indeterminate-track" aria-hidden="true">
+          <div className="hg-indeterminate-bar" />
+        </div>
+      )}
+
+      {activity.detail || stepTag ? (
+        <div className="hg-activity-detail">
+          {stepTag ? <span className="hg-activity-step-tag">{stepTag}</span> : null}
+          {activity.detail ? (
+            <Text as="span" size="sm" color="secondary">
+              {activity.detail}
+            </Text>
+          ) : null}
+        </div>
       ) : null}
-      <div className="hg-indeterminate-track" aria-hidden="true">
-        <div className="hg-indeterminate-bar" />
-      </div>
+
+      {stages && stages.length > 0 ? (
+        <div className="hg-stage-list" aria-label="Setup stages">
+          {stages.map((st) => (
+            <span
+              key={st.id}
+              className={`hg-stage-pill hg-stage-${st.status || "pending"}`}
+            >
+              <span className="hg-stage-icon" aria-hidden="true">
+                {st.status === "done" ? "✓" : (st.status === "active" ? "●" : "○")}
+              </span>
+              {st.label}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      {metaPills.length > 0 ? (
+        <div className="hg-wrap">
+          {metaPills.map((label) => (
+            <Badge key={label} variant="neutral" size="sm" label={label} />
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -1177,7 +1281,7 @@ export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {}
     <Theme theme={neutralTheme} mode={colorMode}>
       <div className="hg-root">
         <div className="hg-shell">
-          <ActivityBanner activity={activity} />
+          <ActivityBanner activity={activity} onAction={onAction} />
           <NoticeCenter notices={notices} onAction={onAction} />
 
           {settingsOpen ? (

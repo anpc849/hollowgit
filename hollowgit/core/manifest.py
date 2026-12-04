@@ -386,6 +386,7 @@ def build_manifest(
     repo_meta: dict | None = None,
     clone_info: dict | None = None,
     subpath: str | None = None,
+    on_progress=None,
 ) -> Extraction:
     head = gitio.head_sha(repo)
     raw_subpath = subpath if subpath is not None else ((repo_meta or {}).get("subpath") or "")
@@ -470,7 +471,37 @@ def build_manifest(
         })
         entries = entries[:MAX_MANIFEST_FILES]
 
-    for entry in entries:
+    total_entries = len(entries)
+    progress_stride = max(1, min(25, (total_entries // 10) or 1))
+    if on_progress is not None:
+        try:
+            on_progress({
+                "stage": "manifest",
+                "step": 2,
+                "total_steps": 5,
+                "percent": 22,
+                "label": "Analyzing repository",
+                "detail": f"Scanning {total_entries} files...",
+                "meta": {"total_files": total_entries},
+            })
+        except Exception:
+            pass
+
+    for entry_idx, entry in enumerate(entries, start=1):
+        if on_progress is not None and (entry_idx == total_entries or entry_idx % progress_stride == 0):
+            try:
+                pct = 22 + int(22 * entry_idx / max(1, total_entries))
+                on_progress({
+                    "stage": "manifest",
+                    "step": 2,
+                    "total_steps": 5,
+                    "percent": min(44, pct),
+                    "label": "Analyzing repository",
+                    "detail": f"Analyzing files ({entry_idx}/{total_entries})...",
+                    "meta": {"total_files": total_entries, "authorable": len(authorable)},
+                })
+            except Exception:
+                pass
         if entry.size > MAX_MANIFEST_FILE_BYTES:
             # Avoid loading multi-megabyte blobs into RAM; record as excluded binary/oversized.
             truncated = True

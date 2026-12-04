@@ -1988,6 +1988,53 @@ class CCppSupportTests(unittest.TestCase):
             self.assertLess(c_order.index("include/sum.h"), c_order.index("src/sum.c"))
             self.assertLess(c_order.index("include/sum.h"), c_order.index("src/main.c"))
 
+    def test_init_session_and_bridge_stream_progress_events(self):
+        from hollowgit.client.session import PROGRESS_PREFIX
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            storage = os.path.join(tmp, "storage")
+            events: list[dict] = []
+            state = init_session(
+                "sample:good",
+                ws,
+                server_url="local",
+                storage_dir=storage,
+                teaching_mode="deterministic",
+                setup_venv=False,
+                on_progress=events.append,
+            )
+            self.assertGreater(len(state["tasks"]), 0)
+            stages = [ev["stage"] for ev in events]
+            for expected_stage in ("clone", "manifest", "plan", "workspace", "ready"):
+                self.assertIn(expected_stage, stages)
+            percents = [ev["percent"] for ev in events]
+            self.assertEqual(percents, sorted(percents))
+            self.assertEqual(percents[-1], 100)
+
+            # Bridge CLI emits HOLLOWGIT_PROGRESS lines on stderr while stdout remains pure JSON.
+            ws2 = os.path.join(tmp, "ws2")
+            proc = subprocess.run(
+                [
+                    sys.executable, "-m", "hollowgit.client.bridge",
+                    "init", "--source", "sample:good", "--workspace", ws2,
+                    "--storage-dir", storage, "--teaching-mode", "deterministic",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            stdout_payload = json.loads(proc.stdout)
+            self.assertTrue(stdout_payload["ok"])
+            progress_lines = [
+                json.loads(line[len(PROGRESS_PREFIX):])
+                for line in proc.stderr.splitlines()
+                if line.startswith(PROGRESS_PREFIX)
+            ]
+            self.assertGreaterEqual(len(progress_lines), 4)
+            self.assertEqual(progress_lines[-1]["stage"], "ready")
+            self.assertEqual(progress_lines[-1]["percent"], 100)
+
     def test_language_scoped_env_detection_c_cpp_python_js_and_vendored_ignore(self):
         # 1. Core preflight checks contain only universal tools (incl. optional Docker; never forcing venv or node).
         core_report = venv_mgr.detect_environment()
