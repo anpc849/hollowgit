@@ -389,12 +389,9 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
   assert.ok(settingsSystemHtml.includes("README.md (LLM)"));
   assert.ok(settingsSystemHtml.includes("python3-tk"));
   assert.ok(settingsSystemHtml.includes("Change Python"));
-  assert.ok(settingsSystemHtml.includes("File completion sound"));
-  const mutedSystemHtml = renderSidebarHtml({
-    ...baseState, settingsOpen: true, settingsTab: "system", fileCompletionSound: false,
-  });
-  assert.match(settingsSystemHtml, /role="switch"[^>]*checked=""/);
-  assert.doesNotMatch(mutedSystemHtml, /role="switch"[^>]*checked=""/);
+  assert.equal(settingsSystemHtml.includes("File completion sound"), false);
+  assert.equal(settingsSystemHtml.includes("Planning Mode"), false);
+  assert.doesNotMatch(settingsSystemHtml, /role="switch"/);
 });
 
 test("Preflight gate, isolated venv terminal/deps, CodeLens, Diagnostics, and milestone gates", async (t) => {
@@ -1138,9 +1135,18 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
   const settingsSysHtml = renderSidebarHtml({
     settingsOpen: true,
     settingsTab: "system",
-    serverUrl: "local",
+    preflight: {
+      ready: true,
+      missingCount: 0,
+      checks: [
+        { id: "server", label: "Planning engine", required: true, ok: true, detail: "Local-First (built-in)" },
+        { id: "docker", label: "Docker", required: false, ok: false, detail: "optional (for devcontainers and containerized builds)" },
+      ],
+    },
   });
   assert.ok(settingsSysHtml.includes("Local-First"));
+  assert.ok(settingsSysHtml.includes("Docker"));
+  assert.equal(settingsSysHtml.includes("Planning Mode"), false);
 
   // 3. SecretStorage stores API key out of workspace settings & injects env into bridge
   const secretMap = new Map();
@@ -2560,4 +2566,246 @@ test("Repo loading streams structured progress to Sidebar + VS Code notification
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("EnvironmentCard renders language-scoped C/C++ and JS/TS toolchains without Python venv clutter", async () => {
+  const cppHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "system",
+    preflight: {
+      ready: true,
+      missingCount: 0,
+      checks: [
+        { id: "git", label: "Git", required: true, ok: true, detail: "git version 2.43.0" },
+        { id: "python", label: "HollowGit Python runtime", required: true, ok: true, detail: "Python 3.12.3" },
+        { id: "tree_sitter", label: "tree-sitter & hollowgit", required: true, ok: true, detail: "tree-sitter + hollowgit ok" },
+        { id: "server", label: "Planning engine", required: true, ok: true, detail: "Local-First" },
+      ],
+    },
+    roadmap: {
+      repo: { owner: "acme", name: "PrediCache", head_sha: "abc1234" },
+      readme_context: { prerequisites: ["gcc for compilation", "libaio-dev"] },
+      session: {
+        repo_env: {
+          kind: "c_cpp",
+          ready: true,
+          languages: ["c_cpp"],
+          environments: [
+            {
+              kind: "c_cpp",
+              label: "C/C++ Toolchain",
+              ready: true,
+              build_system: "make",
+              dep_files: ["Makefile"],
+              cpp_standard: "C++17",
+              standard_source: "Makefile",
+              summary: "g++ 13.3.0 · make 4.3.0",
+              install_hint: "sudo apt update && sudo apt install -y build-essential",
+              checks: [
+                { id: "cpp_compiler", label: "C++ compiler", required: true, ok: true, detail: "g++ 13.3.0" },
+                { id: "make", label: "Make", required: true, ok: true, detail: "make 4.3.0" },
+              ],
+            },
+          ],
+        },
+      },
+      phases: [],
+      tasks: [],
+      progress: { passed: 0, total: 0, percent: 0 },
+    },
+  });
+  assert.match(cppHtml, /C\/C\+\+ Toolchain/);
+  assert.match(cppHtml, /g\+\+ 13\.3\.0/);
+  assert.match(cppHtml, /C\+\+17/);
+  assert.match(cppHtml, /Makefile/);
+  assert.match(cppHtml, /libaio-dev/);
+  assert.match(cppHtml, /Re-detect Toolchain/);
+  assert.match(cppHtml, /Suggested install:/);
+  assert.match(cppHtml, /build-essential/);
+  assert.match(cppHtml, />Copy</);
+  assert.doesNotMatch(cppHtml, /Change Python/);
+  assert.doesNotMatch(cppHtml, /\.hollowgit\/venv/);
+
+  const jsHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "system",
+    preflight: { ready: true, missingCount: 0, checks: [] },
+    roadmap: {
+      repo: { owner: "acme", name: "web-app", head_sha: "abc1234" },
+      session: {
+        repo_env: {
+          kind: "js_ts_jsx_tsx",
+          ready: true,
+          languages: ["js_ts_jsx_tsx"],
+          container: {
+            files: [".devcontainer/devcontainer.json", "Dockerfile"],
+            has_devcontainer: true,
+            has_dockerfile: true,
+            docker_ready: true,
+            docker_version: "Docker version 27.0.0",
+          },
+          environments: [
+            {
+              kind: "js_ts_jsx_tsx",
+              label: "Node.js / JS Toolchain",
+              ready: true,
+              package_manager: "pnpm",
+              required_node: ">=20.0.0",
+              required_source: ".nvmrc",
+              dep_files: ["package.json"],
+              summary: "Node v26.13.1 · pnpm 9.0.0",
+              install_hint: "corepack enable && corepack prepare pnpm@latest --activate",
+              checks: [
+                { id: "node", label: "Node.js", required: true, ok: true, detail: "node v26.13.1" },
+                { id: "pnpm", label: "pnpm", required: true, ok: true, detail: "pnpm 9.0.0" },
+              ],
+              can_install_deps: true,
+            },
+          ],
+        },
+      },
+      phases: [],
+      tasks: [],
+      progress: { passed: 0, total: 0, percent: 0 },
+    },
+  });
+  assert.match(jsHtml, /Node\.js \/ JS Toolchain/);
+  assert.match(jsHtml, /pnpm/);
+  assert.match(jsHtml, /node v26\.13\.1/);
+  assert.match(jsHtml, /corepack enable/);
+  assert.match(jsHtml, />Copy</);
+  assert.match(jsHtml, /Install Deps/);
+  assert.match(jsHtml, /Container Config/);
+  assert.match(jsHtml, /\.devcontainer\/devcontainer\.json, Dockerfile/);
+  assert.match(jsHtml, /Docker ready/);
+  assert.doesNotMatch(jsHtml, /Change Python/);
+
+  // Static Web (HTML / CSS) repo card renders cleanly with no extra runtime required.
+  const staticHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "system",
+    preflight: { ready: true, missingCount: 0, checks: [] },
+    roadmap: {
+      repo: { owner: "acme", name: "landing-page", head_sha: "abc1234" },
+      session: {
+        repo_env: {
+          kind: "static_web",
+          ready: true,
+          languages: ["static_web"],
+          environments: [
+            {
+              kind: "static_web",
+              label: "Static Web (HTML / CSS)",
+              ready: true,
+              summary: "No extra runtime required",
+              dep_files: [],
+              can_install_deps: false,
+            },
+          ],
+        },
+      },
+      phases: [],
+      tasks: [],
+      progress: { passed: 0, total: 0, percent: 0 },
+    },
+  });
+  assert.match(staticHtml, /Static Web \(HTML \/ CSS\)/);
+  assert.match(staticHtml, /No extra runtime required/);
+  assert.doesNotMatch(staticHtml, /Install Deps/);
+  assert.doesNotMatch(staticHtml, /Change Python/);
+
+  // Python card hides Install Deps when no dependency files exist.
+  const pyNoDepHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "system",
+    preflight: { ready: true, missingCount: 0, checks: [] },
+    roadmap: {
+      repo: { owner: "acme", name: "py-script", head_sha: "abc1234" },
+      session: {
+        repo_env: {
+          kind: "python",
+          ready: true,
+          path: "/tmp/ws/.hollowgit/venv",
+          python_version: "3.12.3",
+          creator: "uv",
+          dep_files: [],
+          can_install_deps: false,
+          checks: [
+            { id: "python_venv", label: "Isolated venv", required: true, ok: true, detail: "Python 3.12.3 (.hollowgit/venv)" },
+          ],
+        },
+      },
+      phases: [],
+      tasks: [],
+      progress: { passed: 0, total: 0, percent: 0 },
+    },
+  });
+  assert.match(pyNoDepHtml, /Isolated Repo Env/);
+  assert.match(pyNoDepHtml, /Isolated venv/);
+  assert.doesNotMatch(pyNoDepHtml, /Install Deps/);
+
+  // openIsolatedTerminal on a C++ repo opens "HollowGit (C/C++)" with no VIRTUAL_ENV and no setupEnv call.
+  let setupCalled = 0;
+  let lastInstallOpts = null;
+  let copiedText = "";
+  const mockVscode = makeMockVscode({ isTrusted: true, modalChoice: "Approve & Install in workspace" });
+  mockVscode.env = {
+    clipboard: {
+      async writeText(txt) { copiedText = txt; },
+    },
+  };
+  const ctrl = createController(mockVscode, null, {
+    preflightRunner: readyPreflight,
+    bridge: {
+      async getRoadmap() {
+        return {
+          ok: true,
+          roadmap: {
+            repo: { owner: "acme", name: "PrediCache", head_sha: "abc1234" },
+            session: {
+              workspace_dir: "/tmp/learner-ws",
+              repo_env: { kind: "c_cpp", ready: true, path: null, python_bin: null, languages: ["c_cpp"] },
+            },
+            phases: [],
+            tasks: [],
+            progress: { passed: 0, total: 0, percent: 0 },
+          },
+        };
+      },
+      async setupEnv() {
+        setupCalled += 1;
+        return { ok: true, repo_env: { kind: "c_cpp", ready: true } };
+      },
+      async installDeps(_ws, opts) {
+        lastInstallOpts = opts;
+        return { ok: true, code: "installed", message: "Installed JS deps" };
+      },
+      dispose() {},
+    },
+  });
+  await ctrl.refreshRoadmap();
+  await ctrl.openIsolatedTerminal();
+  assert.equal(setupCalled, 0);
+  const created = mockVscode.terminals[mockVscode.terminals.length - 1];
+  assert.equal(created.name, "HollowGit (C/C++)");
+  assert.equal(created.env.VIRTUAL_ENV, undefined);
+
+  // Clicking Re-check (checkEnvironment(true)) refreshes repo_env as well as core tools.
+  await ctrl.checkEnvironment(true);
+  assert.equal(setupCalled, 1);
+
+  // Re-detect button (refreshRepoEnv) refreshes repo_env cleanly without throwing.
+  const refreshRes = await ctrl.refreshRepoEnv();
+  assert.equal(refreshRes.ok, true);
+  assert.equal(setupCalled, 2);
+
+  // Targeted JS/TS install passes target: "js_ts_jsx_tsx" to bridge.installDeps.
+  const jsInstallRes = await ctrl.installRepoDeps("js_ts_jsx_tsx");
+  assert.equal(jsInstallRes.ok, true);
+  assert.equal(lastInstallOpts.target, "js_ts_jsx_tsx");
+
+  // Copy button action copies install hint to clipboard.
+  const copied = await ctrl.copyTextToClipboard("sudo apt install -y build-essential");
+  assert.equal(copied, true);
+  assert.equal(copiedText, "sudo apt install -y build-essential");
 });

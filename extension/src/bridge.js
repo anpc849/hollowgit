@@ -270,11 +270,12 @@ class ClientBridge {
     return this.run(args);
   }
 
-  installDeps(workspace, { consent, workspaceTrust, timeout }) {
+  installDeps(workspace, { consent, workspaceTrust, timeout, target } = {}) {
     const args = ["install-deps", "--workspace", workspace];
     if (consent) args.push("--consent");
     if (workspaceTrust) args.push("--workspace-trust");
     if (timeout !== undefined) args.push("--timeout", String(timeout));
+    if (target) args.push("--target", String(target));
     return this.run(args);
   }
 

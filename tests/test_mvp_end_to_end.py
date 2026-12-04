@@ -26,7 +26,8 @@ from hollowgit.client.session import (
     set_session_mode,
 )
 from hollowgit.client.url_check import resolve_source, validate_github_url
-from hollowgit.core import manifest, milestones, parsers, sample, validate, venv_mgr
+from hollowgit.core import env as venv_mgr
+from hollowgit.core import manifest, milestones, parsers, sample, validate
 from hollowgit.server.app import ServerConfig, create_http_server
 from hollowgit.server.llm_teaching import (
     LLMConfig,
@@ -1540,7 +1541,7 @@ class FullClientServerTests(unittest.TestCase):
         from hollowgit.client.url_check import validate_github_url, validate_http_url
         from hollowgit.core.manifest import _tooling
         from hollowgit.core.validate import _read_workspace_file, validate_plan
-        from hollowgit.core.venv_mgr import _sanitized_installer_env
+        from hollowgit.core.env import _sanitized_installer_env
         from hollowgit.server.app import _safe_gunzip
         from hollowgit.server.cache import PlanCache
         from hollowgit.server.github_verify import GitHubVerifier
@@ -2033,6 +2034,169 @@ class CCppSupportTests(unittest.TestCase):
             self.assertGreaterEqual(len(progress_lines), 4)
             self.assertEqual(progress_lines[-1]["stage"], "ready")
             self.assertEqual(progress_lines[-1]["percent"], 100)
+
+    def test_language_scoped_env_detection_c_cpp_python_js_and_vendored_ignore(self):
+        # 1. Core preflight checks contain only universal tools (incl. optional Docker; never forcing venv or node).
+        core_report = venv_mgr.detect_environment()
+        core_ids = {c["id"] for c in core_report["checks"]}
+        self.assertEqual(core_ids, {"git", "python", "tree_sitter", "gh", "docker"})
+        docker_chk = next(c for c in core_report["checks"] if c["id"] == "docker")
+        self.assertFalse(docker_chk["required"])
+        self.assertTrue(core_report["ready"])
+
+        # 1b. C/C++ compiler standard compatibility checks & OS install hints.
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "g++", "version": "13.3.0"}, "C++20", is_cpp=True),
+            (True, ">=10.0"),
+        )
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "g++", "version": "7.5.0"}, "C++20", is_cpp=True),
+            (False, ">=10.0"),
+        )
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "clang++", "version": "16.0.6"}, "C++23", is_cpp=True),
+            (True, ">=16.0"),
+        )
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "gcc", "version": "4.8.5"}, "C11", is_cpp=False),
+            (False, ">=4.9"),
+        )
+        self.assertIn("build-essential", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)", "cmake"], build_system="cmake", platform_name="linux"))
+        self.assertIn("cmake", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)", "cmake"], build_system="cmake", platform_name="linux"))
+        self.assertIn("xcode-select --install", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)"], build_system="make", platform_name="darwin"))
+        self.assertIn("winget install", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)"], build_system="make", platform_name="win32"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2. Pure C++ repo with a vendored third_party/*.py must NOT trigger Python venv or JS!
+            cpp_ws = os.path.join(tmp, "cpp_ws")
+            os.makedirs(cpp_ws, exist_ok=True)
+            cpp_manifest = {
+                "files": [
+                    {"path": "Makefile", "class": "config", "role": "bootstrap", "language": "text", "is_binary": False},
+                    {"path": "src/main.cpp", "class": "source", "role": "entry", "language": "cpp", "is_binary": False},
+                    {"path": "include/cache.hpp", "class": "source", "role": "utility", "language": "cpp", "is_binary": False},
+                    {"path": "third_party/plot.py", "class": "vendored", "role": "unknown", "language": "python", "excluded_reason": "vendored", "is_binary": False},
+                    {"path": "examples/demo.py", "class": "source", "role": "fixture", "language": "python", "is_binary": False},
+                ],
+            }
+            cpp_blobs = {"Makefile": b"CXXFLAGS = -O2 -std=c++17 -Wall\nall:\n\tg++ $(CXXFLAGS) src/main.cpp\n"}
+            langs = venv_mgr.detect_repo_languages(cpp_manifest, cpp_ws)
+            self.assertEqual(langs, ["c_cpp"])
+
+            env_info = venv_mgr.ensure_repo_env(cpp_ws, manifest=cpp_manifest, clone_blobs=cpp_blobs)
+            self.assertEqual(env_info["kind"], "c_cpp")
+            self.assertEqual(env_info["languages"], ["c_cpp"])
+            self.assertIsNone(env_info["path"])
+            self.assertIsNone(env_info["python_bin"])
+            self.assertFalse(os.path.exists(os.path.join(cpp_ws, ".hollowgit", "venv")))
+            c_env = env_info["environments"][0]
+            self.assertEqual(c_env["build_system"], "make")
+            self.assertEqual(c_env["cpp_standard"], "C++17")
+            self.assertEqual(c_env["standard_source"], "Makefile")
+            self.assertEqual(c_env["dep_files"], ["Makefile"])
+
+            # 3. CMake C++ repo extracts CMake minimum version and C++20 standard.
+            cmake_req = venv_mgr.detect_c_cpp_requirements(
+                cpp_ws,
+                manifest={"files": [
+                    {"path": "CMakeLists.txt", "class": "config", "role": "bootstrap", "language": "text", "is_binary": False},
+                    {"path": "src/app.cpp", "class": "source", "role": "core", "language": "cpp", "is_binary": False},
+                ]},
+                clone_blobs={"CMakeLists.txt": b"cmake_minimum_required(VERSION 3.16)\nset(CMAKE_CXX_STANDARD 20)\n"},
+            )
+            self.assertEqual(cmake_req["build_system"], "cmake")
+            self.assertEqual(cmake_req["required_cmake"], ">=3.16")
+            self.assertEqual(cmake_req["cpp_standard"], "C++20")
+
+            # 4. JS/TS repo detects only js_ts_jsx_tsx (no Python/C++), Node version, and packageManager.
+            js_ws = os.path.join(tmp, "js_ws")
+            os.makedirs(js_ws, exist_ok=True)
+            js_manifest = {
+                "files": [
+                    {"path": "package.json", "class": "config", "role": "bootstrap", "language": "json", "is_binary": False},
+                    {"path": "src/index.ts", "class": "source", "role": "entry", "language": "typescript", "is_binary": False},
+                ],
+            }
+            js_blobs = {
+                ".nvmrc": b"v20.11.0\n",
+                "package.json": b'{"packageManager":"pnpm@9.0.0","engines":{"node":">=18.0.0"}}\n',
+            }
+            self.assertEqual(venv_mgr.detect_repo_languages(js_manifest, js_ws), ["js_ts_jsx_tsx"])
+            self.assertEqual(venv_mgr.detect_node_requirement(js_ws, clone_blobs=js_blobs)["spec"], "20.11.0")
+            self.assertEqual(venv_mgr.detect_js_package_manager(js_ws, manifest=js_manifest, clone_blobs=js_blobs), "pnpm")
+
+            # 5. Hybrid C++ + Python repo activates both providers, ordered by primary source count.
+            hybrid_manifest = {
+                "files": [
+                    {"path": "src/a.cpp", "class": "source", "role": "core", "language": "cpp", "is_binary": False},
+                    {"path": "src/b.cpp", "class": "source", "role": "core", "language": "cpp", "is_binary": False},
+                    {"path": "bindings/py.py", "class": "source", "role": "core", "language": "python", "is_binary": False},
+                    {"path": "pyproject.toml", "class": "config", "role": "bootstrap", "language": "toml", "is_binary": False},
+                ],
+            }
+            self.assertEqual(venv_mgr.detect_repo_languages(hybrid_manifest, tmp), ["c_cpp", "python"])
+
+            # 6. README fallback for Node.js version + JS/Python install hints.
+            readme_node = venv_mgr.detect_node_requirement(
+                js_ws,
+                readme_context={"summary": "Requires Node.js 18+ and npm.", "source_path": "README.md"},
+            )
+            self.assertEqual(readme_node["spec"], ">=18")
+            self.assertEqual(readme_node["source"], "README.md")
+            # Prose mentioning cluster "node 1" / "node 2" must NOT false-positive as a Node.js version.
+            self.assertIsNone(
+                venv_mgr.detect_node_requirement(
+                    js_ws,
+                    readme_context={"summary": "Replicates data from node 1 to node 2.", "source_path": "README.md"},
+                )
+            )
+            self.assertIn("nvm install 20", venv_mgr.build_js_install_hint(node_ver=None, req_spec=">=20", ver_match=False, pm="npm", pm_ver=None, platform_name="linux"))
+            self.assertIn("nvm use 18", venv_mgr.build_js_install_hint(node_ver="16.0.0", req_spec=">=18", ver_match=False, pm="npm", pm_ver="8.0.0", platform_name="linux"))
+            self.assertIn("corepack enable", venv_mgr.build_js_install_hint(node_ver="20.0.0", req_spec=">=18", ver_match=True, pm="pnpm", pm_ver=None, platform_name="linux"))
+            self.assertIn("python3-venv", venv_mgr.build_python_install_hint(missing_venv=True, platform_name="linux"))
+            self.assertIn("uv python install >=3.11", venv_mgr.build_python_install_hint(required_python=">=3.11", has_uv=True, platform_name="linux"))
+
+            # 7. Static Web (HTML / CSS only) repo gets a clean static_web card with no venv created.
+            web_ws = os.path.join(tmp, "web_ws")
+            os.makedirs(web_ws, exist_ok=True)
+            web_manifest = {
+                "files": [
+                    {"path": "index.html", "class": "source", "role": "entry", "language": "html", "is_binary": False},
+                    {"path": "styles.css", "class": "source", "role": "core", "language": "css", "is_binary": False},
+                ],
+            }
+            web_env = venv_mgr.ensure_repo_env(web_ws, manifest=web_manifest)
+            self.assertEqual(web_env["kind"], "static_web")
+            self.assertEqual(web_env["languages"], ["static_web"])
+            self.assertTrue(web_env["ready"])
+            self.assertFalse(os.path.exists(os.path.join(web_ws, ".hollowgit", "venv")))
+            self.assertEqual(web_env["environments"][0]["summary"], "No extra runtime required")
+
+            # 8. Container config (.devcontainer/devcontainer.json, Dockerfile) is detected cleanly.
+            dc_ws = os.path.join(tmp, "dc_ws")
+            os.makedirs(os.path.join(dc_ws, ".devcontainer"), exist_ok=True)
+            with open(os.path.join(dc_ws, ".devcontainer", "devcontainer.json"), "w", encoding="utf-8") as f:
+                f.write("{}\n")
+            with open(os.path.join(dc_ws, "Dockerfile"), "w", encoding="utf-8") as f:
+                f.write("FROM ubuntu:24.04\n")
+            dc_env = venv_mgr.ensure_repo_env(dc_ws, manifest=cpp_manifest, clone_blobs=cpp_blobs)
+            self.assertIsNotNone(dc_env["container"])
+            self.assertIn(".devcontainer/devcontainer.json", dc_env["container"]["files"])
+            self.assertIn("Dockerfile", dc_env["container"]["files"])
+            self.assertTrue(dc_env["container"]["has_devcontainer"])
+            self.assertTrue(dc_env["container"]["has_dockerfile"])
+
+            # 9. Targeted install_repo_deps respects --target so hybrid repos install the intended stack.
+            empty_ws = os.path.join(tmp, "empty_ws")
+            os.makedirs(empty_ws, exist_ok=True)
+            py_no_deps = venv_mgr.install_repo_deps(empty_ws, consent=True, workspace_trust=True, target="python")
+            self.assertTrue(py_no_deps["ok"])
+            self.assertEqual(py_no_deps["code"], "no_deps")
+            self.assertIn("requirements.txt", py_no_deps["message"])
+            js_no_deps = venv_mgr.install_repo_deps(empty_ws, consent=True, workspace_trust=True, target="js_ts_jsx_tsx")
+            self.assertTrue(js_no_deps["ok"])
+            self.assertEqual(js_no_deps["code"], "no_deps")
+            self.assertIn("package.json", js_no_deps["message"])
 
 
 if __name__ == "__main__":

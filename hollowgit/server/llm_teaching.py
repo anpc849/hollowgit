@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 from hollowgit.core.manifest import find_readme_path
-from hollowgit.core.venv_mgr import sanitize_python_spec
+from hollowgit.core.env import sanitize_python_spec
 
 PREGEN_WINDOW = 10
 PREFETCH_THRESHOLD = 4
