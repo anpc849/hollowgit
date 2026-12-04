@@ -3104,6 +3104,16 @@ test("Local CLI LLM providers (Antigravity, Codex, OpenCode): probing, env wirin
     HOLLOWGIT_LLM_CLI_PATH: "/opt/bin/opencode",
   });
 
+  // Switching from opencode -> codex resets model/cliPath to codex's own prefs (never leaks opencode model!)
+  await ctrl.setLlmProvider("codex");
+  assert.equal(ctrl.sidebarProvider.state.llmModel, "");
+  assert.equal(ctrl.sidebarProvider.state.llmCliPath, "");
+
+  // Switching back to opencode restores opencode's previously chosen model & cliPath
+  await ctrl.setLlmProvider("opencode");
+  assert.equal(ctrl.sidebarProvider.state.llmModel, "openai/gpt-4o");
+  assert.equal(ctrl.sidebarProvider.state.llmCliPath, "/opt/bin/opencode");
+
   // 5. Settings -> AI SSR renders CLI status badge, Re-check, install hint (when missing), and policy note
   const agyHtml = renderSidebarHtml({
     settingsOpen: true,

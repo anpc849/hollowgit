@@ -36,6 +36,7 @@ const { VscodeLmProxy } = require("./vscodeLmBridge");
 const { ensureWorkspaceVscodeSettings } = require("./workspaceSettings");
 
 const SECRET_API_KEY = "hollowgit.llmApiKey";
+const PROVIDER_PREFS_STATE_KEY = "hollowgit.llmProviderPrefs";
 const PREFETCH_THRESHOLD = 4;
 const PREGEN_WINDOW = 10;
 const DEFAULT_PREFETCH_BACKOFF_MS = [30_000, 120_000, 600_000];
@@ -173,6 +174,36 @@ function createController(vscode, context, overrides = {}) {
   const cliProber = overrides.probeCliProvider || probeCliProvider;
   const cliModelLister = overrides.listCliModels || listCliModels;
   const cliStatusByProvider = {};
+  const fallbackProviderPrefs = {};
+
+  function getProviderPrefsMap() {
+    const stored = context && context.globalState && typeof context.globalState.get === "function"
+      ? context.globalState.get(PROVIDER_PREFS_STATE_KEY)
+      : null;
+    if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+      return { ...fallbackProviderPrefs, ...stored };
+    }
+    return { ...fallbackProviderPrefs };
+  }
+
+  async function saveProviderPrefs(providerId, patch) {
+    if (!providerId) return;
+    const all = getProviderPrefsMap();
+    const prev = (all[providerId] && typeof all[providerId] === "object") ? all[providerId] : {};
+    const nextEntry = {
+      model: typeof patch.model === "string" ? patch.model : String(prev.model || ""),
+      cliPath: typeof patch.cliPath === "string" ? patch.cliPath : String(prev.cliPath || ""),
+    };
+    fallbackProviderPrefs[providerId] = nextEntry;
+    const updated = { ...all, [providerId]: nextEntry };
+    if (context && context.globalState && typeof context.globalState.update === "function") {
+      try {
+        await context.globalState.update(PROVIDER_PREFS_STATE_KEY, updated);
+      } catch {
+        // Non-fatal state persistence error.
+      }
+    }
+  }
 
   async function refreshVscodeLmModels() {
     const models = await lmProxy.listModels();
@@ -665,9 +696,23 @@ function createController(vscode, context, overrides = {}) {
   }
 
   async function setLlmProvider(provider) {
+    const prev = currentLlmProvider();
     const next = ALLOWED_LLM_PROVIDERS.has(provider) ? provider : "vscode-lm";
     const conf = vscode.workspace.getConfiguration("hollowgit");
-    if (typeof conf.update === "function") {
+    if (prev !== next) {
+      const prevModel = String(getTrustedConfig(conf, "llmModel", "") || "").trim();
+      const prevCliPath = currentLlmCliPath();
+      await saveProviderPrefs(prev, { model: prevModel, cliPath: prevCliPath });
+      const allPrefs = getProviderPrefsMap();
+      const nextPrefs = (allPrefs[next] && typeof allPrefs[next] === "object")
+        ? allPrefs[next]
+        : { model: "", cliPath: "" };
+      if (typeof conf.update === "function") {
+        await conf.update("llmProvider", next, true);
+        await conf.update("llmModel", String(nextPrefs.model || ""), true);
+        await conf.update("llmCliPath", String(nextPrefs.cliPath || ""), true);
+      }
+    } else if (typeof conf.update === "function") {
       await conf.update("llmProvider", next, true);
     }
     resetPrefetchCircuit();
@@ -705,6 +750,7 @@ function createController(vscode, context, overrides = {}) {
     if (typeof conf.update === "function") {
       await conf.update("llmCliPath", next, true);
     }
+    await saveProviderPrefs(provider, { cliPath: next });
     if (isCliProvider(provider)) {
       await refreshCliProviderStatus(provider);
     }
@@ -775,6 +821,7 @@ function createController(vscode, context, overrides = {}) {
       if (typeof conf.update === "function") {
         await conf.update("llmModel", picked.value, true);
       }
+      await saveProviderPrefs(provider, { model: picked.value });
       resetPrefetchCircuit();
       syncSidebar();
       return picked.value;
@@ -809,6 +856,7 @@ function createController(vscode, context, overrides = {}) {
           if (typeof conf.update === "function") {
             await conf.update("llmModel", picked.value, true);
           }
+          await saveProviderPrefs(provider, { model: picked.value });
           resetPrefetchCircuit();
           syncSidebar();
           return picked.value;
@@ -828,6 +876,7 @@ function createController(vscode, context, overrides = {}) {
     if (typeof conf.update === "function") {
       await conf.update("llmModel", next, true);
     }
+    await saveProviderPrefs(provider, { model: next });
     resetPrefetchCircuit();
     syncSidebar();
     return next;
