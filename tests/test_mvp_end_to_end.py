@@ -1545,7 +1545,7 @@ class FullClientServerTests(unittest.TestCase):
         from hollowgit.server.app import _safe_gunzip
         from hollowgit.server.cache import PlanCache
         from hollowgit.server.github_verify import GitHubVerifier
-        from hollowgit.server.llm_teaching import OpenAICompatibleEnricher
+        from hollowgit.server.llm_teaching import OpenAICompatibleEnricher, _is_fatal_llm_error
 
         # 1. package.json packageManager command injection must be blocked (allowlist only npm/yarn/pnpm/bun)
         evil_pkg = json.dumps({
@@ -1598,7 +1598,8 @@ class FullClientServerTests(unittest.TestCase):
         self.assertEqual(res.status, "mismatch")
         self.assertEqual(len(verifier._call_timestamps), 0)
 
-        # 7. LLM enricher must block file:// endpoint and fail-fast on HTTP 401 (no retry storm!)
+        # 7. LLM enricher must block file:// endpoint and fail-fast on HTTP 401 / ConnectionError (no retry storm!)
+        self.assertTrue(_is_fatal_llm_error(ConnectionAbortedError("WinError 10053")))
         file_enricher = OpenAICompatibleEnricher(
             provider="custom", base_url="file:///etc/passwd", api_key="", model="m", requires_api_key=False,
         )
@@ -1612,11 +1613,16 @@ class FullClientServerTests(unittest.TestCase):
                 return
 
             def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
                 auth_calls["n"] += 1
+                payload = b'{"error":"invalid_api_key"}'
                 self.send_response(401)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(b'{"error":"invalid_api_key"}')
+                self.wfile.write(payload)
 
         unauth_srv = HTTPServer(("127.0.0.1", 0), UnauthorizedHandler)
         threading.Thread(target=unauth_srv.serve_forever, daemon=True).start()

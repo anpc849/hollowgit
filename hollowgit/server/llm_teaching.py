@@ -1048,7 +1048,7 @@ def _is_fatal_llm_error(exc: Exception | None) -> bool:
         if isinstance(reason, (ConnectionRefusedError, ConnectionResetError, OSError)):
             return True
         return True
-    if isinstance(exc, (ConnectionRefusedError, ConnectionResetError)):
+    if isinstance(exc, ConnectionError):
         return True
     return False
 
