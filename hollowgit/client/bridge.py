@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 
 from hollowgit.core import env as env_mgr
@@ -29,7 +30,16 @@ from .storage import load_session_bundle
 from .url_check import resolve_source
 
 
+def _handle_sigterm(_signum: int, _frame) -> None:
+    raise SystemExit(130)
+
+
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGTERM"):
+        try:
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+        except (OSError, ValueError):
+            pass
     # Ensure UTF-8 stdout/stderr on Windows (prevents UnicodeEncodeError on cp1252 with vi/zh/ja/ko prose).
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):

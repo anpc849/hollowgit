@@ -436,6 +436,54 @@ class CliLlmTests(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_cancel_during_teaching_cleans_up_fresh_clone_tmp_and_cli_process(self):
+        from hollowgit.client.session import init_session
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = os.path.join(tmp, "storage")
+            ws = os.path.join(tmp, "practice-pong")
+            fake_bin = os.path.join(tmp, "fake-codex")
+            with open(fake_bin, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\n")
+
+            recorded_tmp_dirs: list[str] = []
+
+            def cancelled_cli(argv, cwd, env, inp, timeout):
+                recorded_tmp_dirs.append(cwd)
+                self.assertTrue(os.path.isdir(cwd))
+                raise SystemExit(130)
+
+            fake_proc = _FakePopen(cancelled_cli)
+            cfg = resolve_llm_config(provider="codex", cli_path=fake_bin)
+            real_popen = subprocess.Popen
+            fake_bin_abs = os.path.abspath(fake_bin)
+
+            def selective_popen(argv, *args, **kwargs):
+                if isinstance(argv, (list, tuple)) and argv and os.path.abspath(str(argv[0])) == fake_bin_abs:
+                    return fake_proc(argv, **kwargs)
+                return real_popen(argv, *args, **kwargs)
+
+            with mock.patch("subprocess.Popen", side_effect=selective_popen):
+                with self.assertRaises(SystemExit) as ctx:
+                    init_session(
+                        "sample:good",
+                        ws,
+                        "local",
+                        storage_dir=storage,
+                        llm_config=cfg,
+                    )
+            self.assertEqual(ctx.exception.code, 130)
+            # Child CLI process was terminated and its /tmp dir was removed.
+            self.assertTrue(fake_proc.terminated)
+            self.assertEqual(len(recorded_tmp_dirs), 1)
+            self.assertFalse(os.path.exists(recorded_tmp_dirs[0]))
+            # Freshly cloned repo and staging dirs under storage/clones were removed.
+            clones_dir = os.path.join(storage, "clones")
+            if os.path.exists(clones_dir):
+                self.assertEqual(os.listdir(clones_dir), [])
+            # Incomplete workspace directory was not left behind.
+            self.assertFalse(os.path.exists(ws))
+
 
 if __name__ == "__main__":
     unittest.main()

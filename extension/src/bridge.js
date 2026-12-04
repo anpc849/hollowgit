@@ -89,7 +89,9 @@ class ClientBridge {
       let stderr = "";
       let stderrLineBuf = "";
       let settled = false;
+      let cancelled = false;
       let timer = null;
+      let cancelGraceTimer = null;
       let cancelHandler = null;
 
       const finish = (fn, value) => {
@@ -98,6 +100,10 @@ class ClientBridge {
         if (timer) {
           clearTimeout(timer);
           timer = null;
+        }
+        if (cancelGraceTimer) {
+          clearTimeout(cancelGraceTimer);
+          cancelGraceTimer = null;
         }
         if (cancelHandler && cancelToken && typeof cancelToken.offCancel === "function") {
           try {
@@ -130,6 +136,8 @@ class ClientBridge {
 
       if (cancelToken && typeof cancelToken.onCancel === "function") {
         cancelHandler = () => {
+          if (cancelled) return;
+          cancelled = true;
           try {
             child.kill("SIGTERM");
           } catch {
@@ -139,9 +147,23 @@ class ClientBridge {
               // Ignore kill errors on exited child.
             }
           }
-          const err = new Error("Repository setup cancelled.");
-          err.code = "E_CANCELLED";
-          finish(reject, err);
+          // Give the Python bridge a short grace window to run SIGTERM cleanup (kill sub-CLIs,
+          // remove /tmp dirs and newly cloned repos) before force-killing and rejecting.
+          cancelGraceTimer = setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              try {
+                child.kill();
+              } catch {
+                // Ignore kill errors on exited child.
+              }
+            }
+            const err = new Error("Repository setup cancelled.");
+            err.code = "E_CANCELLED";
+            finish(reject, err);
+          }, 1500);
+          if (typeof cancelGraceTimer.unref === "function") cancelGraceTimer.unref();
         };
         cancelToken.onCancel(cancelHandler);
       }
@@ -177,6 +199,12 @@ class ClientBridge {
       });
       child.on("error", (err) => finish(reject, err));
       child.on("close", (exitCode) => {
+        if (cancelled) {
+          const err = new Error("Repository setup cancelled.");
+          err.code = "E_CANCELLED";
+          finish(reject, err);
+          return;
+        }
         if (stderrLineBuf) {
           handleStderrLine(stderrLineBuf);
           stderrLineBuf = "";
