@@ -383,9 +383,81 @@ async function probeCliProvider(provider, options = {}) {
   };
 }
 
+const CODEX_FALLBACK_MODELS = [
+  "gpt-5.4",
+  "gpt-5.3-codex",
+  "gpt-5.2-codex",
+  "gpt-5.1-codex-mini",
+  "codex-mini-latest",
+];
+
+function readCodexModelsCache({ env = process.env, homeDir = os.homedir(), fsModule = fs } = {}) {
+  const codexHome = (env && env.CODEX_HOME) ? expandHome(env.CODEX_HOME, homeDir) : path.join(homeDir, ".codex");
+  const models = [];
+  const seen = new Set();
+
+  // Optional: read non-secret top-level `model = "..."` from ~/.codex/config.toml (never auth.json).
+  try {
+    const configPath = path.join(codexHome, "config.toml");
+    if (isFileSafe(fsModule, configPath)) {
+      const rawCfg = fsModule.readFileSync(configPath, "utf8");
+      const m = rawCfg.match(/^\s*model\s*=\s*["']([^"'\r\n]+)["']/m);
+      if (m && m[1] && m[1].trim()) {
+        const cfgModel = m[1].trim();
+        seen.add(cfgModel);
+        models.push(cfgModel);
+      }
+    }
+  } catch {
+    // Ignore unreadable config.toml.
+  }
+
+  // Read Codex CLI's non-secret model catalog cache (~/.codex/models_cache.json).
+  try {
+    const cachePath = path.join(codexHome, "models_cache.json");
+    if (isFileSafe(fsModule, cachePath)) {
+      const parsed = JSON.parse(fsModule.readFileSync(cachePath, "utf8"));
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : (parsed && Array.isArray(parsed.models) ? parsed.models : []);
+      const visible = rawList
+        .filter((entry) => {
+          if (!entry || typeof entry !== "object") return false;
+          const vis = String(entry.visibility || "list").trim().toLowerCase();
+          return vis !== "hide" && vis !== "none" && vis !== "hidden";
+        })
+        .map((entry, idx) => ({
+          slug: String(entry.slug || entry.id || "").trim(),
+          priority: typeof entry.priority === "number" ? entry.priority : idx + 1000,
+          idx,
+        }))
+        .filter((item) => Boolean(item.slug))
+        .sort((a, b) => a.priority - b.priority || a.idx - b.idx);
+
+      for (const item of visible) {
+        if (!seen.has(item.slug)) {
+          seen.add(item.slug);
+          models.push(item.slug);
+        }
+        if (models.length >= 60) break;
+      }
+    }
+  } catch {
+    // Ignore missing or invalid models_cache.json.
+  }
+
+  return models.length > 0 ? models : CODEX_FALLBACK_MODELS.slice();
+}
+
 async function listCliModels(provider, options = {}) {
   const spec = getCliProviderSpec(provider);
-  if (!spec || (spec.id !== "antigravity" && spec.id !== "opencode")) {
+  if (!spec) {
+    return [];
+  }
+  if (spec.id === "codex") {
+    return readCodexModelsCache(options);
+  }
+  if (spec.id !== "antigravity" && spec.id !== "opencode") {
     return [];
   }
   const binPath = resolveCliBinary(spec.id, options);
@@ -405,6 +477,7 @@ module.exports = {
   resolveCliBinary,
   parseModelListOutput,
   parseOpenCodeAuthCount,
+  readCodexModelsCache,
   probeCliProvider,
   listCliModels,
 };

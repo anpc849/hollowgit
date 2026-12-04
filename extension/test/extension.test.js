@@ -2817,7 +2817,9 @@ test("Local CLI LLM providers (Antigravity, Codex, OpenCode): probing, env wirin
     getInstallHint,
     resolveCliBinary,
     parseModelListOutput,
+    readCodexModelsCache,
     probeCliProvider,
+    listCliModels,
   } = require("../src/cliProviders");
 
   // 1. Normalization & install hints
@@ -2840,6 +2842,32 @@ test("Local CLI LLM providers (Antigravity, Codex, OpenCode): probing, env wirin
     "gemini-2.5-flash",
   ].join("\n"));
   assert.deepEqual(parsedModels, ["openai/gpt-4o", "anthropic/claude-sonnet-4-5", "gemini-2.5-flash"]);
+
+  // 2b. Codex model discovery reads ~/.codex/models_cache.json (filtering hidden) & config.toml default
+  const tmpCodexHome = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-codex-home-"));
+  try {
+    // Empty CODEX_HOME falls back to curated official models
+    const fallbackModels = readCodexModelsCache({ env: { CODEX_HOME: tmpCodexHome } });
+    assert.ok(fallbackModels.includes("gpt-5.4"));
+    assert.ok(fallbackModels.includes("gpt-5.3-codex"));
+
+    fs.writeFileSync(path.join(tmpCodexHome, "config.toml"), 'model = "gpt-5.4"\n');
+    fs.writeFileSync(
+      path.join(tmpCodexHome, "models_cache.json"),
+      JSON.stringify({
+        models: [
+          { slug: "gpt-5.2-codex", visibility: "list", priority: 2 },
+          { slug: "internal-hidden-model", visibility: "hide", priority: 0 },
+          { slug: "gpt-5.3-codex", visibility: "list", priority: 1 },
+          { slug: "gpt-5.4", visibility: "list", priority: 3 },
+        ],
+      }),
+    );
+    const codexModels = await listCliModels("codex", { env: { CODEX_HOME: tmpCodexHome } });
+    assert.deepEqual(codexModels, ["gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex"]);
+  } finally {
+    fs.rmSync(tmpCodexHome, { recursive: true, force: true });
+  }
 
   // 3. Binary resolver + probeCliProvider (codex not signed in vs signed in vs missing)
   const tmpBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-cli-bin-"));
