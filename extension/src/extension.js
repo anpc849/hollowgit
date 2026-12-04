@@ -350,7 +350,9 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "runMilestone") await runMilestone(msg.taskId);
       else if (msg.type === "checkEnvironment") await checkEnvironment(true);
       else if (msg.type === "openIsolatedTerminal") await openIsolatedTerminal();
-      else if (msg.type === "installRepoDeps") await installRepoDeps();
+      else if (msg.type === "installRepoDeps") await installRepoDeps(msg.target || null);
+      else if (msg.type === "copyText" && msg.text) await copyTextToClipboard(msg.text);
+      else if (msg.type === "refreshRepoEnv") await refreshRepoEnv();
       else if (msg.type === "changePythonVersion") await changePythonVersion();
       else if (msg.type === "switchProjectDir") await switchProjectDir(msg.dir);
       else if (msg.type === "deleteProjectDir") await deleteProject(msg.dir);
@@ -920,23 +922,52 @@ function createController(vscode, context, overrides = {}) {
       projectRoot: rt.projectRoot,
       serverUrl: currentServerUrl(),
     });
+    const ws = workspaceRoot();
+    let repoEnvWarning = "";
+    if (showNotification && ws && lastRoadmap && typeof bridge.setupEnv === "function") {
+      try {
+        const envRes = await bridge.setupEnv(ws);
+        if (envRes && envRes.roadmap) {
+          lastRoadmap = envRes.roadmap;
+        } else if (envRes && envRes.repo_env && lastRoadmap && lastRoadmap.session) {
+          lastRoadmap = {
+            ...lastRoadmap,
+            session: { ...lastRoadmap.session, repo_env: envRes.repo_env },
+          };
+        }
+        if (envRes && envRes.repo_env) {
+          await syncWorkspaceIsolation(ws, lastRoadmap);
+          if (envRes.repo_env.ready === false && envRes.repo_env.warning) {
+            repoEnvWarning = envRes.repo_env.warning;
+          }
+        }
+      } catch {
+        // Non-fatal: keep core preflight result even if repo env refresh fails.
+      }
+    }
     if (showNotification) {
       settingsOpen = true;
       settingsTab = "system";
     }
     if (showNotification) {
-      if (lastPreflight.ready) {
+      if (lastPreflight.ready && !repoEnvWarning) {
         pushNotice({
           level: "success",
           title: "Environment check passed",
           detail: "All required tools are ready.",
         });
-      } else {
+      } else if (!lastPreflight.ready) {
         const missing = lastPreflight.checks.filter((c) => c.required && !c.ok).map((c) => c.label).join(", ");
         pushNotice({
           level: "warning",
           title: `Missing required tools: ${missing}`,
           detail: "Review Environment & Isolation below.",
+        });
+      } else {
+        pushNotice({
+          level: "warning",
+          title: "Repo toolchain needs attention",
+          detail: repoEnvWarning,
         });
       }
     } else {
@@ -1337,6 +1368,29 @@ function createController(vscode, context, overrides = {}) {
     });
   }
 
+  async function refreshRepoEnv() {
+    return runExclusive("envSetup", async () => {
+      const ws = workspaceRoot();
+      if (!ws || typeof bridge.setupEnv !== "function") return null;
+      const res = await withSidebarActivity(
+        "Detecting repo environment",
+        "Checking language toolchains & version requirements...",
+        () => bridge.setupEnv(ws),
+      );
+      if (res && res.roadmap) {
+        lastRoadmap = res.roadmap;
+      }
+      await syncWorkspaceIsolation(ws, lastRoadmap);
+      syncSidebar();
+      pushNotice({
+        level: res && res.ok ? "success" : "warning",
+        title: res && res.ok ? "Repo environment ready" : "Repo environment needs attention",
+        detail: (res && res.repo_env && res.repo_env.warning) || "Language toolchain detection updated.",
+      });
+      return res;
+    });
+  }
+
   async function openIsolatedTerminal({ preserveFocus = false, reuseExisting = false } = {}) {
     const ws = workspaceRoot();
     if (!ws) {
@@ -1345,22 +1399,28 @@ function createController(vscode, context, overrides = {}) {
     }
     const existingList = Array.isArray(vscode.window.terminals) ? vscode.window.terminals : [];
     const existing = existingList.find(
-      (t) => t && (t.name === "HollowGit (Isolated venv)" || t.name === "HollowGit"),
+      (t) => t && (
+        t.name === "HollowGit (Isolated venv)"
+        || t.name === "HollowGit (C/C++)"
+        || t.name === "HollowGit (Node.js)"
+        || t.name === "HollowGit"
+      ),
     );
     if (reuseExisting && existing) {
       return existing;
     }
-    let venvPath = lastRoadmap && lastRoadmap.session && lastRoadmap.session.repo_env && lastRoadmap.session.repo_env.path;
-    if (!venvPath && typeof bridge.setupEnv === "function") {
+    let repoEnv = lastRoadmap && lastRoadmap.session ? lastRoadmap.session.repo_env : null;
+    if (!repoEnv && typeof bridge.setupEnv === "function") {
       try {
         const envRes = await bridge.setupEnv(ws);
         if (envRes.roadmap) lastRoadmap = envRes.roadmap;
-        venvPath = envRes.repo_env && envRes.repo_env.path;
+        repoEnv = envRes.repo_env || null;
         syncSidebar();
       } catch {
         // Fall back to workspace-only terminal if no session exists yet.
       }
     }
+    const venvPath = repoEnv && (repoEnv.kind === "python" || repoEnv.python_bin) ? repoEnv.path : null;
     const env = {};
     if (venvPath) {
       const binDir = fs.existsSync(path.join(venvPath, "Scripts"))
@@ -1370,8 +1430,16 @@ function createController(vscode, context, overrides = {}) {
       env.VIRTUAL_ENV = venvPath;
       env[pathKey] = `${binDir}${path.delimiter}${process.env[pathKey] || ""}`;
     }
+    let termName = "HollowGit";
+    if (venvPath) {
+      termName = "HollowGit (Isolated venv)";
+    } else if (repoEnv && repoEnv.kind === "c_cpp") {
+      termName = "HollowGit (C/C++)";
+    } else if (repoEnv && repoEnv.kind === "js_ts_jsx_tsx") {
+      termName = "HollowGit (Node.js)";
+    }
     const term = vscode.window.createTerminal({
-      name: venvPath ? "HollowGit (Isolated venv)" : "HollowGit",
+      name: termName,
       cwd: ws,
       env,
     });
@@ -1430,7 +1498,23 @@ function createController(vscode, context, overrides = {}) {
     });
   }
 
-  async function installRepoDeps() {
+  async function copyTextToClipboard(text) {
+    const clean = String(text || "").trim();
+    if (!clean) return false;
+    if (vscode.env && vscode.env.clipboard && typeof vscode.env.clipboard.writeText === "function") {
+      await vscode.env.clipboard.writeText(clean);
+      pushNotice({
+        level: "info",
+        title: "Copied command to clipboard",
+        detail: clean,
+        autoHideMs: 3500,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  async function installRepoDeps(target = null) {
     return runExclusive("installDeps", async () => {
       const ws = workspaceRoot();
       if (!ws) return null;
@@ -1442,18 +1526,28 @@ function createController(vscode, context, overrides = {}) {
         });
         return { ok: false, code: "workspace_trust_required" };
       }
+      const primaryKind = lastRoadmap && lastRoadmap.session && lastRoadmap.session.repo_env
+        ? lastRoadmap.session.repo_env.kind
+        : null;
+      const isJsTarget = target === "js_ts_jsx_tsx" || (!target && primaryKind === "js_ts_jsx_tsx");
+      const modalPrompt = isJsTarget
+        ? `Install Node.js dependencies into this workspace (${ws}/node_modules) with --ignore-scripts?\nLifecycle scripts are disabled and global packages will NOT be modified.`
+        : `Install repository dependencies into the isolated virtual environment (${ws}/.hollowgit/venv)?\nYour host/global Python will NOT be modified.`;
+      const confirmLabel = isJsTarget ? "Approve & Install in workspace" : "Approve & Install in venv";
       const choice = await vscode.window.showWarningMessage(
-        `Install repository dependencies into the isolated virtual environment (${ws}/.hollowgit/venv)?\nYour host/global Python will NOT be modified.`,
+        modalPrompt,
         { modal: true },
-        "Approve & Install in venv",
+        confirmLabel,
       );
-      if (choice !== "Approve & Install in venv") {
+      if (choice !== confirmLabel) {
         return { ok: false, code: "consent_required" };
       }
-      const execInstall = () => bridge.installDeps(ws, { consent: true, workspaceTrust: true });
+      const installOpts = { consent: true, workspaceTrust: true };
+      if (target) installOpts.target = target;
+      const execInstall = () => bridge.installDeps(ws, installOpts);
       const res = await withSidebarActivity(
         "Installing dependencies",
-        "Running installer inside .hollowgit/venv...",
+        isJsTarget ? "Running package installer (--ignore-scripts)..." : "Running installer inside .hollowgit/venv...",
         execInstall,
       );
 
@@ -1467,7 +1561,7 @@ function createController(vscode, context, overrides = {}) {
         pushNotice({
           level: "success",
           title: "Dependencies installed",
-          detail: res.message || "Installed inside .hollowgit/venv.",
+          detail: res.message || (isJsTarget ? "Installed inside workspace node_modules." : "Installed inside .hollowgit/venv."),
         });
       } else {
         pushNotice({
@@ -1964,6 +2058,8 @@ function createController(vscode, context, overrides = {}) {
     openTaskFile,
     openIsolatedTerminal,
     installRepoDeps,
+    copyTextToClipboard,
+    refreshRepoEnv,
     changePythonVersion,
     toggleGhostText,
     handleActiveEditorChanged,

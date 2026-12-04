@@ -50,7 +50,9 @@ async function probeServer(serverUrl) {
 }
 
 /**
- * Run local pre-flight checks for Git, Python, tree-sitter, venv/uv, GitHub CLI, Node, and planning engine.
+ * Run core pre-flight checks required for ALL HollowGit repositories.
+ * Per-language toolchains (Python venv, C/C++ compilers/build tools, Node.js/npm)
+ * are detected on demand based on the opened repository's languages.
  */
 async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectRoot = "", serverUrl = "local" } = {}) {
   const pyEnv = { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
@@ -60,19 +62,19 @@ async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectR
       : projectRoot;
   }
 
-  const [gitRes, ghRes, pyRes, tsRes, venvRes, uvRes, nodeRes, npmRes, srvRes] = await Promise.all([
+  const [gitRes, ghRes, dockerRes, pyRes, tsRes, srvRes] = await Promise.all([
     probeCommand("git", ["--version"], process.env),
     probeCommand("gh", ["--version"], process.env),
+    probeCommand("docker", ["--version"], process.env),
     probeCommand(pythonPath, ["--version"], pyEnv),
-    probeCommand(pythonPath, ["-c", "import tree_sitter, hollowgit; print('tree-sitter + hollowgit ok')"], pyEnv),
-    probeCommand(pythonPath, ["-m", "venv", "--help"], pyEnv),
-    probeCommand("uv", ["--version"], process.env),
-    probeCommand("node", ["--version"], process.env),
-    probeCommand("npm", ["--version"], process.env),
+    probeCommand(
+      pythonPath,
+      ["-c", "import tree_sitter, tree_sitter_c, tree_sitter_cpp, hollowgit; print('tree-sitter + hollowgit ok')"],
+      pyEnv,
+    ),
     probeServer(serverUrl),
   ]);
 
-  const hasVenvOrUv = uvRes.ok || venvRes.ok;
   const checks = [
     {
       id: "git",
@@ -83,7 +85,7 @@ async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectR
     },
     {
       id: "python",
-      label: "Python runtime",
+      label: "HollowGit Python runtime",
       required: true,
       ok: pyRes.ok,
       detail: pyRes.ok ? `${pyRes.detail} (${pythonPath})` : `not found at ${pythonPath} — set hollowgit.pythonPath`,
@@ -94,15 +96,6 @@ async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectR
       required: true,
       ok: tsRes.ok,
       detail: tsRes.ok ? tsRes.detail : "missing in hollowgit.pythonPath — point to project venv",
-    },
-    {
-      id: "venv",
-      label: "Isolated env (uv / venv)",
-      required: true,
-      ok: hasVenvOrUv,
-      detail: uvRes.ok
-        ? `uv (${uvRes.detail}) — fast isolated repo envs`
-        : (venvRes.ok ? "python -m venv available" : "install uv or python3-venv for isolated repo envs"),
     },
     {
       id: "server",
@@ -119,13 +112,11 @@ async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectR
       detail: ghRes.ok ? ghRes.detail : "optional (public HTTPS git clone works without gh)",
     },
     {
-      id: "node",
-      label: "Node.js / npm",
+      id: "docker",
+      label: "Docker",
       required: false,
-      ok: nodeRes.ok && npmRes.ok,
-      detail: nodeRes.ok && npmRes.ok
-        ? `node ${nodeRes.detail}, npm ${npmRes.detail}`
-        : "optional (needed for JS/TS milestones)",
+      ok: dockerRes.ok,
+      detail: dockerRes.ok ? dockerRes.detail : "optional (for devcontainers and containerized builds)",
     },
   ];
 

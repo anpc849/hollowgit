@@ -26,7 +26,8 @@ from hollowgit.client.session import (
     set_session_mode,
 )
 from hollowgit.client.url_check import resolve_source, validate_github_url
-from hollowgit.core import manifest, milestones, parsers, sample, validate, venv_mgr
+from hollowgit.core import env as venv_mgr
+from hollowgit.core import manifest, milestones, parsers, sample, validate
 from hollowgit.server.app import ServerConfig, create_http_server
 from hollowgit.server.llm_teaching import (
     LLMConfig,
@@ -1540,7 +1541,7 @@ class FullClientServerTests(unittest.TestCase):
         from hollowgit.client.url_check import validate_github_url, validate_http_url
         from hollowgit.core.manifest import _tooling
         from hollowgit.core.validate import _read_workspace_file, validate_plan
-        from hollowgit.core.venv_mgr import _sanitized_installer_env
+        from hollowgit.core.env import _sanitized_installer_env
         from hollowgit.server.app import _safe_gunzip
         from hollowgit.server.cache import PlanCache
         from hollowgit.server.github_verify import GitHubVerifier
@@ -1706,6 +1707,449 @@ class FullClientServerTests(unittest.TestCase):
         # 10. validate_plan returns E_SCHEMA instead of KeyError on malformed plan
         issues = validate_plan({"schema_version": "1.0.0"}, {"files": [], "manifest_hash": "x"})
         self.assertTrue(any(i.code == "E_SCHEMA" for i in issues))
+
+
+class CCppSupportTests(unittest.TestCase):
+    def test_c_and_cpp_classification_and_header_disambiguation(self):
+        from hollowgit.core import classify
+
+        c_hdr = b"#ifndef MATH_H\n#define MATH_H\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nint add(int a, int b);\n#ifdef __cplusplus\n}\n#endif\n#endif\n"
+        cpp_hdr = b"#pragma once\n#include <vector>\nnamespace app {\nclass Box { public: int size() const; };\n}\n"
+
+        self.assertEqual(classify.classify("src/main.c", b"int main(void) { return 0; }\n"), "source")
+        self.assertEqual(classify.language("src/main.c", b"int main(void) { return 0; }\n", "source"), "c")
+        self.assertEqual(classify.language("include/math.h", c_hdr, "source"), "c")
+        self.assertEqual(classify.language("include/box.h", cpp_hdr, "source"), "cpp")
+        for ext in (".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".inl"):
+            self.assertEqual(classify.classify(f"src/file{ext}", b"int x = 1;\n"), "source")
+            self.assertEqual(classify.language(f"src/file{ext}", b"int x = 1;\n", "source"), "cpp")
+
+        self.assertEqual(classify.role("src/main.c", "source"), "entry")
+        self.assertEqual(classify.role("src/main.cpp", "source"), "entry")
+        self.assertEqual(classify.role("include/math.h", "source"), "utility")
+        self.assertEqual(classify.role("tests/math_test.cpp", "source"), "test")
+        self.assertEqual(classify.role("test_math.c", "source"), "test")
+
+        for cfg in ("CMakeLists.txt", "Makefile", "GNUmakefile", "meson.build", "vcpkg.json"):
+            cls = classify.classify(cfg, b"all:\n\t@echo ok\n")
+            self.assertEqual(cls, "config")
+            self.assertEqual(classify.role(cfg, cls), "bootstrap")
+            self.assertTrue(classify.path_is_authorable(cfg, cls, "bootstrap"))
+
+    def test_c_and_cpp_ast_equality_prefix_and_diff(self):
+        c_target = (
+            b"/* header comment */\n"
+            b"#include <stdio.h>\n"
+            b"#define SCALE 2\n"
+            b"static const unsigned long add_scaled(int *a, int b) {\n"
+            b"    // compute sum\n"
+            b"    int v = *a + b++;\n"
+            b"    return (unsigned long)(v * SCALE);\n"
+            b"}\n"
+        )
+        c_ok = (
+            b"#include <stdio.h>\n"
+            b"#define SCALE   2\n"
+            b"static const unsigned long add_scaled(int* a, int b)\n"
+            b"{\n"
+            b"  int v = *a + b++;\n"
+            b"  return (unsigned long)(v * SCALE);\n"
+            b"}\n"
+        )
+        self.assertTrue(parsers.ast_equal("c", c_ok, c_target))
+        self.assertFalse(parsers.ast_equal("c", c_ok.replace(b"b++", b"++b"), c_target))
+        self.assertFalse(parsers.ast_equal("c", c_ok.replace(b"unsigned long", b"signed long"), c_target))
+        self.assertFalse(parsers.ast_equal("c", c_ok.replace(b"const ", b"volatile "), c_target))
+        self.assertFalse(parsers.ast_equal("c", c_ok.replace(b"SCALE   2", b"SCALE 3"), c_target))
+        self.assertFalse(parsers.ast_equal("c", b"#ifdef FOO\nint x = 1;\n#endif\n", b"#ifndef FOO\nint x = 1;\n#endif\n"))
+        self.assertFalse(parsers.ast_equal("c", b"char c = 'a';\n", b"char c = 'b';\n"))
+
+        c_bug = c_ok.replace(b"* SCALE", b"+ SCALE")
+        diff_msg = parsers.ast_diff_detail("c", c_bug, c_target)
+        self.assertIsNotNone(diff_msg)
+        self.assertIn("line 6", diff_msg)
+        syn_msg = parsers.ast_diff_detail("c", b"int bad( {\n    return 0;\n}\n", c_target)
+        self.assertIn("syntax error at line 1", syn_msg)
+
+        cpp_target = (
+            b"namespace app {\n"
+            b"class Box {\n"
+            b"public:\n"
+            b"    virtual int get(const int& x) const { return x; }\n"
+            b"};\n"
+            b"auto make(int&& v) { return [&v](int k) { return v + k; }; }\n"
+            b"}\n"
+        )
+        cpp_ok = (
+            b"// C++ implementation\n"
+            b"namespace app {\n"
+            b"class Box {\n"
+            b"public:\n"
+            b"  virtual int get(const int &x) const {\n"
+            b"    return x;\n"
+            b"  }\n"
+            b"};\n"
+            b"auto make(int &&v) {\n"
+            b"  return [&v](int k) { return v + k; };\n"
+            b"}\n"
+            b"}\n"
+        )
+        self.assertTrue(parsers.ast_equal("cpp", cpp_ok, cpp_target))
+        self.assertFalse(parsers.ast_equal("cpp", cpp_ok.replace(b"virtual ", b""), cpp_target))
+        self.assertFalse(parsers.ast_equal("cpp", cpp_ok.replace(b"int &&v", b"int &v"), cpp_target))
+        self.assertFalse(parsers.ast_equal("cpp", cpp_ok.replace(b"[&v]", b"[v]"), cpp_target))
+        self.assertFalse(parsers.ast_equal("cpp", b"int *p = nullptr;\n", b"int *p = NULL;\n"))
+
+        # Container-aware prefix matching inside a namespace (append_in slice)
+        ns_prefix = b"namespace app {\nint first(int x) { return x + 1; }\n"
+        ns_full = b"namespace app {\nint first(int x) { return x + 1; }\nint second(int x) { return x + 2; }\n}\n"
+        ns_regressed = b"namespace app {\nint first(int x) { return x + 9; }\nint second(int x) { return x + 2; }\n}\n"
+        self.assertTrue(parsers.ast_prefix_equal("cpp", ns_full, ns_prefix, allow_container_closure=True))
+        self.assertFalse(parsers.ast_prefix_equal("cpp", ns_regressed, ns_prefix, allow_container_closure=True))
+
+    def test_c_and_cpp_symbols_includes_and_directives(self):
+        cpp_src = (
+            b"#ifndef WIDGET_HPP\n"
+            b"#define WIDGET_HPP\n"
+            b"#include <vector>\n"
+            b"#include \"core/base.hpp\"\n"
+            b"#include <myproj/config.h>\n"
+            b"extern \"C\" {\n"
+            b"    void c_entry(void);\n"
+            b"}\n"
+            b"namespace ui {\n"
+            b"using Id = unsigned long;\n"
+            b"template <typename T>\n"
+            b"class Widget {\n"
+            b"public:\n"
+            b"    int render(T v) { return 0; } // NOLINT(readability-convert-member-functions-to-static)\n"
+            b"};\n"
+            b"}\n"
+            b"#endif\n"
+        )
+        files = {"src/widget.hpp", "include/core/base.hpp", "include/myproj/config.h"}
+        imports, warnings = parsers.module_imports("cpp", cpp_src, "src/widget.hpp", files)
+        self.assertEqual(warnings, [])
+        by_raw = {i.raw: i for i in imports}
+        self.assertTrue(by_raw["vector"].external)
+        self.assertIsNone(by_raw["vector"].resolved_path)
+        self.assertEqual(by_raw["core/base.hpp"].resolved_path, "include/core/base.hpp")
+        self.assertFalse(by_raw["core/base.hpp"].external)
+        self.assertEqual(by_raw["myproj/config.h"].resolved_path, "include/myproj/config.h")
+
+        syms = parsers.module_symbols("cpp", cpp_src)
+        sym_pairs = {(s.name, s.kind, s.parent) for s in syms}
+        self.assertIn(("WIDGET_HPP", "macro", None), sym_pairs)
+        self.assertIn(("c_entry", "function", None), sym_pairs)
+        self.assertIn(("ui", "namespace", None), sym_pairs)
+        self.assertIn(("Id", "type", "ui"), sym_pairs)
+        self.assertIn(("Widget", "class", "ui"), sym_pairs)
+        self.assertIn(("render", "method", "Widget"), sym_pairs)
+        widget_sym = next(s for s in syms if s.name == "Widget")
+        self.assertEqual(widget_sym.start_line, 11)  # widened to include template <typename T>
+
+        dirs = parsers.directives("cpp", cpp_src)
+        self.assertEqual(len(dirs), 1)
+        self.assertEqual(dirs[0]["kind"], "c-line")
+        self.assertIn("NOLINT", dirs[0]["text"])
+
+    def test_c_and_cpp_end_to_end_manifest_plan_and_session(self):
+        from hollowgit.core.plan import build_plan_from_manifest
+
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. C++ repo with CMakeLists.txt (enable_testing), ambiguous .h header (C++ ref param),
+            #    #include dependency chain, and a >420-line namespace file for multi-slice verification.
+            cpp_repo = os.path.join(tmp, "cpp_repo")
+            for sub in ("include", "src", "tests"):
+                os.makedirs(os.path.join(cpp_repo, sub), exist_ok=True)
+
+            with open(os.path.join(cpp_repo, "CMakeLists.txt"), "w", encoding="utf-8") as f:
+                f.write(
+                    "cmake_minimum_required(VERSION 3.16)\n"
+                    "project(calc LANGUAGES CXX)\n"
+                    "enable_testing()\n"
+                    "add_executable(calc_test src/calc.cpp src/ops.cpp tests/calc_test.cpp)\n"
+                    "add_test(NAME calc_test COMMAND calc_test)\n"
+                )
+            # No `class`/`namespace` keywords — relies on C++-repo parse fallback for `.h`!
+            with open(os.path.join(cpp_repo, "include", "calc.h"), "w", encoding="utf-8") as f:
+                f.write("#pragma once\nint add_ref(const int& a, int b);\n")
+            with open(os.path.join(cpp_repo, "src", "calc.cpp"), "w", encoding="utf-8") as f:
+                f.write("#include \"calc.h\"\nint add_ref(const int& a, int b) {\n    return a + b;\n}\n")
+            with open(os.path.join(cpp_repo, "src", "main.cpp"), "w", encoding="utf-8") as f:
+                f.write("#include <iostream>\n#include \"calc.h\"\nint main() {\n    std::cout << add_ref(2, 3) << \"\\n\";\n    return 0;\n}\n")
+            with open(os.path.join(cpp_repo, "tests", "calc_test.cpp"), "w", encoding="utf-8") as f:
+                f.write("#include \"calc.h\"\nint main() {\n    return add_ref(2, 3) == 5 ? 0 : 1;\n}\n")
+
+            ops_lines = ["namespace ops {"]
+            for idx in range(60):
+                ops_lines.extend([
+                    f"int op_{idx}(int x) {{",
+                    f"    int a = x + {idx};",
+                    "    int b = a * 2;",
+                    "    int c = b - 1;",
+                    "    int d = c + 3;",
+                    "    int e = d ^ 1;",
+                    "    return e;",
+                    "}",
+                ])
+            ops_lines.append("}")
+            with open(os.path.join(cpp_repo, "src", "ops.cpp"), "w", encoding="utf-8") as f:
+                f.write("\n".join(ops_lines) + "\n")
+
+            subprocess.run(["git", "init", "-b", "main", cpp_repo], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+            subprocess.run(["git", "-C", cpp_repo, "add", "."], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+            subprocess.run(["git", "-C", cpp_repo, "commit", "-m", "init cpp repo"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+
+            ext = manifest.build_manifest(cpp_repo)
+            self.assertEqual(validate.validate_manifest(ext.manifest), [])
+            by_path = {f["path"]: f for f in ext.manifest["files"]}
+            self.assertEqual(by_path["include/calc.h"]["language"], "cpp")
+            self.assertEqual(by_path["src/calc.cpp"]["language"], "cpp")
+            self.assertTrue(any(c["command"] == "ctest --test-dir build --output-on-failure" for c in ext.manifest["tooling"]["test_commands"]))
+
+            plan = build_plan_from_manifest(ext.manifest, blobs=ext.blobs)
+            self.assertEqual(validate.validate_plan(plan, ext.manifest, blobs=ext.blobs), [])
+            task_paths = [t["target"]["files"][0]["path"] for t in plan["tasks"]]
+            self.assertLess(task_paths.index("include/calc.h"), task_paths.index("src/calc.cpp"))
+            self.assertLess(task_paths.index("include/calc.h"), task_paths.index("src/main.cpp"))
+            ops_slices = [t for t in plan["tasks"] if t["target"]["files"][0]["path"] == "src/ops.cpp"]
+            self.assertGreater(len(ops_slices), 1)
+            self.assertEqual(len(plan["milestones"]), 1)
+            self.assertEqual([c["kind"] for c in plan["milestones"][0]["commands"]], ["build", "build", "test"])
+
+            # Verify full local session + save-time AST checks + non-regressing multi-slice prefix check
+            ws_cpp = os.path.join(tmp, "ws_cpp")
+            storage_cpp = os.path.join(tmp, "storage_cpp")
+            state = init_session(
+                cpp_repo, ws_cpp, server_url="local", storage_dir=storage_cpp,
+                teaching_mode="deterministic", enable_milestones=False, setup_venv=False,
+            )
+            self.assertEqual(state["repo_env"]["kind"] if "repo_env" in state else state["session"]["repo_env"]["kind"], "none")
+            for task in state["tasks"]:
+                if task["path"] == "src/ops.cpp":
+                    continue
+                detail = get_task_detail(ws_cpp, task["id"])
+                if task["path"] == "src/calc.cpp":
+                    # Wrong code fails first
+                    bad = save_and_check_file(ws_cpp, task["path"], content='#include "calc.h"\nint add_ref(const int& a, int b) { return a - b; }\n', task_id=task["id"])
+                    self.assertFalse(bad["ok"])
+                    # Equivalent code with custom comments & whitespace passes
+                    good = save_and_check_file(ws_cpp, task["path"], content='// learner comment\n#include "calc.h"\nint add_ref(const int &a, int b) {\n  return a + b;\n}\n', task_id=task["id"])
+                    self.assertTrue(good["ok"], good)
+                else:
+                    res = save_and_check_file(ws_cpp, task["path"], content=detail["expected_prefix"], task_id=task["id"])
+                    self.assertTrue(res["ok"], f"{task['path']} failed: {res}")
+
+            ops_tasks = [t for t in state["tasks"] if t["path"] == "src/ops.cpp"]
+            first_detail = get_task_detail(ws_cpp, ops_tasks[0]["id"])
+            res1 = save_and_check_file(ws_cpp, "src/ops.cpp", content=first_detail["expected_prefix"], task_id=ops_tasks[0]["id"])
+            self.assertTrue(res1["ok"], res1)
+            second_detail = get_task_detail(ws_cpp, ops_tasks[1]["id"])
+            res2 = save_and_check_file(ws_cpp, "src/ops.cpp", content=second_detail["expected_prefix"], task_id=ops_tasks[1]["id"])
+            self.assertTrue(res2["ok"], res2)
+            self.assertEqual(res2["regressed"], [])
+
+            # 2. Pure C repo with Makefile test target
+            c_repo = os.path.join(tmp, "c_repo")
+            os.makedirs(os.path.join(c_repo, "include"), exist_ok=True)
+            os.makedirs(os.path.join(c_repo, "src"), exist_ok=True)
+            with open(os.path.join(c_repo, "Makefile"), "w", encoding="utf-8") as f:
+                f.write("all:\n\t@echo build\ntest:\n\t@echo test\n")
+            with open(os.path.join(c_repo, "include", "sum.h"), "w", encoding="utf-8") as f:
+                f.write("#ifndef SUM_H\n#define SUM_H\nint sum_pair(int a, int b);\n#endif\n")
+            with open(os.path.join(c_repo, "src", "sum.c"), "w", encoding="utf-8") as f:
+                f.write("#include \"sum.h\"\nint sum_pair(int a, int b) { return a + b; }\n")
+            with open(os.path.join(c_repo, "src", "main.c"), "w", encoding="utf-8") as f:
+                f.write("#include <stdio.h>\n#include \"sum.h\"\nint main(void) { printf(\"%d\\n\", sum_pair(1, 2)); return 0; }\n")
+
+            subprocess.run(["git", "init", "-b", "main", c_repo], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+            subprocess.run(["git", "-C", c_repo, "add", "."], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+            subprocess.run(["git", "-C", c_repo, "commit", "-m", "init c repo"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
+
+            c_ext = manifest.build_manifest(c_repo)
+            self.assertEqual(validate.validate_manifest(c_ext.manifest), [])
+            c_by_path = {f["path"]: f for f in c_ext.manifest["files"]}
+            self.assertEqual(c_by_path["include/sum.h"]["language"], "c")
+            self.assertEqual(c_by_path["src/sum.c"]["language"], "c")
+            self.assertEqual(c_ext.manifest["tooling"]["test_commands"][0]["command"], "make test")
+            c_plan = build_plan_from_manifest(c_ext.manifest, blobs=c_ext.blobs)
+            self.assertEqual(validate.validate_plan(c_plan, c_ext.manifest, blobs=c_ext.blobs), [])
+            c_order = [t["target"]["files"][0]["path"] for t in c_plan["tasks"]]
+            self.assertEqual(c_order[0], "Makefile")
+            self.assertLess(c_order.index("include/sum.h"), c_order.index("src/sum.c"))
+            self.assertLess(c_order.index("include/sum.h"), c_order.index("src/main.c"))
+
+    def test_language_scoped_env_detection_c_cpp_python_js_and_vendored_ignore(self):
+        # 1. Core preflight checks contain only universal tools (incl. optional Docker; never forcing venv or node).
+        core_report = venv_mgr.detect_environment()
+        core_ids = {c["id"] for c in core_report["checks"]}
+        self.assertEqual(core_ids, {"git", "python", "tree_sitter", "gh", "docker"})
+        docker_chk = next(c for c in core_report["checks"] if c["id"] == "docker")
+        self.assertFalse(docker_chk["required"])
+        self.assertTrue(core_report["ready"])
+
+        # 1b. C/C++ compiler standard compatibility checks & OS install hints.
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "g++", "version": "13.3.0"}, "C++20", is_cpp=True),
+            (True, ">=10.0"),
+        )
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "g++", "version": "7.5.0"}, "C++20", is_cpp=True),
+            (False, ">=10.0"),
+        )
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "clang++", "version": "16.0.6"}, "C++23", is_cpp=True),
+            (True, ">=16.0"),
+        )
+        self.assertEqual(
+            venv_mgr.check_compiler_standard_compat({"name": "gcc", "version": "4.8.5"}, "C11", is_cpp=False),
+            (False, ">=4.9"),
+        )
+        self.assertIn("build-essential", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)", "cmake"], build_system="cmake", platform_name="linux"))
+        self.assertIn("cmake", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)", "cmake"], build_system="cmake", platform_name="linux"))
+        self.assertIn("xcode-select --install", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)"], build_system="make", platform_name="darwin"))
+        self.assertIn("winget install", venv_mgr.build_c_cpp_install_hint(["C++ compiler (g++/clang++)"], build_system="make", platform_name="win32"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2. Pure C++ repo with a vendored third_party/*.py must NOT trigger Python venv or JS!
+            cpp_ws = os.path.join(tmp, "cpp_ws")
+            os.makedirs(cpp_ws, exist_ok=True)
+            cpp_manifest = {
+                "files": [
+                    {"path": "Makefile", "class": "config", "role": "bootstrap", "language": "text", "is_binary": False},
+                    {"path": "src/main.cpp", "class": "source", "role": "entry", "language": "cpp", "is_binary": False},
+                    {"path": "include/cache.hpp", "class": "source", "role": "utility", "language": "cpp", "is_binary": False},
+                    {"path": "third_party/plot.py", "class": "vendored", "role": "unknown", "language": "python", "excluded_reason": "vendored", "is_binary": False},
+                    {"path": "examples/demo.py", "class": "source", "role": "fixture", "language": "python", "is_binary": False},
+                ],
+            }
+            cpp_blobs = {"Makefile": b"CXXFLAGS = -O2 -std=c++17 -Wall\nall:\n\tg++ $(CXXFLAGS) src/main.cpp\n"}
+            langs = venv_mgr.detect_repo_languages(cpp_manifest, cpp_ws)
+            self.assertEqual(langs, ["c_cpp"])
+
+            env_info = venv_mgr.ensure_repo_env(cpp_ws, manifest=cpp_manifest, clone_blobs=cpp_blobs)
+            self.assertEqual(env_info["kind"], "c_cpp")
+            self.assertEqual(env_info["languages"], ["c_cpp"])
+            self.assertIsNone(env_info["path"])
+            self.assertIsNone(env_info["python_bin"])
+            self.assertFalse(os.path.exists(os.path.join(cpp_ws, ".hollowgit", "venv")))
+            c_env = env_info["environments"][0]
+            self.assertEqual(c_env["build_system"], "make")
+            self.assertEqual(c_env["cpp_standard"], "C++17")
+            self.assertEqual(c_env["standard_source"], "Makefile")
+            self.assertEqual(c_env["dep_files"], ["Makefile"])
+
+            # 3. CMake C++ repo extracts CMake minimum version and C++20 standard.
+            cmake_req = venv_mgr.detect_c_cpp_requirements(
+                cpp_ws,
+                manifest={"files": [
+                    {"path": "CMakeLists.txt", "class": "config", "role": "bootstrap", "language": "text", "is_binary": False},
+                    {"path": "src/app.cpp", "class": "source", "role": "core", "language": "cpp", "is_binary": False},
+                ]},
+                clone_blobs={"CMakeLists.txt": b"cmake_minimum_required(VERSION 3.16)\nset(CMAKE_CXX_STANDARD 20)\n"},
+            )
+            self.assertEqual(cmake_req["build_system"], "cmake")
+            self.assertEqual(cmake_req["required_cmake"], ">=3.16")
+            self.assertEqual(cmake_req["cpp_standard"], "C++20")
+
+            # 4. JS/TS repo detects only js_ts_jsx_tsx (no Python/C++), Node version, and packageManager.
+            js_ws = os.path.join(tmp, "js_ws")
+            os.makedirs(js_ws, exist_ok=True)
+            js_manifest = {
+                "files": [
+                    {"path": "package.json", "class": "config", "role": "bootstrap", "language": "json", "is_binary": False},
+                    {"path": "src/index.ts", "class": "source", "role": "entry", "language": "typescript", "is_binary": False},
+                ],
+            }
+            js_blobs = {
+                ".nvmrc": b"v20.11.0\n",
+                "package.json": b'{"packageManager":"pnpm@9.0.0","engines":{"node":">=18.0.0"}}\n',
+            }
+            self.assertEqual(venv_mgr.detect_repo_languages(js_manifest, js_ws), ["js_ts_jsx_tsx"])
+            self.assertEqual(venv_mgr.detect_node_requirement(js_ws, clone_blobs=js_blobs)["spec"], "20.11.0")
+            self.assertEqual(venv_mgr.detect_js_package_manager(js_ws, manifest=js_manifest, clone_blobs=js_blobs), "pnpm")
+
+            # 5. Hybrid C++ + Python repo activates both providers, ordered by primary source count.
+            hybrid_manifest = {
+                "files": [
+                    {"path": "src/a.cpp", "class": "source", "role": "core", "language": "cpp", "is_binary": False},
+                    {"path": "src/b.cpp", "class": "source", "role": "core", "language": "cpp", "is_binary": False},
+                    {"path": "bindings/py.py", "class": "source", "role": "core", "language": "python", "is_binary": False},
+                    {"path": "pyproject.toml", "class": "config", "role": "bootstrap", "language": "toml", "is_binary": False},
+                ],
+            }
+            self.assertEqual(venv_mgr.detect_repo_languages(hybrid_manifest, tmp), ["c_cpp", "python"])
+
+            # 6. README fallback for Node.js version + JS/Python install hints.
+            readme_node = venv_mgr.detect_node_requirement(
+                js_ws,
+                readme_context={"summary": "Requires Node.js 18+ and npm.", "source_path": "README.md"},
+            )
+            self.assertEqual(readme_node["spec"], ">=18")
+            self.assertEqual(readme_node["source"], "README.md")
+            # Prose mentioning cluster "node 1" / "node 2" must NOT false-positive as a Node.js version.
+            self.assertIsNone(
+                venv_mgr.detect_node_requirement(
+                    js_ws,
+                    readme_context={"summary": "Replicates data from node 1 to node 2.", "source_path": "README.md"},
+                )
+            )
+            self.assertIn("nvm install 20", venv_mgr.build_js_install_hint(node_ver=None, req_spec=">=20", ver_match=False, pm="npm", pm_ver=None, platform_name="linux"))
+            self.assertIn("nvm use 18", venv_mgr.build_js_install_hint(node_ver="16.0.0", req_spec=">=18", ver_match=False, pm="npm", pm_ver="8.0.0", platform_name="linux"))
+            self.assertIn("corepack enable", venv_mgr.build_js_install_hint(node_ver="20.0.0", req_spec=">=18", ver_match=True, pm="pnpm", pm_ver=None, platform_name="linux"))
+            self.assertIn("python3-venv", venv_mgr.build_python_install_hint(missing_venv=True, platform_name="linux"))
+            self.assertIn("uv python install >=3.11", venv_mgr.build_python_install_hint(required_python=">=3.11", has_uv=True, platform_name="linux"))
+
+            # 7. Static Web (HTML / CSS only) repo gets a clean static_web card with no venv created.
+            web_ws = os.path.join(tmp, "web_ws")
+            os.makedirs(web_ws, exist_ok=True)
+            web_manifest = {
+                "files": [
+                    {"path": "index.html", "class": "source", "role": "entry", "language": "html", "is_binary": False},
+                    {"path": "styles.css", "class": "source", "role": "core", "language": "css", "is_binary": False},
+                ],
+            }
+            web_env = venv_mgr.ensure_repo_env(web_ws, manifest=web_manifest)
+            self.assertEqual(web_env["kind"], "static_web")
+            self.assertEqual(web_env["languages"], ["static_web"])
+            self.assertTrue(web_env["ready"])
+            self.assertFalse(os.path.exists(os.path.join(web_ws, ".hollowgit", "venv")))
+            self.assertEqual(web_env["environments"][0]["summary"], "No extra runtime required")
+
+            # 8. Container config (.devcontainer/devcontainer.json, Dockerfile) is detected cleanly.
+            dc_ws = os.path.join(tmp, "dc_ws")
+            os.makedirs(os.path.join(dc_ws, ".devcontainer"), exist_ok=True)
+            with open(os.path.join(dc_ws, ".devcontainer", "devcontainer.json"), "w", encoding="utf-8") as f:
+                f.write("{}\n")
+            with open(os.path.join(dc_ws, "Dockerfile"), "w", encoding="utf-8") as f:
+                f.write("FROM ubuntu:24.04\n")
+            dc_env = venv_mgr.ensure_repo_env(dc_ws, manifest=cpp_manifest, clone_blobs=cpp_blobs)
+            self.assertIsNotNone(dc_env["container"])
+            self.assertIn(".devcontainer/devcontainer.json", dc_env["container"]["files"])
+            self.assertIn("Dockerfile", dc_env["container"]["files"])
+            self.assertTrue(dc_env["container"]["has_devcontainer"])
+            self.assertTrue(dc_env["container"]["has_dockerfile"])
+
+            # 9. Targeted install_repo_deps respects --target so hybrid repos install the intended stack.
+            empty_ws = os.path.join(tmp, "empty_ws")
+            os.makedirs(empty_ws, exist_ok=True)
+            py_no_deps = venv_mgr.install_repo_deps(empty_ws, consent=True, workspace_trust=True, target="python")
+            self.assertTrue(py_no_deps["ok"])
+            self.assertEqual(py_no_deps["code"], "no_deps")
+            self.assertIn("requirements.txt", py_no_deps["message"])
+            js_no_deps = venv_mgr.install_repo_deps(empty_ws, consent=True, workspace_trust=True, target="js_ts_jsx_tsx")
+            self.assertTrue(js_no_deps["ok"])
+            self.assertEqual(js_no_deps["code"], "no_deps")
+            self.assertIn("package.json", js_no_deps["message"])
 
 
 if __name__ == "__main__":

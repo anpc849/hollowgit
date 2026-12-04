@@ -13,17 +13,19 @@ function looseNormalise(line) {
 }
 
 const DIRECTIVE_COMMENT_RE = /^#\s*(?:noqa|type:|pragma:|pylint:|fmt:|isort:|ruff:|pyright:)/i;
+const C_PREPROC_RE = /^#\s*(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line|embed)\b/;
 
 function isCommentOnlyLine(trimmed) {
   if (!trimmed) return false;
   if (trimmed.startsWith("#")) {
-    return !DIRECTIVE_COMMENT_RE.test(trimmed);
+    return !DIRECTIVE_COMMENT_RE.test(trimmed) && !C_PREPROC_RE.test(trimmed);
   }
   return trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("* ");
 }
 
 function stripTrailingComment(line) {
   const s = String(line || "");
+  const isCPreproc = C_PREPROC_RE.test(s.trimStart());
   let quote = null;
   let escaped = false;
   for (let i = 0; i < s.length; i++) {
@@ -42,7 +44,7 @@ function stripTrailingComment(line) {
     }
     if (ch === "'" || ch === '"' || ch === "`") {
       quote = ch;
-    } else if (ch === "#") {
+    } else if (ch === "#" && !isCPreproc) {
       const before = s.slice(0, i);
       return before.trim() ? before : s;
     } else if (ch === "/" && s[i + 1] === "/") {
@@ -88,9 +90,11 @@ function levenshteinDistance(a, b) {
 
 function leadingAnchor(normLine) {
   const s = String(normLine || "");
+  const preproc = s.match(/^#\s*(include|define|ifdef|ifndef|pragma)\s+(\S+)/);
+  if (preproc) return `preproc:${preproc[1]}:${preproc[2]}`;
   const assign = s.match(/^([A-Za-z_][\w.]*)\s*(?:=|\+=|-=|\*=|\/=)/);
   if (assign) return `assign:${assign[1]}`;
-  const decl = s.match(/^(?:async\s+)?(def|class|function)\s+([A-Za-z_]\w*)/);
+  const decl = s.match(/^(?:async\s+)?(def|class|struct|union|enum|namespace|function)\s+([A-Za-z_]\w*)/);
   if (decl) return `${decl[1]}:${decl[2]}`;
   const imp = s.match(/^(from\s+[A-Za-z_][\w.]*\s+import|import\s+[A-Za-z_][\w.]*)/);
   if (imp) return `imp:${imp[1]}`;

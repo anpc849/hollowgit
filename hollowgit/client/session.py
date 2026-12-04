@@ -12,7 +12,8 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-from hollowgit.core import gitio, venv_mgr
+from hollowgit.core import env as env_mgr
+from hollowgit.core import gitio
 from hollowgit.core.hydrate import hydrate_plan_from_clone
 from hollowgit.core.manifest import build_manifest, build_teaching_excerpts, find_readme_path, sha256_hex
 from hollowgit.core.milestones import run_milestone
@@ -338,34 +339,31 @@ def init_session(
     workspace_abs = os.path.abspath(workspace_dir)
     os.makedirs(workspace_abs, exist_ok=True)
     provisioned = materialize_provisioning(workspace_abs, plan, final_clone) if materialize_now else []
-    py_req = venv_mgr.detect_python_requirement(
-        workspace_abs,
-        clone_blobs=extraction.blobs,
-        readme_context=plan.get("readme_context"),
-    )
     repo_env = (
-        venv_mgr.ensure_repo_venv(
+        env_mgr.ensure_repo_env(
             workspace_abs,
             manifest=extraction.manifest,
-            required_python=py_req["spec"] if py_req else None,
-            required_source=py_req["source"] if py_req else None,
+            clone_blobs=extraction.blobs,
+            readme_context=plan.get("readme_context"),
         )
         if setup_venv
         else {
             "kind": "none",
-            "ready": False,
+            "languages": env_mgr.detect_repo_languages(extraction.manifest, workspace_abs),
+            "environments": [],
+            "ready": True,
             "path": None,
             "python_bin": None,
             "python_version": None,
-            "required_python": py_req["spec"] if py_req else None,
-            "required_source": py_req["source"] if py_req else None,
+            "required_python": None,
+            "required_source": None,
             "version_match": True,
             "creator": None,
-            "dep_files": venv_mgr.detect_dependency_files(workspace_abs, extraction.manifest),
+            "dep_files": env_mgr.detect_dependency_files(workspace_abs, extraction.manifest),
             "deps_installed": False,
         }
     )
-    venv_mgr.ensure_workspace_vscode_settings(workspace_abs, repo_env)
+    env_mgr.ensure_workspace_vscode_settings(workspace_abs, repo_env)
 
     session = {
         "version": "1",
@@ -454,7 +452,7 @@ def _maybe_graduate_session(ws: str, session: dict, plan: dict) -> bool:
             session["graduated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             session.pop("graduation_override", None)
             save_session_state(ws, session)
-            venv_mgr.ensure_workspace_vscode_settings(ws, session.get("repo_env"), graduated=True)
+            env_mgr.ensure_workspace_vscode_settings(ws, session.get("repo_env"), graduated=True)
             return True
     return bool(session.get("graduated", False))
 
@@ -716,7 +714,7 @@ def save_and_check_file(
     if all_ids and all_ids.issubset(completed) and session.get("graduation_override") != "strict":
         session["graduated"] = True
         session.setdefault("graduated_at", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-        venv_mgr.ensure_workspace_vscode_settings(ws, session.get("repo_env"), graduated=True)
+        env_mgr.ensure_workspace_vscode_settings(ws, session.get("repo_env"), graduated=True)
     save_session_state(ws, session)
 
     return {
@@ -776,8 +774,8 @@ def run_session_milestone(
         raise ClientError("E_MILESTONE", f"milestone {mid} not found in plan")
 
     repo_venv = (session.get("repo_env") or {}).get("path")
-    if not repo_venv and venv_mgr.venv_python(ws):
-        repo_venv = venv_mgr.venv_dir(ws)
+    if not repo_venv and env_mgr.venv_python(ws):
+        repo_venv = env_mgr.venv_dir(ws)
 
     exec_res = run_milestone(
         milestone,
@@ -803,7 +801,7 @@ def run_session_milestone(
         if all_ids and all_ids.issubset(completed) and session.get("graduation_override") != "strict":
             session["graduated"] = True
             session.setdefault("graduated_at", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-            venv_mgr.ensure_workspace_vscode_settings(ws, session.get("repo_env"), graduated=True)
+            env_mgr.ensure_workspace_vscode_settings(ws, session.get("repo_env"), graduated=True)
     save_session_state(ws, session)
     return {
         "ok": exec_res.ok,
@@ -998,7 +996,11 @@ def enrich_next_session_window(
 
 
 def _load_config_blobs_from_clone(clone_dir: str, manifest: dict) -> dict[str, bytes]:
-    config_names = {".python-version", "pyproject.toml", "setup.cfg", "runtime.txt", ".tool-versions"}
+    config_names = {
+        ".python-version", "pyproject.toml", "setup.cfg", "runtime.txt", ".tool-versions",
+        ".nvmrc", ".node-version", "package.json",
+        "CMakeLists.txt", "Makefile", "GNUmakefile", "meson.build", "vcpkg.json",
+    }
     out: dict[str, bytes] = {}
     for entry in manifest.get("files", []):
         path = entry.get("path")
@@ -1035,7 +1037,7 @@ def set_session_mode(workspace_dir: str, mode: str) -> dict:
         raise ClientError("E_MODE", f"unknown session mode {mode!r}; expected free-edit, strict, or reset")
 
     save_session_state(ws, session)
-    venv_mgr.ensure_workspace_vscode_settings(
+    env_mgr.ensure_workspace_vscode_settings(
         ws, session.get("repo_env"), graduated=bool(session.get("graduated")),
     )
     return {"ok": True, "mode": mode, "roadmap": get_roadmap_state(ws)}
@@ -1047,34 +1049,28 @@ def setup_session_env(
     python_version: str | None = None,
     recreate: bool = False,
 ) -> dict:
-    """Create, verify, or recreate the isolated per-repo virtualenv inside the learner workspace."""
+    """Detect, verify, or recreate the language-scoped environment(s) for this repository."""
     session, plan, manifest = load_session_bundle(workspace_dir)
     ws = session["workspace_dir"]
+    clone_blobs = _load_config_blobs_from_clone(session["clone_dir"], manifest)
     req_spec: str | None = None
     req_source: str | None = None
+    explicit_python = bool(python_version)
     if python_version and python_version.strip().lower() != "auto":
         req_spec = python_version.strip()
         req_source = "user"
-    else:
-        clone_blobs = _load_config_blobs_from_clone(session["clone_dir"], manifest)
-        py_req = venv_mgr.detect_python_requirement(
-            ws,
-            clone_blobs=clone_blobs,
-            readme_context=plan.get("readme_context"),
-        )
-        if py_req:
-            req_spec = py_req["spec"]
-            req_source = py_req["source"]
 
-    info = venv_mgr.ensure_repo_venv(
+    info = env_mgr.ensure_repo_env(
         ws,
         manifest=manifest,
-        force_python=True,
+        clone_blobs=clone_blobs,
+        readme_context=plan.get("readme_context"),
+        force_python=explicit_python,
         required_python=req_spec,
         required_source=req_source,
         recreate=recreate,
     )
-    venv_mgr.ensure_workspace_vscode_settings(ws, info)
+    env_mgr.ensure_workspace_vscode_settings(ws, info)
     session["repo_env"] = info
     save_session_state(ws, session)
     return {"ok": bool(info.get("ready")), "repo_env": info, "roadmap": get_roadmap_state(ws)}
@@ -1086,16 +1082,21 @@ def install_session_deps(
     consent: bool,
     workspace_trust: bool,
     timeout_s: float = 300.0,
+    target: str | None = None,
 ) -> dict:
-    """Consent-gated install of repo dependencies strictly inside the isolated per-repo venv."""
+    """Consent-gated install of repo dependencies strictly inside the learner workspace."""
     session, _plan, manifest = load_session_bundle(workspace_dir)
     ws = session["workspace_dir"]
-    res = venv_mgr.install_repo_deps(
-        ws, consent=consent, workspace_trust=workspace_trust, timeout_s=timeout_s,
+    res = env_mgr.install_repo_deps(
+        ws, consent=consent, workspace_trust=workspace_trust, timeout_s=timeout_s, target=target,
     )
     if res.get("ok") and res.get("code") == "installed":
-        env_info = session.get("repo_env") or venv_mgr.ensure_repo_venv(ws, manifest=manifest)
+        env_info = session.get("repo_env") or env_mgr.ensure_repo_env(ws, manifest=manifest)
         env_info["deps_installed"] = True
+        for sub_env in env_info.get("environments") or []:
+            if target is None or sub_env.get("kind") == target:
+                if sub_env.get("can_install_deps"):
+                    sub_env["deps_installed"] = True
         session["repo_env"] = env_info
         save_session_state(ws, session)
     res["roadmap"] = get_roadmap_state(ws)

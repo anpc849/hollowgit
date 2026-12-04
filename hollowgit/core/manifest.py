@@ -259,6 +259,59 @@ def _tooling(manifest_files: dict[str, bytes], all_paths: set[str]) -> dict:
             "source": "tests/ (unittest discovery)",
             "confidence_bp": 8000,
         })
+
+    cmake = manifest_files.get("CMakeLists.txt")
+    if cmake:
+        build_commands.append({
+            "cwd": ".",
+            "command": "cmake -B build",
+            "source": "CMakeLists.txt",
+        })
+        build_commands.append({
+            "cwd": ".",
+            "command": "cmake --build build",
+            "source": "CMakeLists.txt",
+        })
+        if re.search(rb"\b(?:enable_testing|add_test)\s*\(", cmake, re.I):
+            test_commands.extend([
+                {
+                    "cwd": ".",
+                    "kind": "build",
+                    "command": "cmake -B build",
+                    "source": "CMakeLists.txt",
+                    "confidence_bp": 8500,
+                },
+                {
+                    "cwd": ".",
+                    "kind": "build",
+                    "command": "cmake --build build",
+                    "source": "CMakeLists.txt",
+                    "confidence_bp": 8500,
+                },
+                {
+                    "cwd": ".",
+                    "kind": "test",
+                    "command": "ctest --test-dir build --output-on-failure",
+                    "source": "CMakeLists.txt",
+                    "confidence_bp": 8500,
+                },
+            ])
+    else:
+        makefile = manifest_files.get("Makefile") or manifest_files.get("GNUmakefile")
+        if makefile:
+            build_commands.append({
+                "cwd": ".",
+                "command": "make",
+                "source": "Makefile",
+            })
+            if re.search(rb"^test\s*:", makefile, re.M):
+                test_commands.append({
+                    "cwd": ".",
+                    "kind": "test",
+                    "command": "make test",
+                    "source": "Makefile#test",
+                    "confidence_bp": 8500,
+                })
     return {
         "package_managers": package_managers,
         "test_commands": test_commands,
@@ -288,7 +341,7 @@ def _extract_cut_points(lang: str, data: bytes, symbols: list[dict], total_lines
         for sym in top_level:
             if 1 < sym["start_line"] <= total_lines:
                 candidates.setdefault(sym["start_line"], None)
-            if sym.get("kind") in {"class", "component", "interface"}:
+            if sym.get("kind") in {"class", "component", "interface", "struct", "namespace"}:
                 methods = [
                     s for s in symbols
                     if s.get("parent") == sym.get("name")
@@ -358,6 +411,8 @@ def build_manifest(
         e.path == ".gitmodules" for e in entries
     )
     paths = {e.path for e in entries}
+    cpp_only_exts = {".cpp", ".cc", ".cxx", ".c++", ".hpp", ".hh", ".hxx", ".h++", ".inl", ".ipp", ".tpp"}
+    has_cpp_sources = any(classify.ext(p) in cpp_only_exts for p in paths)
     adds, add_events = gitio.add_events(repo)
     renames = gitio.rename_events(repo)
     summaries = gitio.commit_summaries(repo)
@@ -438,6 +493,15 @@ def build_manifest(
             })
         cls = classify.classify(entry.path, data, mode=entry.mode)
         lang = classify.language(entry.path, data, cls)
+        if (
+            cls == "source"
+            and lang == parsers.C
+            and classify.ext(entry.path) == ".h"
+            and has_cpp_sources
+            and not parsers.parse_ok(data, parsers.C)[0]
+            and parsers.parse_ok(data, parsers.CPP)[0]
+        ):
+            lang = parsers.CPP
         role_name = classify.role(entry.path, cls)
         binary = classify.is_binary(data, entry.path)
         lines = 0 if binary else line_count(data)
@@ -458,6 +522,7 @@ def build_manifest(
         parser_info = None
         file_directives: list[dict] = []
         if cls == "source" and lang in {
+            parsers.C, parsers.CPP,
             parsers.PYTHON, parsers.JAVASCRIPT, parsers.TYPESCRIPT,
             parsers.TSX, "jsx", parsers.HTML, parsers.CSS,
         }:
@@ -665,7 +730,11 @@ def build_manifest(
         "files": files,
         "commit_summaries": summaries_out[:2000],
         "tooling": _tooling(
-            {p: blobs[p] for p in paths if p in {"package.json", "pyproject.toml", "pytest.ini", "tox.ini"}},
+            {
+                p: blobs[p]
+                for p in paths
+                if p in {"package.json", "pyproject.toml", "pytest.ini", "tox.ini", "CMakeLists.txt", "Makefile", "GNUmakefile"}
+            },
             paths,
         ),
         "limits": {

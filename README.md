@@ -46,6 +46,8 @@ HollowGit helps you do that by guiding you through rebuilding an open-source pro
 
 | Language | File extensions | Syntax-tree verification |
 | --- | --- | --- |
+| C | `.c`, `.h` | ✅ |
+| C++ | `.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`, `.h++`, `.inl`, `.ipp`, `.tpp`, `.h` | ✅ |
 | Python | `.py`, `.pyi` | ✅ |
 | HTML | `.html`, `.htm` | ✅ |
 | CSS | `.css` | ✅ |

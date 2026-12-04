@@ -18,7 +18,7 @@
 /hollowgit/core/hydrate.py @anpc849
 /hollowgit/core/milestones.py @anpc849
 /hollowgit/core/validate.py @anpc849
-/hollowgit/core/venv_mgr.py @anpc849
+/hollowgit/core/env/ @anpc849
 /hollowgit/client/bridge.py @anpc849
 /hollowgit/client/session.py @anpc849
 /hollowgit/client/url_check.py @anpc849

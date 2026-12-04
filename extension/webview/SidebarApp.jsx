@@ -10,7 +10,6 @@ import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Selector } from "@astryxdesign/core/Selector";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
-import { Switch } from "@astryxdesign/core/Switch";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import { Theme } from "@astryxdesign/core/theme";
@@ -629,11 +628,250 @@ function RoadmapCard({ roadmap, selectedTaskId, projectsCount, onAction }) {
   );
 }
 
+function EnvCheckList({ checks }) {
+  const list = Array.isArray(checks) ? checks : [];
+  if (list.length === 0) return null;
+  return (
+    <VStack gap={0.5}>
+      {list.map((c) => (
+        <div className="hg-env-row" key={c.id}>
+          <div className="hg-env-dot">
+            <StatusDot
+              variant={c.ok ? "success" : (c.required ? "error" : "neutral")}
+              label={c.ok ? "OK" : (c.required ? "Missing" : "Optional")}
+            />
+          </div>
+          <Text size="sm" color="secondary">
+            <Text size="sm" weight="medium">{c.label}: </Text>
+            {c.detail}
+          </Text>
+        </div>
+      ))}
+    </VStack>
+  );
+}
+
+function InstallHintRow({ hint, onAction }) {
+  if (!hint) return null;
+  return (
+    <div className="hg-row-between" style={{ alignItems: "center", gap: 6 }}>
+      <Text size="sm" color="secondary" style={{ flex: 1, minWidth: 0, wordBreak: "break-word" }}>
+        <Text weight="semibold" size="sm">Suggested install: </Text>
+        <Code>{hint}</Code>
+      </Text>
+      <Button
+        variant="ghost"
+        size="sm"
+        label="Copy"
+        onClick={() => onAction({ type: "copyText", text: hint })}
+      />
+    </div>
+  );
+}
+
+function ContainerConfigSubcard({ container }) {
+  if (!container || !Array.isArray(container.files) || container.files.length === 0) return null;
+  const dockerReady = Boolean(container.docker_ready);
+  return (
+    <div className="hg-subcard">
+      <div className="hg-row-between">
+        <Text size="base" weight="semibold">Container Config</Text>
+        <Badge
+          variant={dockerReady ? "success" : "neutral"}
+          label={dockerReady ? "Docker ready" : "Docker not found"}
+        />
+      </div>
+      <Text size="sm" color="secondary">
+        Detected: <Code>{container.files.join(", ")}</Code>
+      </Text>
+      <Text size="sm" color="secondary">
+        {dockerReady
+          ? `${container.docker_version || "Docker detected"} · Ready for devcontainer or containerized builds.`
+          : "Optional: install Docker if you want to build inside this repo's container or devcontainer."}
+      </Text>
+    </div>
+  );
+}
+
+function RepoEnvSubcard({ env, showPrereqs, readmeContext, onAction }) {
+  if (!env || !env.kind || env.kind === "none") return null;
+
+  const prereqs = showPrereqs && readmeContext && Array.isArray(readmeContext.prerequisites)
+    ? readmeContext.prerequisites
+    : [];
+
+  if (env.kind === "python") {
+    const depFiles = Array.isArray(env.dep_files) ? env.dep_files : [];
+    const showInstallDeps = env.can_install_deps !== false && depFiles.length > 0;
+    return (
+      <div className="hg-subcard">
+        <div className="hg-row-between">
+          <Text size="base" weight="semibold">{env.label || "Isolated Repo Env"}</Text>
+          <Badge
+            variant={env.ready && env.path ? (env.version_match === false ? "warning" : "success") : "error"}
+            label={env.ready && env.path
+              ? `${env.python_version ? `Python ${env.python_version}` : "Python"} (${env.creator || "venv"})`
+              : "not ready"}
+          />
+        </div>
+        <Text size="sm" color="secondary">
+          Path: <Code>.hollowgit/venv</Code>
+          {env.required_python ? (
+            <> · Required: <Code>{env.required_python}</Code> ({env.required_source || "repo"})</>
+          ) : null}
+          {" · "}Deps: {depFiles.join(", ") || "none detected"}
+        </Text>
+        <EnvCheckList checks={env.checks} />
+        {prereqs.length > 0 ? (
+          <Text size="sm" color="secondary">
+            <Text weight="semibold" size="sm">README prerequisites: </Text>
+            {prereqs.join("; ")}
+          </Text>
+        ) : null}
+        {env.required_python && env.version_match === false ? (
+          <Banner
+            status="warning"
+            title="Python version mismatch"
+            description={`Click Change Python (with uv installed) to recreate venv with ${env.required_python}.`}
+          />
+        ) : null}
+        <InstallHintRow hint={env.install_hint} onAction={onAction} />
+        <div className="hg-wrap">
+          <Button variant="secondary" size="sm" label="Open Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
+          {showInstallDeps ? (
+            <Button variant="secondary" size="sm" label="Install Deps" onClick={() => onAction({ type: "installRepoDeps", target: "python" })} />
+          ) : null}
+          <Button variant="secondary" size="sm" label="Change Python" onClick={() => onAction({ type: "changePythonVersion" })} />
+        </div>
+      </div>
+    );
+  }
+
+  if (env.kind === "c_cpp") {
+    const stds = [env.cpp_standard, env.c_standard].filter(Boolean).join(" / ");
+    return (
+      <div className="hg-subcard">
+        <div className="hg-row-between">
+          <Text size="base" weight="semibold">{env.label || "C/C++ Toolchain"}</Text>
+          <Badge
+            variant={env.ready ? "success" : "warning"}
+            label={env.summary || (env.ready ? "ready" : "missing tools")}
+          />
+        </div>
+        <Text size="sm" color="secondary">
+          Build: <Code>{(env.dep_files || []).join(", ") || env.build_system || "compiler"}</Code>
+          {stds ? (
+            <> · Standard: <Code>{stds}</Code>{env.standard_source ? ` (${env.standard_source})` : ""}</>
+          ) : null}
+          {env.required_cmake ? (
+            <> · CMake: <Code>{env.required_cmake}</Code></>
+          ) : null}
+        </Text>
+        <EnvCheckList checks={env.checks} />
+        {prereqs.length > 0 ? (
+          <Text size="sm" color="secondary">
+            <Text weight="semibold" size="sm">README prerequisites: </Text>
+            {prereqs.join("; ")}
+          </Text>
+        ) : null}
+        {env.warning ? (
+          <Banner
+            status="warning"
+            title="C/C++ toolchain incomplete"
+            description={env.warning}
+          />
+        ) : null}
+        <InstallHintRow hint={env.install_hint} onAction={onAction} />
+        <div className="hg-wrap">
+          <Button variant="secondary" size="sm" label="Open Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
+          <Button variant="secondary" size="sm" label="Re-detect Toolchain" onClick={() => onAction({ type: "refreshRepoEnv" })} />
+        </div>
+      </div>
+    );
+  }
+
+  if (env.kind === "js_ts_jsx_tsx") {
+    const depFiles = Array.isArray(env.dep_files) ? env.dep_files : [];
+    return (
+      <div className="hg-subcard">
+        <div className="hg-row-between">
+          <Text size="base" weight="semibold">{env.label || "Node.js / JS Toolchain"}</Text>
+          <Badge
+            variant={env.ready ? (env.version_match === false ? "warning" : "success") : "error"}
+            label={env.summary || (env.ready ? "ready" : "not ready")}
+          />
+        </div>
+        <Text size="sm" color="secondary">
+          Package manager: <Code>{env.package_manager || "npm"}</Code>
+          {env.required_node ? (
+            <> · Required Node: <Code>{env.required_node}</Code> ({env.required_source || "repo"})</>
+          ) : null}
+          {" · "}Deps: {depFiles.join(", ") || "none detected"}
+        </Text>
+        <EnvCheckList checks={env.checks} />
+        {prereqs.length > 0 ? (
+          <Text size="sm" color="secondary">
+            <Text weight="semibold" size="sm">README prerequisites: </Text>
+            {prereqs.join("; ")}
+          </Text>
+        ) : null}
+        {env.warning ? (
+          <Banner
+            status="warning"
+            title="Node.js toolchain warning"
+            description={env.warning}
+          />
+        ) : null}
+        <InstallHintRow hint={env.install_hint} onAction={onAction} />
+        <div className="hg-wrap">
+          <Button variant="secondary" size="sm" label="Open Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
+          {env.can_install_deps ? (
+            <Button variant="secondary" size="sm" label="Install Deps" onClick={() => onAction({ type: "installRepoDeps", target: "js_ts_jsx_tsx" })} />
+          ) : null}
+          <Button variant="secondary" size="sm" label="Re-detect" onClick={() => onAction({ type: "refreshRepoEnv" })} />
+        </div>
+      </div>
+    );
+  }
+
+  if (env.kind === "static_web") {
+    return (
+      <div className="hg-subcard">
+        <div className="hg-row-between">
+          <Text size="base" weight="semibold">{env.label || "Static Web (HTML / CSS)"}</Text>
+          <Badge variant="success" label="Ready" />
+        </div>
+        <Text size="sm" color="secondary">
+          {env.summary || "No extra runtime required"} — edit HTML/CSS files directly and preview in a browser.
+        </Text>
+        {prereqs.length > 0 ? (
+          <Text size="sm" color="secondary">
+            <Text weight="semibold" size="sm">README prerequisites: </Text>
+            {prereqs.join("; ")}
+          </Text>
+        ) : null}
+        <div className="hg-wrap">
+          <Button variant="secondary" size="sm" label="Open Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+}
+
 function EnvironmentCard({ preflight, repoEnv, readmeContext, onAction }) {
-  const ready = preflight ? Boolean(preflight.ready) : true;
+  const coreReady = preflight ? Boolean(preflight.ready) : true;
   const missing = preflight ? Number(preflight.missingCount || 0) : 0;
   const checks = (preflight && preflight.checks) || [];
   const okCount = checks.filter((c) => c.ok).length;
+
+  const repoEnvs = repoEnv && Array.isArray(repoEnv.environments) && repoEnv.environments.length > 0
+    ? repoEnv.environments
+    : (repoEnv && repoEnv.kind && repoEnv.kind !== "none" ? [repoEnv] : []);
+  const repoEnvReady = repoEnvs.every((e) => e.ready !== false);
+  const overallReady = coreReady && repoEnvReady;
+  const containerInfo = repoEnv && repoEnv.container ? repoEnv.container : null;
 
   return (
     <Card padding={3} elevation="low">
@@ -641,82 +879,52 @@ function EnvironmentCard({ preflight, repoEnv, readmeContext, onAction }) {
         <div className="hg-row-between">
           <span className="hg-kicker">Environment &amp; Isolation</span>
           <div className="hg-row">
-            <Badge variant={ready ? "success" : "error"} label={ready ? "Ready" : `${missing} missing`} />
+            <Badge
+              variant={overallReady ? "success" : (coreReady ? "warning" : "error")}
+              label={overallReady ? "Ready" : (coreReady ? "Repo tools needed" : `${missing} missing`)}
+            />
             <Button variant="ghost" size="sm" label="Re-check" onClick={() => onAction({ type: "checkEnvironment" })} />
           </div>
         </div>
 
-        <Collapsible
-          defaultIsOpen={!ready}
-          trigger={(
-            <Text size="sm" color="secondary">
-              Local tools ({checks.length > 0 ? `${okCount}/${checks.length} OK` : "click Re-check"})
-            </Text>
-          )}
-        >
-          <VStack gap={1} paddingBlockStart={1}>
-            {checks.length > 0 ? (
-              checks.map((c) => (
-                <div className="hg-env-row" key={c.id}>
-                  <div className="hg-env-dot">
-                    <StatusDot
-                      variant={c.ok ? "success" : (c.required ? "error" : "neutral")}
-                      label={c.ok ? "OK" : (c.required ? "Missing" : "Optional")}
-                    />
-                  </div>
-                  <VStack gap={0.5} style={{ flex: 1, minWidth: 0 }}>
-                    <Text size="base" weight="medium">
-                      {c.label}
-                      {!c.required ? <Text size="sm" color="secondary"> (optional)</Text> : null}
-                    </Text>
-                    <Text size="sm" color="secondary">{c.detail}</Text>
-                  </VStack>
+        <Text size="sm" color="secondary">
+          Core tools ({checks.length > 0 ? `${okCount}/${checks.length} OK` : "click Re-check"})
+        </Text>
+        <VStack gap={1}>
+          {checks.length > 0 ? (
+            checks.map((c) => (
+              <div className="hg-env-row" key={c.id}>
+                <div className="hg-env-dot">
+                  <StatusDot
+                    variant={c.ok ? "success" : (c.required ? "error" : "neutral")}
+                    label={c.ok ? "OK" : (c.required ? "Missing" : "Optional")}
+                  />
                 </div>
-              ))
-            ) : (
-              <Text size="sm" color="secondary">Click Re-check to inspect local tools.</Text>
-            )}
-          </VStack>
-        </Collapsible>
+                <VStack gap={0.5} style={{ flex: 1, minWidth: 0 }}>
+                  <Text size="base" weight="medium">
+                    {c.label}
+                    {!c.required ? <Text size="sm" color="secondary"> (optional)</Text> : null}
+                  </Text>
+                  <Text size="sm" color="secondary">{c.detail}</Text>
+                </VStack>
+              </div>
+            ))
+          ) : (
+            <Text size="sm" color="secondary">Click Re-check to inspect local tools.</Text>
+          )}
+        </VStack>
 
-        {repoEnv && repoEnv.kind === "python" ? (
-          <div className="hg-subcard">
-            <div className="hg-row-between">
-              <Text size="base" weight="semibold">Isolated Repo Env</Text>
-              <Badge
-                variant={repoEnv.ready && repoEnv.path ? (repoEnv.version_match === false ? "warning" : "success") : "error"}
-                label={repoEnv.ready && repoEnv.path
-                  ? `${repoEnv.python_version ? `Python ${repoEnv.python_version}` : "Python"} (${repoEnv.creator || "venv"})`
-                  : "not ready"}
-              />
-            </div>
-            <Text size="sm" color="secondary">
-              Path: <Code>.hollowgit/venv</Code>
-              {repoEnv.required_python ? (
-                <> · Required: <Code>{repoEnv.required_python}</Code> ({repoEnv.required_source || "repo"})</>
-              ) : null}
-              {" · "}Deps: {(repoEnv.dep_files || []).join(", ") || "none detected"}
-            </Text>
-            {readmeContext && Array.isArray(readmeContext.prerequisites) && readmeContext.prerequisites.length > 0 ? (
-              <Text size="sm" color="secondary">
-                <Text weight="semibold" size="sm">README prerequisites: </Text>
-                {readmeContext.prerequisites.join("; ")}
-              </Text>
-            ) : null}
-            {repoEnv.required_python && repoEnv.version_match === false ? (
-              <Banner
-                status="warning"
-                title="Python version mismatch"
-                description={`Click Change Python (with uv installed) to recreate venv with ${repoEnv.required_python}.`}
-              />
-            ) : null}
-            <div className="hg-wrap">
-              <Button variant="secondary" size="sm" label="Open Terminal" onClick={() => onAction({ type: "openIsolatedTerminal" })} />
-              <Button variant="secondary" size="sm" label="Install Deps" onClick={() => onAction({ type: "installRepoDeps" })} />
-              <Button variant="secondary" size="sm" label="Change Python" onClick={() => onAction({ type: "changePythonVersion" })} />
-            </div>
-          </div>
-        ) : null}
+        {repoEnvs.map((envItem, idx) => (
+          <RepoEnvSubcard
+            key={`${envItem.kind}-${idx}`}
+            env={envItem}
+            showPrereqs={idx === 0}
+            readmeContext={readmeContext}
+            onAction={onAction}
+          />
+        ))}
+
+        <ContainerConfigSubcard container={containerInfo} />
       </VStack>
     </Card>
   );
@@ -733,9 +941,7 @@ function SettingsView(props) {
     llmBaseUrl = "",
     hasApiKey = false,
     vscodeLmModels = [],
-    serverUrl = "local",
     settingsTab = "ai",
-    fileCompletionSound = true,
     onAction,
   } = props;
 
@@ -759,7 +965,6 @@ function SettingsView(props) {
   const isVscodeLm = activeProviderMeta.id === "vscode-lm";
   const effectiveModel = llmModel || activeProviderMeta.defaultModel || "provider default";
   const effectiveBaseUrl = llmBaseUrl || activeProviderMeta.defaultBaseUrl || "not set";
-  const isLocalMode = !serverUrl || ["local", "direct", "in-process"].includes(String(serverUrl).trim().toLowerCase());
 
   const keyBadgeProps = isVscodeLm
     ? (vscodeLmModels.length > 0
@@ -940,50 +1145,12 @@ function SettingsView(props) {
       ) : null}
 
       {activeTab === "system" ? (
-        <>
-          <Card padding={3} elevation="low">
-            <Switch
-              label="File completion sound"
-              size="sm"
-              width="100%"
-              labelPosition="start"
-              labelSpacing="spread"
-              value={fileCompletionSound}
-              onChange={(enabled) => onAction({ type: "setFileCompletionSound", value: enabled })}
-            />
-          </Card>
-
-          <EnvironmentCard
-            preflight={preflight}
-            repoEnv={repoEnv}
-            readmeContext={roadmap ? roadmap.readme_context : null}
-            onAction={onAction}
-          />
-
-          <Card padding={3} elevation="low">
-            <Collapsible
-              defaultIsOpen={!isLocalMode}
-              trigger={(
-                <div className="hg-phase-trigger">
-                  <span className="hg-kicker">Advanced · Planning Mode</span>
-                  <Badge
-                    variant={isLocalMode ? "success" : "info"}
-                    label={isLocalMode ? "Local-First" : "Self-Hosted"}
-                  />
-                </div>
-              )}
-            >
-              <VStack gap={1.5} paddingBlockStart={2}>
-                <Text size="sm" color="secondary">
-                  Target: <Code>{isLocalMode ? "local (in-process)" : serverUrl}</Code>
-                </Text>
-                <div className="hg-wrap">
-                  <Button variant="secondary" size="sm" label="Change Server Mode" onClick={() => onAction({ type: "editServerUrl" })} />
-                </div>
-              </VStack>
-            </Collapsible>
-          </Card>
-        </>
+        <EnvironmentCard
+          preflight={preflight}
+          repoEnv={repoEnv}
+          readmeContext={roadmap ? roadmap.readme_context : null}
+          onAction={onAction}
+        />
       ) : null}
     </VStack>
   );
