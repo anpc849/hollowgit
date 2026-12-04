@@ -1172,10 +1172,15 @@ function createController(vscode, context, overrides = {}) {
 
   async function checkEnvironment(showNotification = false) {
     const rt = resolveBridgeRuntimeConfig();
+    const activeProv = currentLlmProvider();
+    const customCliPath = currentLlmCliPath();
+    const cliPaths = isCliProvider(activeProv) && customCliPath ? { [activeProv]: customCliPath } : {};
     lastPreflight = await preflightRunner({
       pythonPath: rt.pythonPath,
       projectRoot: rt.projectRoot,
       serverUrl: currentServerUrl(),
+      cliPaths,
+      probeCliFn: cliProber,
     });
     const ws = workspaceRoot();
     let repoEnvWarning = "";

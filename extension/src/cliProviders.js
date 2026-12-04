@@ -213,6 +213,48 @@ function parseModelListOutput(stdout) {
   return models;
 }
 
+const AUTH_FAIL_RE = /not\s+logged\s+in|login\s+required|please\s+(?:log\s*in|sign\s*in)|unauthenticated|unauthorized|authentication\s+(?:failed|required)|401\b/i;
+
+function parseOpenCodeAuthCount(stdout) {
+  const trimmed = String(stdout || "").trim();
+  if (!trimmed) return 0;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) return parsed.length;
+    if (parsed && typeof parsed === "object") {
+      if (Array.isArray(parsed.credentials)) return parsed.credentials.length;
+      if (Array.isArray(parsed.integrations)) return parsed.integrations.length;
+      if (Array.isArray(parsed.providers)) return parsed.providers.length;
+      return Object.keys(parsed).length;
+    }
+  } catch {
+    // Plain-text fallback below.
+  }
+  if (/no\s+(?:stored\s+|configured\s+)?(?:credentials|integrations|accounts|auth)|^\s*0\s+credentials\b/i.test(trimmed)) {
+    return 0;
+  }
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^[-=─]+$/.test(l) && !/^(provider|integration|credentials|stored)\b/i.test(l));
+  return lines.length;
+}
+
+function hasAnyOpenCodeEnvKey(env) {
+  const keys = [
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+  ];
+  return keys.some((k) => Boolean(env && env[k]));
+}
+
 async function probeCliProvider(provider, options = {}) {
   const spec = getCliProviderSpec(provider);
   const platform = options.platform || process.platform;
@@ -277,13 +319,53 @@ async function probeCliProvider(provider, options = {}) {
       const loginRes = await runQuickCli(binPath, ["login", "status"], { ...options, platform, env });
       const combined = `${loginRes.stdout}\n${loginRes.stderr}`.trim();
       const firstLine = combined.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "";
-      if (loginRes.ok && !/not\s+logged\s+in/i.test(combined)) {
+      if (loginRes.ok && !AUTH_FAIL_RE.test(combined)) {
         authOk = true;
         detail = [versionLine, firstLine || "signed in"].filter(Boolean).join(" · ");
-      } else if (/not\s+logged\s+in|login\s+required|unauthenticated/i.test(combined)) {
+      } else if (AUTH_FAIL_RE.test(combined)) {
         authOk = false;
-        detail = `Not signed in to Codex CLI. ${spec.loginHint}`;
+        detail = `${versionLine ? `${versionLine} · ` : ""}Not signed in to Codex CLI. ${spec.loginHint}`;
       }
+    }
+  } else if (spec.id === "antigravity") {
+    const modelsRes = await runQuickCli(binPath, ["models"], { ...options, platform, env });
+    const combined = `${modelsRes.stdout}\n${modelsRes.stderr}`.trim();
+    if (modelsRes.ok) {
+      const models = parseModelListOutput(modelsRes.stdout);
+      authOk = true;
+      detail = models.length > 0
+        ? `${versionLine || "agy"} · signed in (${models.length} model(s))`
+        : `${versionLine || "agy"} · signed in`;
+    } else if (AUTH_FAIL_RE.test(combined)) {
+      authOk = false;
+      detail = `${versionLine ? `${versionLine} · ` : ""}Not signed in to Antigravity CLI. ${spec.loginHint}`;
+    } else if (env.GEMINI_API_KEY) {
+      authOk = true;
+      detail = `${versionLine || "agy"} · GEMINI_API_KEY configured`;
+    }
+  } else if (spec.id === "opencode") {
+    let authRes = await runQuickCli(binPath, ["auth", "list", "--format", "json"], { ...options, platform, env });
+    if (!authRes.ok && /unknown\s+flag|unrecognized|invalid\s+option/i.test(`${authRes.stdout}\n${authRes.stderr}`)) {
+      authRes = await runQuickCli(binPath, ["auth", "list"], { ...options, platform, env });
+    }
+    if (authRes.ok) {
+      const count = parseOpenCodeAuthCount(authRes.stdout);
+      if (count > 0) {
+        authOk = true;
+        detail = `${versionLine || "opencode"} · signed in (${count} provider(s))`;
+      } else if (hasAnyOpenCodeEnvKey(env)) {
+        authOk = true;
+        detail = `${versionLine || "opencode"} · API key env configured`;
+      } else {
+        authOk = false;
+        detail = `${versionLine ? `${versionLine} · ` : ""}No providers signed in. ${spec.loginHint}`;
+      }
+    } else if (AUTH_FAIL_RE.test(`${authRes.stdout}\n${authRes.stderr}`)) {
+      authOk = false;
+      detail = `${versionLine ? `${versionLine} · ` : ""}Not signed in to OpenCode. ${spec.loginHint}`;
+    } else if (hasAnyOpenCodeEnvKey(env)) {
+      authOk = true;
+      detail = `${versionLine || "opencode"} · API key env configured`;
     }
   }
 
@@ -322,6 +404,7 @@ module.exports = {
   getInstallHint,
   resolveCliBinary,
   parseModelListOutput,
+  parseOpenCodeAuthCount,
   probeCliProvider,
   listCliModels,
 };

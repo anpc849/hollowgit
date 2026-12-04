@@ -2,6 +2,7 @@
 
 const { execFile } = require("child_process");
 const path = require("path");
+const { CLI_PROVIDER_SPECS, probeCliProvider } = require("./cliProviders");
 const { defaultPythonBinary } = require("./pathUtils");
 const { validateHttpEndpointUrl } = require("./urlValidator");
 
@@ -49,12 +50,51 @@ async function probeServer(serverUrl) {
   }
 }
 
+function formatOptionalCliCheck(providerId, probeRes) {
+  const spec = CLI_PROVIDER_SPECS[providerId];
+  const label = spec ? spec.label : providerId;
+  if (probeRes && probeRes.ok) {
+    return {
+      id: providerId,
+      label,
+      required: false,
+      ok: true,
+      status: "ok",
+      detail: probeRes.detail || "ready",
+    };
+  }
+  if (probeRes && probeRes.installed && probeRes.authOk === false) {
+    return {
+      id: providerId,
+      label,
+      required: false,
+      ok: false,
+      status: "warning",
+      detail: probeRes.detail || `installed, sign in required (${spec ? spec.loginHint : ""})`,
+    };
+  }
+  return {
+    id: providerId,
+    label,
+    required: false,
+    ok: false,
+    status: "optional",
+    detail: `optional (install '${spec ? spec.binary : providerId}' for ${label} LLM teaching)`,
+  };
+}
+
 /**
  * Run core pre-flight checks required for ALL HollowGit repositories.
  * Per-language toolchains (Python venv, C/C++ compilers/build tools, Node.js/npm)
  * are detected on demand based on the opened repository's languages.
  */
-async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectRoot = "", serverUrl = "local" } = {}) {
+async function runPreflightChecks({
+  pythonPath = defaultPythonBinary(),
+  projectRoot = "",
+  serverUrl = "local",
+  cliPaths = {},
+  probeCliFn = probeCliProvider,
+} = {}) {
   const pyEnv = { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
   if (projectRoot) {
     pyEnv.PYTHONPATH = pyEnv.PYTHONPATH
@@ -62,7 +102,7 @@ async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectR
       : projectRoot;
   }
 
-  const [gitRes, ghRes, dockerRes, pyRes, tsRes, srvRes] = await Promise.all([
+  const [gitRes, ghRes, dockerRes, pyRes, tsRes, srvRes, agyRes, codexRes, ocRes] = await Promise.all([
     probeCommand("git", ["--version"], process.env),
     probeCommand("gh", ["--version"], process.env),
     probeCommand("docker", ["--version"], process.env),
@@ -73,6 +113,9 @@ async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectR
       pyEnv,
     ),
     probeServer(serverUrl),
+    probeCliFn("antigravity", { cliPath: (cliPaths && cliPaths.antigravity) || "" }),
+    probeCliFn("codex", { cliPath: (cliPaths && cliPaths.codex) || "" }),
+    probeCliFn("opencode", { cliPath: (cliPaths && cliPaths.opencode) || "" }),
   ]);
 
   const checks = [
@@ -118,6 +161,9 @@ async function runPreflightChecks({ pythonPath = defaultPythonBinary(), projectR
       ok: dockerRes.ok,
       detail: dockerRes.ok ? dockerRes.detail : "optional (for devcontainers and containerized builds)",
     },
+    formatOptionalCliCheck("antigravity", agyRes),
+    formatOptionalCliCheck("codex", codexRes),
+    formatOptionalCliCheck("opencode", ocRes),
   ];
 
   const missingRequired = checks.filter((c) => c.required && !c.ok);

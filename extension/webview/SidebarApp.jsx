@@ -1027,8 +1027,8 @@ function EnvironmentCard({ preflight, repoEnv, readmeContext, onAction }) {
               <div className="hg-env-row" key={c.id}>
                 <div className="hg-env-dot">
                   <StatusDot
-                    variant={c.ok ? "success" : (c.required ? "error" : "neutral")}
-                    label={c.ok ? "OK" : (c.required ? "Missing" : "Optional")}
+                    variant={c.ok ? "success" : (c.required ? "error" : (c.status === "warning" ? "warning" : "neutral"))}
+                    label={c.ok ? "OK" : (c.required ? "Missing" : (c.status === "warning" ? "Sign in required" : "Optional"))}
                   />
                 </div>
                 <VStack gap={0.5} style={{ flex: 1, minWidth: 0 }}>

@@ -2883,9 +2883,112 @@ test("Local CLI LLM providers (Antigravity, Codex, OpenCode): probing, env wirin
     assert.equal(missingAgy.installed, false);
     assert.equal(missingAgy.ok, false);
     assert.ok(missingAgy.installHint.length > 0);
+
+    // Antigravity auth probe via `agy models` (signed in vs unauthenticated)
+    const fakeAgy = path.join(tmpBinDir, process.platform === "win32" ? "agy.exe" : "agy");
+    fs.writeFileSync(fakeAgy, "#!/bin/sh\n");
+    const agySignedIn = await probeCliProvider("antigravity", {
+      cliPath: fakeAgy,
+      env: {},
+      execFileFn(_bin, args, _opts, cb) {
+        if (args[0] === "--version") return cb(null, "agy 1.2.0\n", "");
+        if (args[0] === "models") return cb(null, "gemini-2.5-flash\ngemini-2.5-pro\n", "");
+        return cb(null, "", "");
+      },
+    });
+    assert.equal(agySignedIn.ok, true);
+    assert.equal(agySignedIn.authOk, true);
+    assert.match(agySignedIn.detail, /signed in \(2 model\(s\)\)/);
+
+    const agyLoggedOut = await probeCliProvider("antigravity", {
+      cliPath: fakeAgy,
+      env: {},
+      execFileFn(_bin, args, _opts, cb) {
+        if (args[0] === "--version") return cb(null, "agy 1.2.0\n", "");
+        if (args[0] === "models") return cb(Object.assign(new Error("exit 1"), { code: 1 }), "", "Unauthenticated: please sign in\n");
+        return cb(null, "", "");
+      },
+    });
+    assert.equal(agyLoggedOut.installed, true);
+    assert.equal(agyLoggedOut.authOk, false);
+    assert.equal(agyLoggedOut.ok, false);
+    assert.match(agyLoggedOut.detail, /not signed in/i);
+
+    // OpenCode auth probe via `opencode auth list --format json` (signed in vs empty vs API key env)
+    const fakeOc = path.join(tmpBinDir, process.platform === "win32" ? "opencode.exe" : "opencode");
+    fs.writeFileSync(fakeOc, "#!/bin/sh\n");
+    const ocSignedIn = await probeCliProvider("opencode", {
+      cliPath: fakeOc,
+      env: {},
+      execFileFn(_bin, args, _opts, cb) {
+        if (args[0] === "--version") return cb(null, "opencode 1.0.0\n", "");
+        if (args[0] === "auth") return cb(null, '[{"provider":"openai"},{"provider":"openrouter"}]\n', "");
+        return cb(null, "", "");
+      },
+    });
+    assert.equal(ocSignedIn.ok, true);
+    assert.equal(ocSignedIn.authOk, true);
+    assert.match(ocSignedIn.detail, /signed in \(2 provider\(s\)\)/);
+
+    const ocEmpty = await probeCliProvider("opencode", {
+      cliPath: fakeOc,
+      env: {},
+      execFileFn(_bin, args, _opts, cb) {
+        if (args[0] === "--version") return cb(null, "opencode 1.0.0\n", "");
+        if (args[0] === "auth") return cb(null, "[]\n", "");
+        return cb(null, "", "");
+      },
+    });
+    assert.equal(ocEmpty.installed, true);
+    assert.equal(ocEmpty.authOk, false);
+    assert.equal(ocEmpty.ok, false);
+    assert.match(ocEmpty.detail, /opencode auth login/i);
+
+    const ocEnvKey = await probeCliProvider("opencode", {
+      cliPath: fakeOc,
+      env: { OPENAI_API_KEY: "sk-test-placeholder" },
+      execFileFn(_bin, args, _opts, cb) {
+        if (args[0] === "--version") return cb(null, "opencode 1.0.0\n", "");
+        if (args[0] === "auth") return cb(null, "[]\n", "");
+        return cb(null, "", "");
+      },
+    });
+    assert.equal(ocEnvKey.ok, true);
+    assert.equal(ocEnvKey.authOk, true);
   } finally {
     fs.rmSync(tmpBinDir, { recursive: true, force: true });
   }
+
+  // 3b. Settings -> System preflight includes Antigravity, Codex, and OpenCode as optional checks (like Docker)
+  const { runPreflightChecks } = require("../src/preflight");
+  const preflightRes = await runPreflightChecks({
+    serverUrl: "local",
+    async probeCliFn(prov) {
+      if (prov === "antigravity") {
+        return { ok: true, installed: true, authOk: true, detail: "agy 1.2.0 · signed in (2 model(s))" };
+      }
+      if (prov === "codex") {
+        return { ok: false, installed: true, authOk: false, detail: "codex-cli 0.99.0 · Not signed in to Codex CLI. Run 'codex login'." };
+      }
+      return { ok: false, installed: false, authOk: null, detail: "OpenCode CLI not found on PATH." };
+    },
+  });
+  const agyChk = preflightRes.checks.find((c) => c.id === "antigravity");
+  const codexChk = preflightRes.checks.find((c) => c.id === "codex");
+  const ocChk = preflightRes.checks.find((c) => c.id === "opencode");
+  assert.ok(agyChk && agyChk.required === false && agyChk.ok === true && agyChk.status === "ok");
+  assert.ok(codexChk && codexChk.required === false && codexChk.ok === false && codexChk.status === "warning");
+  assert.ok(ocChk && ocChk.required === false && ocChk.ok === false && ocChk.status === "optional");
+
+  const sysHtml = renderSidebarHtml({
+    settingsOpen: true,
+    settingsTab: "system",
+    preflight: { ...preflightRes, ready: true, missingCount: 0 },
+  });
+  assert.match(sysHtml, /Antigravity CLI \(agy\)/);
+  assert.match(sysHtml, /OpenAI Codex CLI \(codex\)/);
+  assert.match(sysHtml, /OpenCode CLI \(opencode\)/);
+  assert.match(sysHtml, /Not signed in to Codex CLI/);
 
   // 4. Controller integration: setLlmProvider, checkLlmReady, buildLlmEnv, editLlmModel, editLlmCliPath
   let quickPickItems = null;
