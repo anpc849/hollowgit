@@ -14,7 +14,6 @@ from hollowgit.core.sample import build_sample_repo
 from hollowgit.server.app import AicoreService, ServerConfig, create_http_server
 from hollowgit.server.cli_llm import (
     CLI_BATCH_SIZE,
-    CLI_BATCH_TIMEOUT_S,
     CLI_MAX_WORKERS,
     CliProviderError,
     call_cli_chat,
@@ -93,8 +92,10 @@ class CliLlmTests(unittest.TestCase):
         self.assertEqual(cfg.model, "")
         self.assertFalse(cfg.requires_api_key)
         self.assertEqual(cfg.batch_size, CLI_BATCH_SIZE)
+        self.assertEqual(cfg.batch_size, 8)
+        self.assertEqual(cfg.reasoning_effort, "medium")
         self.assertEqual(cfg.max_workers, CLI_MAX_WORKERS)
-        self.assertEqual(cfg.timeout_s, CLI_BATCH_TIMEOUT_S)
+        self.assertIsNone(cfg.timeout_s)
 
         # Env resolution supports cli_path, timeout, max_workers, and model.
         env_cfg = resolve_llm_config_from_env({
@@ -110,6 +111,13 @@ class CliLlmTests(unittest.TestCase):
         self.assertEqual(env_cfg.cli_path, "/custom/bin/opencode")
         self.assertEqual(env_cfg.timeout_s, 95.0)
         self.assertEqual(env_cfg.max_workers, 2)
+        self.assertEqual(resolve_llm_config_from_env({
+            "HOLLOWGIT_LLM_PROVIDER": "codex", "HOLLOWGIT_CODEX_REASONING_EFFORT": "low",
+        }).reasoning_effort, "low")
+        self.assertEqual(resolve_llm_config_from_env({
+            "HOLLOWGIT_LLM_PROVIDER": "codex", "HOLLOWGIT_CODEX_REASONING_EFFORT": "low",
+            "HOLLOWGIT_LLM_REASONING_EFFORT": "high",
+        }).reasoning_effort, "high")
 
         # "auto" must never implicitly enable a local CLI provider.
         auto_cfg = resolve_llm_config_from_env({})
@@ -248,8 +256,10 @@ class CliLlmTests(unittest.TestCase):
             self.assertIn("--sandbox", captured["argv"])
             self.assertIn("--model", captured["argv"])
             self.assertIn("gemini-2.5-flash", captured["argv"])
+            self.assertEqual(captured["argv"][captured["argv"].index("--effort") + 1], "medium")
             self.assertNotIn("SYS_PROMPT", " ".join(captured["argv"]))
             self.assertIn("SYS_PROMPT", captured["stdin"])
+            self.assertEqual(captured["timeout"], 45.0)
             self.assertIn('{"hello": "world"}', captured["stdin"])
             self.assertNotIn("HOLLOWGIT_LLM_API_KEY", captured["env"])
 
@@ -273,6 +283,7 @@ class CliLlmTests(unittest.TestCase):
                     '{"tasks": [1]}',
                     model="gpt-5.3-codex",
                     cli_path=fake_bin,
+                    reasoning_effort="high",
                 )
             self.assertEqual(content, '{"tasks": []}')
             self.assertEqual((it, ot), (222, 33))
@@ -283,13 +294,14 @@ class CliLlmTests(unittest.TestCase):
             self.assertIn("read-only", codex_cap["argv"])
             self.assertIn("--json", codex_cap["argv"])
             self.assertEqual(codex_cap["argv"][-1], "-")
+            self.assertIn('model_reasoning_effort="high"', codex_cap["argv"])
             self.assertIn("SYS_CODEX", codex_cap["stdin"])
 
             # C. OpenCode invocation check (denies ALL tools via OPENCODE_PERMISSION)
             oc_cap = {}
 
             def oc_handler(argv, cwd, env, stdin_bytes, timeout):
-                oc_cap.update(argv=argv, cwd=cwd, env=env, stdin=stdin_bytes.decode("utf-8"))
+                oc_cap.update(argv=argv, cwd=cwd, env=env, stdin=stdin_bytes.decode("utf-8"), timeout=timeout)
                 self.assertEqual(os.listdir(cwd), [])
                 lines = [
                     json.dumps({"type": "text", "part": {"type": "text", "text": '{"phases": []}'}}),
@@ -314,8 +326,22 @@ class CliLlmTests(unittest.TestCase):
             self.assertIn("--archived", oc_cap["argv"])
             self.assertIn("--server", oc_cap["argv"])
             self.assertIn("http://127.0.0.1:4096", oc_cap["argv"])
+            self.assertIn("openai/gpt-4o#medium", oc_cap["argv"])
+            self.assertIsNone(oc_cap["timeout"])
             self.assertEqual(oc_cap["env"]["OPENCODE_PERMISSION"], '{"*":"deny"}')
             self.assertEqual(oc_cap["env"]["OPENCODE_DISABLE_DEFAULT_PLUGINS"], "true")
+
+    def test_opencode_unknown_variant_uses_configured_model(self):
+        with mock.patch("hollowgit.server.cli_llm.resolve_cli_binary", return_value="fake-opencode"), mock.patch(
+            "hollowgit.server.cli_llm._run_cli_subprocess",
+            side_effect=[
+                (1, "", "Unknown variant: medium"),
+                (0, '{"type":"text","part":{"type":"text","text":"{}"}}', ""),
+            ],
+        ) as run:
+            self.assertEqual(call_cli_chat("opencode", "SYS", "USER", model="demo/reasoning#balanced")[0], "{}")
+        self.assertIn("demo/reasoning#medium", run.call_args_list[0].args[0])
+        self.assertIn("demo/reasoning#balanced", run.call_args_list[1].args[0])
 
     def test_cli_failfast_on_auth_quota_and_missing_binary(self):
         # Missing binary -> fatal error, never retries.

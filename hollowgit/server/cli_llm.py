@@ -26,11 +26,30 @@ import time
 import urllib.parse
 from typing import Any
 
-CLI_BATCH_SIZE = 2
+TEACHING_BATCH_SIZE = 8
+CLI_BATCH_SIZE = TEACHING_BATCH_SIZE
 CLI_MAX_WORKERS = 1
-CLI_BATCH_TIMEOUT_S = 120.0
 MAX_CLI_OUTPUT_BYTES = 4 * 1024 * 1024  # 4 MB cap, matching HTTP LLM responses
 LOG_PREFIX = "HOLLOWGIT_LOG:"
+DEFAULT_REASONING_EFFORT = "medium"
+REASONING_EFFORTS = frozenset({"default", "off", "on", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+
+
+def normalize_reasoning_effort(value: str | None) -> str:
+    effort = (value or "").strip().lower()
+    if effort == "none":
+        return "default"
+    return effort if effort in REASONING_EFFORTS else DEFAULT_REASONING_EFFORT
+
+
+def resolve_cli_reasoning_effort(provider: str, env: dict[str, str]) -> str:
+    effort = env.get("HOLLOWGIT_LLM_REASONING_EFFORT")
+    if not effort:
+        legacy_key = {"antigravity": "HOLLOWGIT_AGY_EFFORT", "codex": "HOLLOWGIT_CODEX_REASONING_EFFORT"}.get(provider)
+        effort = env.get(legacy_key) if legacy_key else None
+        if (effort or "").strip().lower() == "off":
+            return "default"
+    return normalize_reasoning_effort(effort)
 
 
 def _emit_llm_log(message: str) -> None:
@@ -100,6 +119,7 @@ _STRIPPED_CHILD_ENV_VARS = frozenset({
     "HOLLOWGIT_LLM_PROVIDER",
     "HOLLOWGIT_LLM_MODEL",
     "HOLLOWGIT_LLM_CLI_PATH",
+    "HOLLOWGIT_LLM_REASONING_EFFORT",
 })
 
 _AUTH_ERROR_RE = re.compile(
@@ -385,7 +405,7 @@ def _run_cli_subprocess(
     prompt: str,
     cwd: str,
     env: dict[str, str],
-    timeout_s: float,
+    timeout_s: float | None,
     provider: str,
 ) -> tuple[int, str, str]:
     try:
@@ -423,7 +443,7 @@ def _run_cli_subprocess(
             proc.communicate(timeout=1.0)
         except Exception:
             pass
-        raise TimeoutError(f"{provider} CLI timed out after {timeout_s:g}s") from exc
+        raise TimeoutError(f"{provider} CLI timed out") from exc
     except BaseException:
         _terminate_process(proc)
         raise
@@ -632,6 +652,18 @@ def _validated_opencode_server_url(raw_url: str | None) -> str:
     return cleaned
 
 
+def _rejected_cli_effort(provider: str, stderr: str, stdout: str) -> bool:
+    detail = stderr + "\n" + stdout
+    if _AUTH_ERROR_RE.search(detail) or _QUOTA_ERROR_RE.search(detail):
+        return False
+    if provider == "opencode":
+        return bool(re.search(r"(?i)(unknown|invalid|unsupported).{0,60}variant|"
+                              r"variant.{0,60}(not found|not supported|does not exist|invalid)", detail))
+    return bool(re.search(r"(?i)(effort|model_reasoning_effort).{0,100}"
+                          r"(not supported|unsupported|unknown|invalid|expected|possible values)|"
+                          r"(unsupported|invalid|unknown).{0,40}effort", detail))
+
+
 def call_cli_chat(
     provider: str,
     system_prompt: str,
@@ -639,7 +671,8 @@ def call_cli_chat(
     *,
     model: str = "",
     cli_path: str = "",
-    timeout_s: float = CLI_BATCH_TIMEOUT_S,
+    timeout_s: float | None = None,
+    reasoning_effort: str | None = None,
     environ: dict[str, str] | None = None,
 ) -> tuple[str, int, int]:
     """Invoke a local headless CLI provider in an isolated empty directory and return ``(text, in_tok, out_tok)``."""
@@ -661,6 +694,11 @@ def call_cli_chat(
 
     prompt = _build_cli_prompt(system_prompt, user_payload)
     clean_model = (model or "").strip()
+    effort = (
+        resolve_cli_reasoning_effort(prov, env_source)
+        if reasoning_effort is None else normalize_reasoning_effort(reasoning_effort)
+    )
+    effort_args: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix=f"hollowgit-{prov}-") as tmpdir:
         extra_env: dict[str, str] = {}
@@ -679,9 +717,8 @@ def call_cli_chat(
             ]
             if clean_model:
                 argv.extend(["--model", clean_model])
-            effort = (env_source.get("HOLLOWGIT_AGY_EFFORT") or "low").strip().lower()
-            if effort and effort not in {"none", "default", "off"}:
-                argv.extend(["--effort", effort])
+            if effort in {"low", "medium", "high", "xhigh", "max"}:
+                effort_args = ["--effort", effort]
         elif prov == "codex":
             out_file = os.path.join(tmpdir, "last_message.txt")
             argv = [
@@ -701,9 +738,8 @@ def call_cli_chat(
             ]
             if clean_model:
                 argv.extend(["-m", clean_model])
-            effort = (env_source.get("HOLLOWGIT_CODEX_REASONING_EFFORT") or "low").strip().lower()
-            if effort and effort not in {"none", "default", "off"}:
-                argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
+            if effort in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+                effort_args = ["-c", f'model_reasoning_effort="{effort}"']
             argv.append("-")
         else:  # opencode
             argv = [
@@ -713,7 +749,9 @@ def call_cli_chat(
                 "json",
                 "--archived",
             ]
-            if clean_model:
+            if clean_model and effort in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+                effort_args = ["-m", f"{clean_model.split('#', 1)[0]}#{effort}"]
+            elif clean_model:
                 argv.extend(["-m", clean_model])
             server_url = _validated_opencode_server_url(env_source.get("HOLLOWGIT_OPENCODE_SERVER_URL"))
             if server_url:
@@ -721,11 +759,21 @@ def call_cli_chat(
             extra_env["OPENCODE_PERMISSION"] = '{"*":"deny"}'
             extra_env["OPENCODE_DISABLE_DEFAULT_PLUGINS"] = "true"
 
+        baseline_argv = argv.copy()
+        if effort_args:
+            if prov == "codex":
+                argv[-1:-1] = effort_args
+            else:
+                argv.extend(effort_args)
+            if prov == "opencode":
+                baseline_argv.extend(["-m", clean_model])
+        effective_effort = effort if effort_args else "default"
         child_env = _build_child_env(extra_env, base_env=dict(env_source))
         started = time.monotonic()
         _emit_llm_log(
             f"[LLM CLI] start provider={prov} bin={bin_path} model={clean_model or '(CLI default)'} "
-            f"prompt_chars={len(prompt)} timeout={timeout_s:g}s"
+            f"effort={effective_effort} prompt_chars={len(prompt)}"
+            + (f" timeout={timeout_s:g}s" if timeout_s is not None else "")
         )
         try:
             exit_code, stdout_text, stderr_text = _run_cli_subprocess(
@@ -742,6 +790,15 @@ def call_cli_chat(
                 f"wall={time.monotonic() - started:.1f}s err={exc}"
             )
             raise
+
+        if exit_code != 0 and effort_args and _rejected_cli_effort(prov, stderr_text, stdout_text):
+            remaining_s = None if timeout_s is None else timeout_s - (time.monotonic() - started)
+            if remaining_s is None or remaining_s > 1:
+                _emit_llm_log(f"[LLM CLI] provider={prov} rejected effort={effort}; using provider default")
+                exit_code, stdout_text, stderr_text = _run_cli_subprocess(
+                    baseline_argv, prompt=prompt, cwd=tmpdir, env=child_env,
+                    timeout_s=remaining_s, provider=prov,
+                )
 
         last_msg_text = ""
         if out_file and os.path.isfile(out_file):

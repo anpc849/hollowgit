@@ -2,6 +2,7 @@
 
 const crypto = require("crypto");
 const http = require("http");
+const { vscodeEffortLevels } = require("./llmEffort");
 
 const PREFERRED_MODEL_FAMILIES = [
   "gpt-4o",
@@ -100,7 +101,6 @@ function toLanguageModelMessages(vscode, messages) {
  * with zero API key setup.
  */
 const MAX_CONCURRENT_REQUESTS = 6;
-const REQUEST_TIMEOUT_MS = 60_000;
 const MAX_OUTPUT_CHARS = 256 * 1024;
 
 class VscodeLmProxy {
@@ -113,7 +113,6 @@ class VscodeLmProxy {
     this._starting = null;
     this._inFlight = 0;
     this.maxConcurrent = Number(options.maxConcurrent) || MAX_CONCURRENT_REQUESTS;
-    this.requestTimeoutMs = Number(options.requestTimeoutMs) || REQUEST_TIMEOUT_MS;
     this.maxOutputChars = Number(options.maxOutputChars) || MAX_OUTPUT_CHARS;
   }
 
@@ -151,7 +150,7 @@ class VscodeLmProxy {
         });
       });
       srv.headersTimeout = 10_000;
-      srv.requestTimeout = this.requestTimeoutMs + 5_000;
+      srv.requestTimeout = 15_000; // Only completes receipt of the incoming POST body.
       srv.once("error", (err) => {
         this._starting = null;
         reject(err);
@@ -168,7 +167,7 @@ class VscodeLmProxy {
   }
 
   _sendJson(res, status, payload) {
-    if (res.writableEnded) return;
+    if (res.writableEnded || res.destroyed) return;
     const raw = Buffer.from(JSON.stringify(payload), "utf8");
     res.writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
@@ -237,27 +236,35 @@ class VscodeLmProxy {
     const cts = this.vscode && typeof this.vscode.CancellationTokenSource === "function"
       ? new this.vscode.CancellationTokenSource()
       : null;
-    let timedOut = false;
     let outputCapped = false;
     const onClose = () => {
       if (cts) cts.cancel();
     };
-    req.once("close", onClose);
-    const reqTimer = setTimeout(() => {
-      timedOut = true;
-      if (cts) cts.cancel();
-    }, this.requestTimeoutMs);
-    if (typeof reqTimer.unref === "function") reqTimer.unref();
-
+    res.once("close", onClose);
     this._inFlight += 1;
     try {
-      const chatResponse = await model.sendRequest(
-        lmMessages,
-        {
-          justification: "HollowGit generates structured teaching explanations and walkthroughs for your learning workspace.",
-        },
-        cts ? cts.token : undefined,
-      );
+      const token = cts ? cts.token : undefined;
+      if (typeof model.countTokens === "function" && model.maxInputTokens > 0) {
+        let inputTokens = 0;
+        try {
+          for (const message of lmMessages) inputTokens += await model.countTokens(message, token);
+        } catch {
+          // Some providers can only enforce their context limit at request time.
+          inputTokens = 0;
+        }
+        if (inputTokens > model.maxInputTokens) {
+          this._sendJson(res, 413, { error: { message: "Request exceeds the VS Code model input limit", type: "context_length_exceeded" } });
+          return;
+        }
+      }
+      const requestOptions = {
+        justification: "HollowGit generates structured teaching explanations and walkthroughs for your learning workspace.",
+      };
+      if (vscodeEffortLevels(model).includes(body.reasoning_effort)) {
+        requestOptions.modelOptions = { reasoningEffort: body.reasoning_effort };
+      }
+      if (res.destroyed) return;
+      const chatResponse = await model.sendRequest(lmMessages, requestOptions, token);
       let content = "";
       for await (const fragment of chatResponse.text) {
         content += fragment;
@@ -267,11 +274,7 @@ class VscodeLmProxy {
           if (cts) cts.cancel();
           break;
         }
-        if (timedOut) break;
-      }
-      if (timedOut && !content) {
-        this._sendJson(res, 504, { error: { message: "VS Code language model request timed out", type: "timeout_error" } });
-        return;
+        if (res.destroyed) return;
       }
       if (outputCapped) {
         this._log(`model=${model.id || model.family || "vscode-lm"} output capped at ${this.maxOutputChars} chars`);
@@ -308,12 +311,12 @@ class VscodeLmProxy {
       const code = err && err.code ? String(err.code) : "";
       const msg = err && err.message ? err.message : String(err);
       this._log(`sendRequest error (${code || "unknown"}): ${msg}`);
-      const status = timedOut ? 504 : (code === "NoPermissions" || code === "Blocked" ? 403 : 502);
+      if (res.destroyed) return;
+      const status = code === "NoPermissions" || code === "Blocked" ? 403 : 502;
       this._sendJson(res, status, { error: { message: msg, code, type: "vscode_lm_error" } });
     } finally {
       this._inFlight = Math.max(0, this._inFlight - 1);
-      clearTimeout(reqTimer);
-      req.off("close", onClose);
+      res.off("close", onClose);
       if (cts && typeof cts.dispose === "function") {
         cts.dispose();
       }
@@ -337,7 +340,7 @@ class VscodeLmProxy {
       ok: true,
       model: chosen,
       env: {
-        HOLLOWGIT_LLM_PROVIDER: "custom",
+        HOLLOWGIT_LLM_PROVIDER: "vscode-lm",
         HOLLOWGIT_LLM_BASE_URL: `http://127.0.0.1:${port}/v1`,
         HOLLOWGIT_LLM_API_KEY: this.token,
         HOLLOWGIT_LLM_MODEL: chosen.id || chosen.family || "vscode-lm",

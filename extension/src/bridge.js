@@ -1,6 +1,6 @@
 "use strict";
 
-const { spawn } = require("child_process");
+const { execFile, spawn } = require("child_process");
 const path = require("path");
 const { defaultPythonBinary } = require("./pathUtils");
 
@@ -24,9 +24,9 @@ function parseProgressLine(line) {
 }
 
 function defaultTimeoutForCommand(cmd) {
-  if (cmd === "init" || cmd === "install-deps" || cmd === "setup-env") return 600_000;
+  if (cmd === "init" || cmd === "enrich-next" || cmd === "refresh-language") return null;
+  if (cmd === "install-deps" || cmd === "setup-env") return 600_000;
   if (cmd === "run-milestone") return 720_000;
-  if (cmd === "enrich-next" || cmd === "refresh-language") return 360_000;
   return 45_000;
 }
 
@@ -79,6 +79,8 @@ class ClientBridge {
         delete env.HOLLOWGIT_LLM_BASE_URL;
         delete env.HOLLOWGIT_LLM_API_KEY;
         delete env.HOLLOWGIT_LLM_CLI_PATH;
+        delete env.HOLLOWGIT_LLM_REASONING_EFFORT;
+        delete env.HOLLOWGIT_LLM_CUSTOM_REASONING_FORMAT;
       }
       Object.assign(env, extraEnv || {});
       if (projectRoot) {
@@ -158,13 +160,16 @@ class ClientBridge {
         cancelHandler = () => {
           if (cancelled) return;
           cancelled = true;
-          try {
-            child.kill("SIGTERM");
-          } catch {
+          if (process.platform === "win32" && child.pid) {
+            // Windows does not deliver SIGTERM to Python. Stop its CLI descendants too.
+            execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
+              if (error && !settled) child.kill();
+            });
+          } else {
             try {
-              child.kill();
+              child.kill("SIGTERM");
             } catch {
-              // Ignore kill errors on exited child.
+              // The child may already have exited.
             }
           }
           // Give the Python bridge a short grace window to run SIGTERM cleanup (kill sub-CLIs,
@@ -265,22 +270,26 @@ class ClientBridge {
     return this.run(args, { needsLlm: true, onProgress, cancelToken });
   }
 
-  refreshLanguage({ workspace, languageLlm, serverUrl, uploadExcerpts = true, forceRefresh = false }) {
+  refreshLanguage({ workspace, languageLlm, serverUrl, uploadExcerpts = true, forceRefresh = false, cancelToken = null }) {
     const args = ["refresh-language", "--workspace", workspace, "--language-llm", languageLlm || "en"];
     if (serverUrl !== undefined && serverUrl !== null) args.push("--server-url", serverUrl || "local");
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (!uploadExcerpts) args.push("--no-excerpts");
     if (forceRefresh) args.push("--force-refresh");
-    return this.run(args, { needsLlm: true });
+    return this.run(args, { needsLlm: true, cancelToken });
   }
 
-  enrichNext({ workspace, startTaskId = null, windowSize = 10, serverUrl, forceRefresh = false }) {
+  enrichNext({ workspace, startTaskId = null, windowSize = 10, serverUrl, forceRefresh = false, cancelToken = null }) {
     const args = ["enrich-next", "--workspace", workspace, "--window-size", String(windowSize || 10)];
     if (startTaskId) args.push("--start-task-id", startTaskId);
     if (serverUrl !== undefined && serverUrl !== null) args.push("--server-url", serverUrl || "local");
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (forceRefresh) args.push("--force-refresh");
-    return this.run(args, { needsLlm: true });
+    return this.run(args, { needsLlm: true, cancelToken });
+  }
+
+  localEffortOptions() {
+    return this.run(["local-effort-options"], { needsLlm: true, timeoutMs: 5000 });
   }
 
   getRoadmap(workspace) {

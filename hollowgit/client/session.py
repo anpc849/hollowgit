@@ -97,7 +97,7 @@ def _safe_join(workspace: str, rel_path: str) -> str:
     return full
 
 
-def _post_gzip_json(url: str, body_obj: dict, *, timeout_s: float = 130.0) -> dict:
+def _post_gzip_json(url: str, body_obj: dict, *, timeout_s: float | None = None) -> dict:
     try:
         safe_url = validate_http_url(url, label="aicore server URL")
     except ValueError as err:
@@ -141,7 +141,7 @@ def upload_plan_request(
     *,
     excerpts: dict[str, str] | None = None,
     options: dict | None = None,
-    timeout_s: float = 130.0,
+    timeout_s: float | None = None,
 ) -> dict:
     """Send gzipped POST /v1/plans to the aicore server."""
     url = server_url.rstrip("/") + "/v1/plans"
@@ -155,7 +155,7 @@ def upload_enrich_batch_request(
     server_url: str,
     payload: dict,
     *,
-    timeout_s: float = 90.0,
+    timeout_s: float | None = None,
 ) -> dict:
     """Send gzipped POST /v1/plans/enrich-batch to the aicore server."""
     url = server_url.rstrip("/") + "/v1/plans/enrich-batch"

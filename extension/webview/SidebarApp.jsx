@@ -245,7 +245,7 @@ function NoticeCenter({ notices = [], onAction }) {
   );
 }
 
-function RepoHeader({ roadmap, prefetching }) {
+function RepoHeader({ roadmap, prefetching, onAction }) {
   if (!roadmap) return null;
   const teachingLang = roadmap.teaching_language || (roadmap.session && roadmap.session.language_llm) || "";
   const roll = roadmap.rolling_enrichment || null;
@@ -279,6 +279,7 @@ function RepoHeader({ roadmap, prefetching }) {
             <>
               <StatusDot variant="accent" label="Enriching next tasks" isPulsing />
               <Text size="sm" color="accent">enriching next…</Text>
+              <Button variant="ghost" size="sm" label="Cancel" onClick={() => onAction({ type: "cancelPrefetch" })} />
             </>
           ) : (
             <Text size="sm" color="secondary">
@@ -1071,6 +1072,9 @@ function SettingsView(props) {
     llmModel = "",
     llmBaseUrl = "",
     llmCliPath = "",
+    llmReasoningEffort = "default",
+    llmEffortOptions = [{ value: "default", label: "Provider default" }],
+    llmEffortDetail = "",
     cliProviderStatus = null,
     hasApiKey = false,
     vscodeLmModels = [],
@@ -1213,6 +1217,18 @@ function SettingsView(props) {
                   </div>
                 </>
               )}
+              {llmEffortOptions.length > 1 ? (
+                <Selector
+                  label="Thinking Effort"
+                  size="sm"
+                  value={llmReasoningEffort}
+                  options={llmEffortOptions}
+                  onChange={(val) => val && onAction({ type: "setLlmReasoningEffort", value: val })}
+                />
+              ) : (
+                <Text size="sm" color="secondary">Thinking Effort: Provider default</Text>
+              )}
+              {llmEffortDetail ? <Text size="sm" color="secondary">{llmEffortDetail}</Text> : null}
             </div>
 
             <Divider variant="subtle" />
@@ -1358,7 +1374,7 @@ export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {}
             <SettingsView {...state} onAction={onAction} />
           ) : (
             <>
-              <RepoHeader roadmap={roadmap} prefetching={prefetching} />
+              <RepoHeader roadmap={roadmap} prefetching={prefetching} onAction={onAction} />
 
               {preflight && !preflight.ready ? (
                 <Banner

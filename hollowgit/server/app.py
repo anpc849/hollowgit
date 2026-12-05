@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import hashlib
 import json
 import os
 import urllib.parse
@@ -95,6 +96,15 @@ class AicoreService:
                 endpoint_url=config.openrouter_url,
             )
 
+    def _llm_cache_mode(self, language: str) -> str:
+        # The VS Code proxy chooses a fresh loopback port on each extension activation.
+        endpoint = "" if self.enricher.provider == "vscode-lm" else self.enricher.endpoint_url
+        identity = json.dumps((
+            self.enricher.provider, self.enricher.model, endpoint, self.enricher.reasoning_effort,
+            self.enricher.custom_reasoning_format,
+        ))
+        return f"llm:{language}:{hashlib.sha256(identity.encode()).hexdigest()}"
+
     def health(self) -> dict:
         return {
             "ok": True,
@@ -151,7 +161,7 @@ class AicoreService:
         requested_llm = options.get("teaching_mode", "auto") != "deterministic"
         use_llm = self.enricher.configured and requested_llm
         language_llm = normalize_language(options.get("language_llm"))
-        cache_mode = f"llm:{language_llm}" if use_llm else "deterministic"
+        cache_mode = self._llm_cache_mode(language_llm) if use_llm else "deterministic"
         include_docs_raw = options.get("include_docs") or []
         include_docs = set(include_docs_raw) if include_docs_raw else None
         enable_milestones = bool(options.get("enable_milestones", True))
@@ -305,7 +315,7 @@ class AicoreService:
                 return 400, {"error": "E_SCHEMA", "message": "each task must include id and target.files"}
 
         language_llm = normalize_language(payload.get("language_llm"))
-        cache_mode = f"llm:{language_llm}"
+        cache_mode = self._llm_cache_mode(language_llm)
         force_refresh = bool(payload.get("force_refresh", False))
         excerpts = payload.get("excerpts") if isinstance(payload.get("excerpts"), dict) else {}
         readme_context = payload.get("readme_context") if isinstance(payload.get("readme_context"), dict) else None

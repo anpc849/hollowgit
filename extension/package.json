@@ -187,6 +187,20 @@
           "default": "",
           "description": "Optional model override for the chosen LLM provider (leave empty to use the provider default)."
         },
+        "hollowgit.llmReasoningEffort": {
+          "type": "string",
+          "scope": "application",
+          "enum": ["default", "off", "on", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+          "default": "medium",
+          "description": "Thinking effort for AI teaching. For models without the chosen level, HollowGit uses the provider default."
+        },
+        "hollowgit.llmCustomReasoningFormat": {
+          "type": "string",
+          "scope": "application",
+          "enum": ["auto", "chat-completions", "openrouter", "ollama", "lmstudio"],
+          "default": "auto",
+          "description": "Thinking API for the Custom endpoint. Choose a format only if your API supports it. Auto recognizes official API hosts and default local ports."
+        },
         "hollowgit.llmCliPath": {
           "type": "string",
           "scope": "application",

@@ -11,6 +11,12 @@ Rebuild open-source repositories by hand with a task roadmap, inline Ghost Code,
 
 Run the packaging command again after editing the extension to update the VSIX. Use **Settings → System → File completion sound** to control the completion sound.
 
+## AI teaching settings
+
+Open **HollowGit → Settings → AI** to choose a provider, model, and **Thinking Effort**. HollowGit requests **Medium** by default when that level is supported. A model can also expose its own levels or an **On** and **Off** toggle. VS Code language models that do not expose an effort option to extensions use **Provider default**. Use **Cancel** in the HollowGit sidebar to stop a running teaching job.
+
+For the Custom provider, HollowGit recognizes the official OpenAI, Gemini, and OpenRouter API hosts and default local ports for Ollama and LM Studio. For another compatible endpoint, set `hollowgit.llmCustomReasoningFormat` in VS Code User Settings to the format supported by your server. In a self-hosted HollowGit server, set `HOLLOWGIT_LLM_REASONING_EFFORT` and, for a custom endpoint, `HOLLOWGIT_LLM_CUSTOM_REASONING_FORMAT` in the server process environment.
+
 ## License
 
 [GNU Affero General Public License v3.0 only](https://github.com/anpc849/hollowgit/blob/main/LICENSE).

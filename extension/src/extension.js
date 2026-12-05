@@ -24,6 +24,7 @@ const {
   validateProjectDeletion,
   deleteProjectDir,
 } = require("./projects");
+const { customEffortProvider, effortOptions, normalizeEffort, providerEffortLevels, vscodeEffortLevels } = require("./llmEffort");
 const { HollowGitSidebarProvider } = require("./sidebarView");
 const {
   defaultPythonBinary,
@@ -32,7 +33,7 @@ const {
   safeResolveUnder,
 } = require("./pathUtils");
 const { validateHttpEndpointUrl, validateSourceInput } = require("./urlValidator");
-const { VscodeLmProxy } = require("./vscodeLmBridge");
+const { VscodeLmProxy, pickBestModel } = require("./vscodeLmBridge");
 const { ensureWorkspaceVscodeSettings } = require("./workspaceSettings");
 
 const SECRET_API_KEY = "hollowgit.llmApiKey";
@@ -146,6 +147,7 @@ function createController(vscode, context, overrides = {}) {
   let vscodeLmModels = [];
   let lmWarnedMissing = false;
   let prefetchInFlight = null;
+  let prefetchCancelToken = null;
   let prefetchFailureCount = 0;
   let prefetchCooldownUntil = 0;
   let prefetchTripped = false;
@@ -193,6 +195,7 @@ function createController(vscode, context, overrides = {}) {
     const nextEntry = {
       model: typeof patch.model === "string" ? patch.model : String(prev.model || ""),
       cliPath: typeof patch.cliPath === "string" ? patch.cliPath : String(prev.cliPath || ""),
+      effort: normalizeEffort(patch.effort ?? prev.effort),
     };
     fallbackProviderPrefs[providerId] = nextEntry;
     const updated = { ...all, [providerId]: nextEntry };
@@ -212,6 +215,7 @@ function createController(vscode, context, overrides = {}) {
       name: m.name || m.id || "",
       vendor: m.vendor || "",
       family: m.family || "",
+      effortLevels: vscodeEffortLevels(m),
     }));
     return vscodeLmModels;
   }
@@ -228,6 +232,41 @@ function createController(vscode, context, overrides = {}) {
   function currentLlmCliPath() {
     const conf = vscode.workspace.getConfiguration("hollowgit");
     return String(getTrustedConfig(conf, "llmCliPath", "") || "").trim();
+  }
+
+  let localEffortState = { key: "", levels: [] };
+
+  function currentEffortConfig() {
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    return {
+      model: String(getTrustedConfig(conf, "llmModel", "") || "").trim(),
+      baseUrl: String(getTrustedConfig(conf, "llmBaseUrl", "") || process.env.HOLLOWGIT_LLM_BASE_URL || "").trim(),
+      customFormat: getTrustedConfig(conf, "llmCustomReasoningFormat", "auto"),
+      effort: normalizeEffort(getTrustedConfig(conf, "llmReasoningEffort", "medium")),
+    };
+  }
+
+  function localEffortKey(provider, { model, baseUrl, customFormat }) {
+    return provider === "custom" && ["ollama", "lmstudio"].includes(customEffortProvider(baseUrl, customFormat))
+      ? JSON.stringify([baseUrl, model, customFormat])
+      : "";
+  }
+
+  async function refreshLocalEffortOptions() {
+    const key = localEffortKey(currentLlmProvider(), currentEffortConfig());
+    const pending = { key, levels: [] };
+    localEffortState = pending;
+    if (key && currentServerUrl().toLowerCase() === "local" && typeof bridge.localEffortOptions === "function") {
+      try {
+        const result = await bridge.localEffortOptions();
+        if (localEffortState === pending && Array.isArray(result.options)) {
+          localEffortState = { key, levels: result.options };
+        }
+      } catch {
+        // Old or unavailable local servers can continue with their default settings.
+      }
+    }
+    syncSidebar();
   }
 
   async function refreshCliProviderStatus(provider = currentLlmProvider()) {
@@ -290,11 +329,9 @@ function createController(vscode, context, overrides = {}) {
   }
 
   async function buildLlmEnv() {
-    const conf = vscode.workspace.getConfiguration("hollowgit");
-    const env = {};
+    const { model, baseUrl, effort, customFormat } = currentEffortConfig();
+    const env = { HOLLOWGIT_LLM_REASONING_EFFORT: effort };
     const provider = currentLlmProvider();
-    const model = String(getTrustedConfig(conf, "llmModel", "") || "").trim();
-    const baseUrl = String(getTrustedConfig(conf, "llmBaseUrl", "") || "").trim();
     const cliPath = currentLlmCliPath();
     const apiKey = (await secrets.get(SECRET_API_KEY)) || "";
     hasApiKey = Boolean(apiKey);
@@ -304,7 +341,10 @@ function createController(vscode, context, overrides = {}) {
       if (lmRes.ok) {
         lmWarnedMissing = false;
         outputChannel.appendLine(`[HollowGit LLM] provider=vscode-lm model=${(lmRes.env && lmRes.env.HOLLOWGIT_LLM_MODEL) || model || "auto"}`);
-        return lmRes.env;
+        return {
+          ...lmRes.env,
+          HOLLOWGIT_LLM_REASONING_EFFORT: vscodeEffortLevels(lmRes.model).includes(effort) ? effort : "default",
+        };
       }
       outputChannel.appendLine(`[HollowGit vscode.lm] ${lmRes.reason}`);
       if (!lmWarnedMissing) {
@@ -342,6 +382,7 @@ function createController(vscode, context, overrides = {}) {
     env.HOLLOWGIT_LLM_PROVIDER = provider;
     if (model) env.HOLLOWGIT_LLM_MODEL = model;
     if (apiKey) env.HOLLOWGIT_LLM_API_KEY = apiKey;
+    env.HOLLOWGIT_LLM_CUSTOM_REASONING_FORMAT = customFormat;
     outputChannel.appendLine(`[HollowGit LLM] provider=${provider} model=${model || "(default)"} baseUrl=${env.HOLLOWGIT_LLM_BASE_URL || "(default)"}`);
     return env;
   }
@@ -576,6 +617,7 @@ function createController(vscode, context, overrides = {}) {
       }
       else if (msg.type === "setLanguageLlm") await setLanguageLlm(msg.value);
       else if (msg.type === "setLlmProvider") await setLlmProvider(msg.value);
+      else if (msg.type === "setLlmReasoningEffort") await setLlmReasoningEffort(msg.value);
       else if (msg.type === "setLlmApiKey") await setLlmApiKey();
       else if (msg.type === "clearLlmApiKey") await clearLlmApiKey();
       else if (msg.type === "editLlmModel") await editLlmModel();
@@ -586,6 +628,10 @@ function createController(vscode, context, overrides = {}) {
       else if (msg.type === "jumpToBlock") await jumpToBlock(msg);
       else if (msg.type === "dismissNotice") dismissNotice(msg.id);
       else if (msg.type === "cancelActivity") cancelActiveActivity();
+      else if (msg.type === "cancelPrefetch") {
+        prefetchTripped = true;
+        prefetchCancelToken?.cancel();
+      }
       else if (msg.type === "openRelativeFile") await openRelativeFileInEditor(msg.path);
       else if (msg.type === "applyLanguageToRepo") await applyLanguageToRepo();
       else if (msg.type === "retryMissingTeaching") await retryMissingTeaching();
@@ -641,6 +687,15 @@ function createController(vscode, context, overrides = {}) {
       refreshProjectsCache(ws);
     }
     const activeProvider = currentLlmProvider();
+    const effortConfig = currentEffortConfig();
+    const localKey = localEffortKey(activeProvider, effortConfig);
+    const localLevels = localEffortState.key === localKey ? localEffortState.levels : [];
+    const vscodeModel = pickBestModel(vscodeLmModels, effortConfig.model);
+    const serverManaged = currentServerUrl().toLowerCase() !== "local";
+    const levels = serverManaged ? [] : providerEffortLevels(activeProvider, { ...effortConfig, localLevels, vscodeModel });
+    const llmEffortOptions = effortOptions(levels);
+    const selectedEffort = llmEffortOptions.some((option) => option.value === effortConfig.effort)
+      ? effortConfig.effort : "default";
     sidebarProvider.update({
       roadmap: lastRoadmap,
       detail: activeDetail,
@@ -652,6 +707,15 @@ function createController(vscode, context, overrides = {}) {
       llmModel: String(getTrustedConfig(conf, "llmModel", "") || ""),
       llmBaseUrl: String(getTrustedConfig(conf, "llmBaseUrl", "") || ""),
       llmCliPath: currentLlmCliPath(),
+      llmReasoningEffort: selectedEffort,
+      llmEffortOptions,
+      llmEffortDetail: serverManaged
+        ? "Thinking effort is configured on your HollowGit server."
+        : levels.length === 0 && activeProvider === "opencode"
+          ? "Choose an OpenCode model to set its thinking variant."
+          : levels.length === 0 && activeProvider === "vscode-lm"
+            ? "This VS Code language model uses its own thinking setting."
+            : levels.length === 0 ? "No thinking levels are available for this model or endpoint." : "",
       cliProviderStatus: isCliProvider(activeProvider) ? (cliStatusByProvider[activeProvider] || null) : null,
       hasApiKey,
       vscodeLmModels,
@@ -692,6 +756,7 @@ function createController(vscode, context, overrides = {}) {
         await refreshCliProviderStatus(currentLlmProvider());
       }
     }
+    if (settingsOpen) await refreshLocalEffortOptions();
     if (settingsOpen && !lastPreflight) {
       await checkEnvironment(false);
     }
@@ -706,7 +771,7 @@ function createController(vscode, context, overrides = {}) {
     if (prev !== next) {
       const prevModel = String(getTrustedConfig(conf, "llmModel", "") || "").trim();
       const prevCliPath = currentLlmCliPath();
-      await saveProviderPrefs(prev, { model: prevModel, cliPath: prevCliPath });
+      await saveProviderPrefs(prev, { model: prevModel, cliPath: prevCliPath, effort: currentEffortConfig().effort });
       const allPrefs = getProviderPrefsMap();
       const nextPrefs = (allPrefs[next] && typeof allPrefs[next] === "object")
         ? allPrefs[next]
@@ -715,6 +780,7 @@ function createController(vscode, context, overrides = {}) {
         await conf.update("llmProvider", next, true);
         await conf.update("llmModel", String(nextPrefs.model || ""), true);
         await conf.update("llmCliPath", String(nextPrefs.cliPath || ""), true);
+        await conf.update("llmReasoningEffort", normalizeEffort(nextPrefs.effort), true);
       }
     } else if (typeof conf.update === "function") {
       await conf.update("llmProvider", next, true);
@@ -726,8 +792,20 @@ function createController(vscode, context, overrides = {}) {
     } else if (isCliProvider(next)) {
       await refreshCliProviderStatus(next);
     }
-    syncSidebar();
+    await refreshLocalEffortOptions();
     return next;
+  }
+
+  async function setLlmReasoningEffort(value) {
+    const options = sidebarProvider.state.llmEffortOptions || [];
+    if (!options.some((option) => option.value === value) || currentServerUrl().toLowerCase() !== "local") return null;
+    const conf = vscode.workspace.getConfiguration("hollowgit");
+    const provider = currentLlmProvider();
+    if (typeof conf.update === "function") await conf.update("llmReasoningEffort", value, true);
+    await saveProviderPrefs(provider, { effort: value });
+    resetPrefetchCircuit();
+    syncSidebar();
+    return value;
   }
 
   async function checkCliProvider() {
@@ -780,6 +858,7 @@ function createController(vscode, context, overrides = {}) {
     hasApiKey = true;
     resetPrefetchCircuit();
     pushNotice({ level: "success", title: "API key saved", detail: "Stored securely in VS Code SecretStorage." });
+    await refreshLocalEffortOptions();
     return true;
   }
 
@@ -787,6 +866,7 @@ function createController(vscode, context, overrides = {}) {
     await secrets.delete(SECRET_API_KEY);
     hasApiKey = false;
     pushNotice({ level: "info", title: "API key cleared", detail: "Removed stored key from SecretStorage." });
+    await refreshLocalEffortOptions();
     return true;
   }
 
@@ -882,7 +962,7 @@ function createController(vscode, context, overrides = {}) {
     }
     await saveProviderPrefs(provider, { model: next });
     resetPrefetchCircuit();
-    syncSidebar();
+    await refreshLocalEffortOptions();
     return next;
   }
 
@@ -910,7 +990,7 @@ function createController(vscode, context, overrides = {}) {
       await conf.update("llmBaseUrl", next, true);
     }
     resetPrefetchCircuit();
-    syncSidebar();
+    await refreshLocalEffortOptions();
     return next;
   }
 
@@ -946,7 +1026,7 @@ function createController(vscode, context, overrides = {}) {
   function maybePrefetchNextWindow(ws, roadmap, anchorTaskId = null) {
     if (!ws || !roadmap || typeof bridge.enrichNext !== "function") return null;
     if (prefetchInFlight) return prefetchInFlight;
-    if (prefetchTripped || nowFn() < prefetchCooldownUntil) return null;
+    if (actionLocks.has("llmJob") || prefetchTripped || nowFn() < prefetchCooldownUntil) return null;
     const tasks = roadmap.tasks || [];
     if (!tasks.length) return null;
 
@@ -987,7 +1067,9 @@ function createController(vscode, context, overrides = {}) {
       }
     };
 
-    prefetchInFlight = (async () => {
+    const cancelToken = createCancelToken();
+    prefetchCancelToken = cancelToken;
+    prefetchInFlight = Promise.resolve().then(async () => {
       syncSidebar();
       try {
         const res = await bridge.enrichNext({
@@ -995,7 +1077,9 @@ function createController(vscode, context, overrides = {}) {
           startTaskId: anchorId,
           windowSize: PREGEN_WINDOW,
           serverUrl,
+          cancelToken,
         });
+        if (cancelToken.aborted) return null;
         if (res && res.roadmap) {
           lastRoadmap = res.roadmap;
         }
@@ -1014,15 +1098,17 @@ function createController(vscode, context, overrides = {}) {
         }
         return res;
       } catch (err) {
+        if (cancelToken.aborted) return null;
         const msg = err && err.message ? err.message : String(err);
         const isFatal = /required|401|403|429|NoPermissions|Blocked/i.test(msg);
         recordPrefetchFailure(msg, { fatal: isFatal });
         return null;
       } finally {
         prefetchInFlight = null;
+        prefetchCancelToken = null;
         syncSidebar();
       }
-    })();
+    });
     return prefetchInFlight;
   }
 
@@ -1090,6 +1176,25 @@ function createController(vscode, context, overrides = {}) {
     return baseMsg || "Some tasks fell back to deterministic prose. Retry only the missing tasks.";
   }
 
+  async function withTeachingActivity(title, detail, task) {
+    const pendingPrefetch = prefetchInFlight;
+    if (pendingPrefetch) {
+      prefetchCancelToken?.cancel();
+      await pendingPrefetch;
+    }
+    const cancelToken = createCancelToken();
+    try {
+      return await withSidebarActivity(title, detail, () => task(cancelToken), {
+        cancellable: true,
+        onCancel: () => cancelToken.cancel(),
+      });
+    } catch (error) {
+      if (error?.code !== "E_CANCELLED") throw error;
+      pushNotice({ level: "info", title: "AI teaching cancelled" });
+      return null;
+    }
+  }
+
   async function retryMissingTeaching() {
     return runExclusive("llmJob", async () => {
       const ws = workspaceRoot();
@@ -1107,19 +1212,21 @@ function createController(vscode, context, overrides = {}) {
         return null;
       }
       const serverUrl = currentServerUrl();
-      const taskFn = () => bridge.enrichNext({
+      const taskFn = (cancelToken) => bridge.enrichNext({
         workspace: ws,
         startTaskId: currentTaskId,
         windowSize: PREGEN_WINDOW,
         serverUrl,
         forceRefresh: false,
+        cancelToken,
       });
-      const res = await withSidebarActivity(
+      const res = await withTeachingActivity(
         "Retrying missing LLM tasks",
         "Enriching only tasks that failed or are still pending (keeping completed tasks)...",
         taskFn,
       );
-      if (res && res.roadmap) {
+      if (!res) return null;
+      if (res.roadmap) {
         lastRoadmap = res.roadmap;
       }
       if (currentTaskId) {
@@ -1180,18 +1287,20 @@ function createController(vscode, context, overrides = {}) {
       const languageLlm = currentLanguageLlm();
       const serverUrl = currentServerUrl();
       const uploadExcerpts = conf.get("uploadExcerpts", true);
-      const taskFn = () => bridge.refreshLanguage({
+      const taskFn = (cancelToken) => bridge.refreshLanguage({
         workspace: ws,
         languageLlm,
         serverUrl,
         uploadExcerpts,
         forceRefresh: true,
+        cancelToken,
       });
-      const res = await withSidebarActivity(
+      const res = await withTeachingActivity(
         `Updating teaching language to "${languageLlm}"`,
         "Re-enriching task walkthroughs while keeping your progress...",
         taskFn,
       );
+      if (!res) return null;
       lastRoadmap = res.roadmap;
       if (currentTaskId) {
         const detailRes = await bridge.getTaskDetail(ws, currentTaskId);
@@ -2433,6 +2542,8 @@ function createController(vscode, context, overrides = {}) {
     syncSidebar,
     setLanguageLlm,
     setLlmProvider,
+    setLlmReasoningEffort,
+    refreshLocalEffortOptions,
     setLlmApiKey,
     clearLlmApiKey,
     editLlmModel,
@@ -2525,7 +2636,11 @@ function activate(context) {
           if (ev.affectsConfiguration("editor.wordWrap")) {
             ctrl.blockTeachingController.refresh(vscode.window.activeTextEditor);
           }
-          if (ev.affectsConfiguration("hollowgit.fileCompletionSound")) {
+          if (ev.affectsConfiguration("hollowgit.llmCustomReasoningFormat")) {
+            void ctrl.refreshLocalEffortOptions();
+          }
+          if (ev.affectsConfiguration("hollowgit.fileCompletionSound")
+            || ev.affectsConfiguration("hollowgit.llmReasoningEffort")) {
             ctrl.syncSidebar();
           }
         })]

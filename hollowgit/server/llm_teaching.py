@@ -9,10 +9,10 @@ Supports:
 Design invariants:
 - Uses client-supplied bounded excerpts (never fetches source from GitHub).
 - Enriches only README context, phase labels, and the initial PREGEN_WINDOW=10 tasks on
-  plan creation (2 concurrent batches of 5 tasks); remaining tasks are enriched on demand
+  plan creation (up to 8 tasks per model request); remaining tasks are enriched on demand
   in 10-task rolling windows with full per-batch excerpts.
 - Strict JSON-only output, prompt-injection delimiters, Markdown sanitisation.
-- At most 1 repair attempt per failed batch; degrades cleanly to deterministic prose.
+- Retries only missing tasks, then keeps deterministic prose.
 - Never alters task cuts, files, order, or dependencies.
 """
 
@@ -28,25 +28,36 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from functools import cached_property
 
 from hollowgit.core.manifest import find_readme_path
 from hollowgit.core.env import sanitize_python_spec
 from hollowgit.server.cli_llm import (
-    CLI_BATCH_SIZE,
-    CLI_BATCH_TIMEOUT_S,
+    DEFAULT_REASONING_EFFORT,
+    TEACHING_BATCH_SIZE,
     CLI_MAX_WORKERS,
     CLI_PROVIDERS,
     CliProviderError,
     _emit_llm_log,
     call_cli_chat,
     is_cli_provider,
+    normalize_reasoning_effort,
+    resolve_cli_reasoning_effort,
+)
+from hollowgit.server.llm_reasoning import (
+    CUSTOM_REASONING_FORMATS,
+    http_effort_fields,
+    http_reasoning_provider,
+    is_openai_reasoning_model,
+    local_api_endpoint,
+    local_reasoning_options,
+    rejected_http_effort,
 )
 
 PREGEN_WINDOW = 10
 PREFETCH_THRESHOLD = 4
-BATCH_SIZE = 3
+BATCH_SIZE = TEACHING_BATCH_SIZE
 MAX_BATCH_WINDOW = 10
-BATCH_TIMEOUT_S = 30.0
 MAX_LLM_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MB cap on single LLM HTTP response
 MAX_EXCERPT_TOTAL_BYTES = 260_000
 MAX_EXCERPT_PER_FILE_BYTES = 32_000
@@ -83,6 +94,12 @@ LLM_PROVIDERS: dict[str, dict] = {
         "base_url": "http://127.0.0.1:1234/v1",
         "default_model": "local-model",
         "requires_key": False,
+    },
+    "vscode-lm": {
+        "label": "VS Code Language Model",
+        "base_url": "",
+        "default_model": "",
+        "requires_key": True,
     },
     "custom": {
         "label": "Custom OpenAI-Compatible",
@@ -161,11 +178,13 @@ class LLMConfig:
     api_key: str = ""
     model: str = ""
     requires_api_key: bool = True
-    timeout_s: float = BATCH_TIMEOUT_S
+    timeout_s: float | None = None
     transport: str = "http"
     cli_path: str = ""
     batch_size: int = BATCH_SIZE
     max_workers: int = 3
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT
+    custom_reasoning_format: str = "auto"
 
     @property
     def configured(self) -> bool:
@@ -191,6 +210,8 @@ def resolve_llm_config(
     timeout_s: float | None = None,
     batch_size: int | None = None,
     max_workers: int | None = None,
+    reasoning_effort: str | None = None,
+    custom_reasoning_format: str = "auto",
 ) -> LLMConfig:
     """Resolve an ``LLMConfig`` from explicit arguments (without reading os.environ)."""
     raw_prov = (provider or "auto").strip().lower()
@@ -199,9 +220,11 @@ def resolve_llm_config(
     clean_url = normalize_chat_endpoint(endpoint_url or base_url)
     clean_model = (model or "").strip()
     clean_cli_path = (cli_path or "").strip()
+    effort = normalize_reasoning_effort(reasoning_effort)
+    custom_format = custom_reasoning_format if custom_reasoning_format in CUSTOM_REASONING_FORMATS else "auto"
 
     if prov in {"off", "deterministic", "none"}:
-        return LLMConfig(provider="off", timeout_s=BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s))
+        return LLMConfig(provider="off", timeout_s=timeout_s)
 
     if prov == "auto":
         if clean_url and not clean_key:
@@ -209,7 +232,7 @@ def resolve_llm_config(
         elif clean_url or clean_key:
             prov = "openrouter"
         else:
-            return LLMConfig(provider="off", timeout_s=BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s))
+            return LLMConfig(provider="off", timeout_s=timeout_s)
 
     preset = LLM_PROVIDERS.get(prov)
     if preset is None:
@@ -223,11 +246,12 @@ def resolve_llm_config(
             api_key="",
             model=clean_model or str(preset.get("default_model") or ""),
             requires_api_key=False,
-            timeout_s=CLI_BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s),
+            timeout_s=timeout_s,
             transport="cli",
             cli_path=clean_cli_path,
-            batch_size=CLI_BATCH_SIZE if batch_size is None else max(1, int(batch_size)),
+            batch_size=BATCH_SIZE if batch_size is None else max(1, min(BATCH_SIZE, int(batch_size))),
             max_workers=CLI_MAX_WORKERS if max_workers is None else max(1, int(max_workers)),
+            reasoning_effort=effort,
         )
 
     resolved_url = clean_url or normalize_chat_endpoint(preset["base_url"])
@@ -243,11 +267,13 @@ def resolve_llm_config(
         api_key=clean_key,
         model=resolved_model,
         requires_api_key=requires_key,
-        timeout_s=BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s),
+        timeout_s=timeout_s,
         transport="http",
         cli_path="",
-        batch_size=BATCH_SIZE if batch_size is None else max(1, int(batch_size)),
+        batch_size=BATCH_SIZE if batch_size is None else max(1, min(BATCH_SIZE, int(batch_size))),
         max_workers=3 if max_workers is None else max(1, int(max_workers)),
+        reasoning_effort=effort,
+        custom_reasoning_format=custom_format,
     )
 
 
@@ -303,6 +329,7 @@ def resolve_llm_config_from_env(environ: dict[str, str] | None = None) -> LLMCon
             cli_path=explicit_cli_path,
             timeout_s=explicit_timeout,
             max_workers=explicit_workers,
+            reasoning_effort=resolve_cli_reasoning_effort(prov, env),
         )
 
     or_key = (env.get("OPENROUTER_API_KEY") or env.get("OPENROUTER_KEY") or "").strip()
@@ -351,6 +378,8 @@ def resolve_llm_config_from_env(environ: dict[str, str] | None = None) -> LLMCon
         model=model,
         timeout_s=explicit_timeout,
         max_workers=explicit_workers,
+        reasoning_effort=env.get("HOLLOWGIT_LLM_REASONING_EFFORT"),
+        custom_reasoning_format=(env.get("HOLLOWGIT_LLM_CUSTOM_REASONING_FORMAT") or "auto").strip().lower(),
     )
 
 
@@ -1163,22 +1192,29 @@ class OpenAICompatibleEnricher:
             self.timeout_s = config.timeout_s
             self.transport = "cli" if (config.transport == "cli" or is_cli_provider(config.provider)) else "http"
             self.cli_path = config.cli_path
-            self.batch_size = max(1, int(config.batch_size or (CLI_BATCH_SIZE if self.transport == "cli" else BATCH_SIZE)))
+            self.batch_size = max(1, min(BATCH_SIZE, int(config.batch_size or BATCH_SIZE)))
+            self.reasoning_effort = normalize_reasoning_effort(config.reasoning_effort)
+            self.custom_reasoning_format = config.custom_reasoning_format
             self.max_workers = max(1, int(config.max_workers or (CLI_MAX_WORKERS if self.transport == "cli" else 3)))
         else:
             raw_prov = (provider or ("openrouter" if "openrouter.ai" in (base_url or endpoint_url) else "custom")).strip().lower()
             prov = _PROVIDER_ALIASES.get(raw_prov, raw_prov)
             preset = LLM_PROVIDERS.get(prov)
             self.provider = prov
+            self.reasoning_effort = (
+                resolve_cli_reasoning_effort(prov, os.environ)
+                if is_cli_provider(prov) else DEFAULT_REASONING_EFFORT
+            )
+            self.custom_reasoning_format = "auto"
             if is_cli_provider(prov):
                 self.transport = "cli"
                 self.api_key = ""
                 self.model = (model or "").strip() if model != "google/gemini-2.5-flash" else ""
                 self.endpoint_url = ""
                 self.requires_api_key = False
-                self.timeout_s = CLI_BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s)
+                self.timeout_s = timeout_s
                 self.cli_path = (cli_path or "").strip()
-                self.batch_size = CLI_BATCH_SIZE
+                self.batch_size = BATCH_SIZE
                 self.max_workers = CLI_MAX_WORKERS
             else:
                 self.transport = "http"
@@ -1191,7 +1227,7 @@ class OpenAICompatibleEnricher:
                     self.requires_api_key = bool(preset["requires_key"])
                 else:
                     self.requires_api_key = True
-                self.timeout_s = BATCH_TIMEOUT_S if timeout_s is None else float(timeout_s)
+                self.timeout_s = timeout_s
                 self.cli_path = ""
                 self.batch_size = BATCH_SIZE
                 self.max_workers = 3
@@ -1212,7 +1248,18 @@ class OpenAICompatibleEnricher:
             return False
         return True
 
+    @cached_property
+    def reasoning_provider(self) -> str:
+        return http_reasoning_provider(self.provider, self.endpoint_url, self.custom_reasoning_format)
+
+    @cached_property
+    def local_effort_options(self) -> tuple[str, ...]:
+        if self.configured and self.reasoning_provider in {"ollama", "lmstudio"}:
+            return local_reasoning_options(self.reasoning_provider, self.endpoint_url, self.model, self.api_key)
+        return ()
+
     def _call_chat(self, system_prompt: str, user_payload: str) -> tuple[str, int, int]:
+        timeout_s = self.timeout_s
         if self.transport == "cli":
             return call_cli_chat(
                 self.provider,
@@ -1220,7 +1267,8 @@ class OpenAICompatibleEnricher:
                 user_payload,
                 model=self.model,
                 cli_path=self.cli_path,
-                timeout_s=self.timeout_s,
+                timeout_s=timeout_s,
+                reasoning_effort=self.reasoning_effort,
             )
         parsed_ep = urllib.parse.urlparse(self.endpoint_url)
         if parsed_ep.scheme not in {"http", "https"} or not parsed_ep.netloc:
@@ -1241,30 +1289,75 @@ class OpenAICompatibleEnricher:
             headers["HTTP-Referer"] = "https://github.com/hollowgit/hollowgit"
             headers["X-Title"] = "HollowGit"
 
-        body = json.dumps(req_body).encode("utf-8")
+        effort_fields = http_effort_fields(
+            self.reasoning_provider, self.model, self.reasoning_effort,
+            self.local_effort_options if self.reasoning_effort != "default" else (),
+        )
+        if self.reasoning_provider == "openai" and is_openai_reasoning_model(self.model):
+            req_body.pop("temperature")
+        native_lmstudio = self.reasoning_provider == "lmstudio" and bool(effort_fields)
+        if native_lmstudio:
+            url = local_api_endpoint(self.endpoint_url, "/api/v1/chat")
+            payload = {
+                "model": self.model,
+                "system_prompt": system_prompt,
+                "input": user_payload,
+                "store": False,
+                **effort_fields,
+            }
+        else:
+            url, payload = self.endpoint_url, {**req_body, **effort_fields}
+
         started_http = time.monotonic()
         _emit_llm_log(
-            f"[LLM HTTP] start provider={self.provider} model={self.model} endpoint={self.endpoint_url} "
+            f"[LLM HTTP] start provider={self.provider} model={self.model} "
+            f"effort={self.reasoning_effort if effort_fields else 'default'} "
             f"prompt_chars={len(system_prompt) + len(user_payload)}"
         )
-        req = urllib.request.Request(self.endpoint_url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            raw = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_LLM_RESPONSE_BYTES:
-                raise ValueError("LLM HTTP response exceeded 4 MB size limit")
-            data = json.loads(raw.decode("utf-8", "replace"))
-        choices = data.get("choices") or []
-        content = ""
-        if choices and isinstance(choices[0], dict):
-            content = (choices[0].get("message") or {}).get("content") or ""
-        usage = data.get("usage") or {}
-        in_tok = int(usage.get("prompt_tokens") or _estimate_tokens(system_prompt + user_payload))
-        out_tok = int(usage.get("completion_tokens") or _estimate_tokens(content))
+        try:
+            data = self._post_chat(url, payload, headers, timeout_s)
+        except urllib.error.HTTPError as error:
+            remaining_s = None if timeout_s is None else timeout_s - (time.monotonic() - started_http)
+            if not effort_fields or (remaining_s is not None and remaining_s <= 1) or not rejected_http_effort(error):
+                raise
+            _emit_llm_log(f"[LLM HTTP] provider={self.provider} rejected effort={self.reasoning_effort}; using provider default")
+            data = self._post_chat(self.endpoint_url, req_body, headers, remaining_s)
+            native_lmstudio = False
+
+        if native_lmstudio:
+            content = "".join(
+                item["content"] for item in data.get("output") or []
+                if isinstance(item, dict) and item.get("type") == "message" and isinstance(item.get("content"), str)
+            )
+            stats = data.get("stats") or {}
+            reported_input, reported_output = stats.get("input_tokens"), stats.get("total_output_tokens")
+        else:
+            choices = data.get("choices") or []
+            content = ""
+            if choices and isinstance(choices[0], dict):
+                content = (choices[0].get("message") or {}).get("content") or ""
+            usage = data.get("usage") or {}
+            reported_input, reported_output = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        in_tok = int(reported_input or _estimate_tokens(system_prompt + user_payload))
+        out_tok = int(reported_output or _estimate_tokens(content))
         _emit_llm_log(
             f"[LLM HTTP] done provider={self.provider} model={self.model} "
             f"wall={time.monotonic() - started_http:.1f}s in_tok={in_tok} out_tok={out_tok} resp_chars={len(content)}"
         )
         return content, in_tok, out_tok
+
+    @staticmethod
+    def _post_chat(url: str, payload: dict, headers: dict, timeout_s: float | None) -> dict:
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_LLM_RESPONSE_BYTES:
+            raise ValueError("LLM HTTP response exceeded 4 MB size limit")
+        data = json.loads(raw.decode("utf-8", "replace"))
+        if not isinstance(data, dict):
+            raise ValueError("LLM HTTP response must be a JSON object")
+        return data
 
     def _enrich_single_subbatch(
         self,
@@ -1278,7 +1371,7 @@ class OpenAICompatibleEnricher:
         bounded_excerpts: dict[str, str],
         dep_paths_by_id: dict[str, str],
     ) -> dict:
-        """Enrich up to BATCH_SIZE tasks (with 1 JSON repair + 1 missing-task retry max)."""
+        """Enrich up to BATCH_SIZE tasks and retry only those missing valid teaching."""
         batch_items = []
         for task in subbatch:
             tf = task["target"]["files"][0]
@@ -1387,6 +1480,7 @@ class OpenAICompatibleEnricher:
                 payload_obj["repair"] = repair_note
             try:
                 resp_content, ci, co = self._call_chat(task_sys_prompt, json.dumps(payload_obj, ensure_ascii=False))
+                last_exc = None
                 calls += 1
                 in_tokens += ci
                 out_tokens += co
@@ -1399,7 +1493,10 @@ class OpenAICompatibleEnricher:
                 last_exc = exc
                 return 0
 
-        # 1. Initial call for the sub-batch (automatically salvages complete tasks from truncated JSON!).
+        def _can_repair() -> bool:
+            return not isinstance(last_exc, TimeoutError) and not _is_fatal_llm_error(last_exc)
+
+        # 1. Initial call also salvages complete tasks from truncated JSON.
         tried_single_ids: set[str] = set()
         if len(batch_items) == 1:
             tried_single_ids.add(batch_items[0]["id"])
@@ -1410,14 +1507,14 @@ class OpenAICompatibleEnricher:
 
         # 2. Surgical retry ONLY for missing tasks — never regenerate tasks that already succeeded!
         missing_items = [bi for bi in batch_items if bi["id"] not in updates]
-        if missing_items and not fatal_error:
+        if missing_items and _can_repair():
             if not updates and len(missing_items) > 1:
                 # Full batch failed or truncated before task 1 finished -> split into smaller halves
                 # so each response stays well within model output-token limits.
                 mid = len(missing_items) // 2
                 for half in (missing_items[:mid], missing_items[mid:]):
-                    if not half or fatal_error:
-                        continue
+                    if not _can_repair():
+                        break
                     if len(half) == 1:
                         tried_single_ids.add(half[0]["id"])
                     repairs += 1
@@ -1453,7 +1550,9 @@ class OpenAICompatibleEnricher:
             if bi["id"] not in updates and bi["id"] not in tried_single_ids
         ]
         if still_missing and len(batch_items) > 1 and not fatal_error and last_exc is None:
-            for single in still_missing[:3]:
+            for single in still_missing:
+                if not _can_repair():
+                    break
                 tried_single_ids.add(single["id"])
                 repairs += 1
                 _attempt(
@@ -1467,7 +1566,7 @@ class OpenAICompatibleEnricher:
                     fatal_error = True
                     break
 
-        remaining_count = sum(1 for bi in batch_items if bi["id"] not in updates)
+        remaining_count = len(batch_items) - len(updates)
         if remaining_count > 0:
             if last_exc is not None and not updates:
                 warnings.append(f"teaching batch {batch_label} failed: {last_exc}")
@@ -1530,7 +1629,7 @@ class OpenAICompatibleEnricher:
         for t in batch_tasks:
             dep_map.setdefault(t["id"], t["target"]["files"][0]["path"])
 
-        effective_batch_size = max(1, int(self.batch_size or BATCH_SIZE))
+        effective_batch_size = max(1, min(BATCH_SIZE, int(self.batch_size or BATCH_SIZE)))
         subbatches = [batch_tasks[i : i + effective_batch_size] for i in range(0, len(batch_tasks), effective_batch_size)]
         results_by_idx: dict[int, dict] = {}
         total_subbatches = len(subbatches)

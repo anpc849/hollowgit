@@ -1159,6 +1159,7 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
   };
   const vscode = makeMockVscode();
   vscode.window.showInputBox = async () => "sk-secret-test-key";
+  vscode.configStore.llmBaseUrl = "http://127.0.0.1:11434/v1";
 
   const enrichCalls = [];
   const tasks12 = Array.from({ length: 12 }, (_, i) => ({
@@ -1191,10 +1192,19 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
     tasks: tasks12.map((t) => ({ ...t, title: `[AI] Task ${t.order}`, teaching_enriched: true })),
   };
 
+  let startRefresh;
+  const refreshStarted = new Promise((resolve) => { startRefresh = resolve; });
+  let prefetchStarted;
   const ctrl = createController(vscode, mockContext, {
     preflightRunner: readyPreflight,
     bridge: {
       async getRoadmap() { return { ok: true, roadmap: roadmapInitial }; },
+      refreshLanguage({ cancelToken }) {
+        return new Promise((_resolve, reject) => {
+          cancelToken.onCancel(() => reject(Object.assign(new Error("Cancelled"), { code: "E_CANCELLED" })));
+          startRefresh();
+        });
+      },
       async getTaskDetail(_ws, tid) {
         return {
           ok: true,
@@ -1206,6 +1216,12 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
       },
       async enrichNext(opts) {
         enrichCalls.push(opts);
+        if (prefetchStarted) {
+          return new Promise((_resolve, reject) => {
+            opts.cancelToken.onCancel(() => reject(Object.assign(new Error("Cancelled"), { code: "E_CANCELLED" })));
+            prefetchStarted();
+          });
+        }
         return {
           ok: true,
           enriched_count: 2,
@@ -1240,19 +1256,41 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
   assert.equal(ctrl.maybePrefetchNextWindow("/tmp/learner-ws", roadmapAfterEnrich, "t_8"), null);
   assert.equal(enrichCalls.length, 1);
 
+  const refresh = ctrl.applyLanguageToRepo();
+  await Promise.race([refreshStarted, refresh.then(() => assert.fail("Expected teaching to start"))]);
+  assert.equal(ctrl.sidebarProvider.state.activity.cancellable, true);
+  await ctrl.sidebarProvider.onMessage({ type: "cancelActivity" });
+  assert.equal(await refresh, null);
+  assert.equal(ctrl.sidebarProvider.state.roadmap, roadmapAfterEnrich);
+
+  const started = new Promise((resolve) => { prefetchStarted = resolve; });
+  const cancelledPrefetch = ctrl.maybePrefetchNextWindow("/tmp/learner-ws", roadmapInitial, "t_8");
+  assert.ok(cancelledPrefetch, "Expected prefetch to start");
+  await started;
+  assert.equal(ctrl.sidebarProvider.state.prefetching, true);
+  await ctrl.sidebarProvider.onMessage({ type: "cancelPrefetch" });
+  assert.equal(await cancelledPrefetch, null);
+  assert.equal(ctrl.sidebarProvider.state.prefetching, false);
+  assert.equal(ctrl.maybePrefetchNextWindow("/tmp/learner-ws", roadmapInitial, "t_8"), null);
+
   ctrl.ghostController.dispose();
 });
 
 test("VS Code Built-in AI (vscode.lm) proxy authenticates, streams JSON, picks models, and degrades cleanly", async () => {
   const receivedPrompts = [];
+  const receivedOptions = [];
   const mockModels = [
     {
       id: "copilot-gpt-4o",
       name: "GPT-4o",
       vendor: "copilot",
       family: "gpt-4o",
-      async sendRequest(messages) {
+      modelOptions: { reasoningEffort: ["low", "medium", "high"] },
+      maxInputTokens: 300,
+      async countTokens(message) { return message.content.length; },
+      async sendRequest(messages, options) {
         receivedPrompts.push(messages);
+        receivedOptions.push(options);
         return {
           text: (async function* () {
             yield '{"tasks":[';
@@ -1302,10 +1340,11 @@ test("VS Code Built-in AI (vscode.lm) proxy authenticates, streams JSON, picks m
     // Default provider is now VS Code Built-in AI ("vscode-lm") out of the box
     assert.equal(ctrl.sidebarProvider.state.llmProvider, "vscode-lm");
     const env = await ctrl.buildLlmEnv();
-    assert.equal(env.HOLLOWGIT_LLM_PROVIDER, "custom");
+    assert.equal(env.HOLLOWGIT_LLM_PROVIDER, "vscode-lm");
     assert.ok(env.HOLLOWGIT_LLM_BASE_URL.startsWith("http://127.0.0.1:"));
     assert.ok(env.HOLLOWGIT_LLM_API_KEY.length >= 32);
     assert.equal(env.HOLLOWGIT_LLM_MODEL, "copilot-gpt-4o");
+    assert.equal(env.HOLLOWGIT_LLM_REASONING_EFFORT, "medium");
 
     // Wrong token -> 401
     const unauth = await fetch(`${env.HOLLOWGIT_LLM_BASE_URL}/chat/completions`, {
@@ -1324,6 +1363,7 @@ test("VS Code Built-in AI (vscode.lm) proxy authenticates, streams JSON, picks m
       },
       body: JSON.stringify({
         model: "copilot-gpt-4o",
+        reasoning_effort: "medium",
         messages: [
           { role: "system", content: "Return JSON only." },
           { role: "user", content: '{"tasks":[{"id":"t_1"}]}' },
@@ -1335,6 +1375,7 @@ test("VS Code Built-in AI (vscode.lm) proxy authenticates, streams JSON, picks m
     assert.equal(data.model, "copilot-gpt-4o");
     assert.equal(data.choices[0].message.content, '{"tasks":[{"id":"t_1","title":"Build app.py"}]}');
     assert.equal(receivedPrompts.length, 1);
+    assert.deepEqual(receivedOptions[0].modelOptions, { reasoningEffort: "medium" });
     assert.equal(receivedPrompts[0].length, 1);
     assert.ok(receivedPrompts[0][0].content.includes("Return JSON only."));
     assert.ok(receivedPrompts[0][0].content.includes('{"tasks":[{"id":"t_1"}]}'));
@@ -1342,6 +1383,7 @@ test("VS Code Built-in AI (vscode.lm) proxy authenticates, streams JSON, picks m
     // QuickPick lets user pick a specific VS Code model
     const chosen = await ctrl.editLlmModel();
     assert.equal(chosen, "copilot-claude-sonnet");
+    assert.equal((await ctrl.buildLlmEnv()).HOLLOWGIT_LLM_REASONING_EFFORT, "default");
 
     // Settings UI renders VS Code Built-in AI cleanly
     assert.ok(LLM_PROVIDERS.some((p) => p.id === "vscode-lm"));
@@ -3083,7 +3125,13 @@ test("Local CLI LLM providers (Antigravity, Codex, OpenCode): probing, env wirin
   assert.equal(agyReady.ok, true);
   assert.equal(agyReady.provider, "antigravity");
   const agyEnv = await ctrl.buildLlmEnv();
-  assert.deepEqual(agyEnv, { HOLLOWGIT_LLM_PROVIDER: "antigravity" });
+  assert.deepEqual(agyEnv, {
+    HOLLOWGIT_LLM_PROVIDER: "antigravity",
+    HOLLOWGIT_LLM_REASONING_EFFORT: "medium",
+  });
+  assert.equal(ctrl.sidebarProvider.state.llmReasoningEffort, "medium");
+  await ctrl.setLlmReasoningEffort("high");
+  assert.equal((await ctrl.buildLlmEnv()).HOLLOWGIT_LLM_REASONING_EFFORT, "high");
 
   await ctrl.setLlmProvider("codex");
   const codexReady = await ctrl.checkLlmReady();
@@ -3100,6 +3148,7 @@ test("Local CLI LLM providers (Antigravity, Codex, OpenCode): probing, env wirin
   const ocEnv = await ctrl.buildLlmEnv();
   assert.deepEqual(ocEnv, {
     HOLLOWGIT_LLM_PROVIDER: "opencode",
+    HOLLOWGIT_LLM_REASONING_EFFORT: "medium",
     HOLLOWGIT_LLM_MODEL: "openai/gpt-4o",
     HOLLOWGIT_LLM_CLI_PATH: "/opt/bin/opencode",
   });
@@ -3113,6 +3162,9 @@ test("Local CLI LLM providers (Antigravity, Codex, OpenCode): probing, env wirin
   await ctrl.setLlmProvider("opencode");
   assert.equal(ctrl.sidebarProvider.state.llmModel, "openai/gpt-4o");
   assert.equal(ctrl.sidebarProvider.state.llmCliPath, "/opt/bin/opencode");
+  await ctrl.setLlmProvider("antigravity");
+  assert.equal(ctrl.sidebarProvider.state.llmReasoningEffort, "high");
+  assert.equal((await ctrl.buildLlmEnv()).HOLLOWGIT_LLM_REASONING_EFFORT, "high");
 
   // 5. Settings -> AI SSR renders CLI status badge, Re-check, install hint (when missing), and policy note
   const agyHtml = renderSidebarHtml({
@@ -3127,6 +3179,7 @@ test("Local CLI LLM providers (Antigravity, Codex, OpenCode): probing, env wirin
   assert.match(agyHtml, /gemini-2\.5-flash/);
   assert.match(agyHtml, /Re-check/);
   assert.match(agyHtml, /CLI Path/);
+  assert.match(agyHtml, /Thinking Effort/);
 
   const codexMissingHtml = renderSidebarHtml({
     settingsOpen: true,

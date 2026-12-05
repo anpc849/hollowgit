@@ -102,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mile.add_argument("--timeout", type=float)
 
     sub.add_parser("preflight")
+    sub.add_parser("local-effort-options")
 
     p_env = sub.add_parser("setup-env")
     p_env.add_argument("--workspace", required=True)
@@ -191,6 +192,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "preflight":
             out = {"ok": True, **env_mgr.detect_environment()}
+        elif args.cmd == "local-effort-options":
+            from hollowgit.server.llm_teaching import OpenAICompatibleEnricher, resolve_llm_config_from_env
+
+            enricher = OpenAICompatibleEnricher.from_config(resolve_llm_config_from_env())
+            out = {"ok": True, "options": enricher.local_effort_options}
         elif args.cmd == "setup-env":
             out = setup_session_env(
                 args.workspace,
