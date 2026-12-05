@@ -1,5 +1,7 @@
 "use strict";
 
+const { mentorGoal } = require("./mentorGuide");
+
 /**
  * Extract ordered 1-based teaching blocks for the active task.
  * Uses LLM walkthrough sub-ranges when available, otherwise falls back
@@ -62,9 +64,7 @@ function extractTeachingBlocks(detail) {
     matching.push(item);
   }
 
-  const tradeoffs = Array.isArray(teaching.senior_tradeoffs) ? teaching.senior_tradeoffs : [];
-  const goal = String(teaching.goal || "").trim();
-  const whyHere = String(teaching.why_here || "").trim();
+  const goal = mentorGoal(teaching);
 
   if (matching.length > 0) {
     return matching.map((item, idx) => ({
@@ -79,8 +79,6 @@ function extractTeachingBlocks(detail) {
       explanation: item.text,
       lineNotes: item.lineNotes,
       goal,
-      whyHere,
-      tradeoffs,
       isWalkthrough: true,
     }));
   }
@@ -94,11 +92,9 @@ function extractTeachingBlocks(detail) {
     endLine: sliceEnd,
     title: task.title || targetPath,
     stepTitle: "",
-    explanation: goal || whyHere || `Reconstruct ${targetPath} (L${sliceStart}-${sliceEnd}).`,
+    explanation: goal || `Reconstruct ${targetPath} (L${sliceStart}-${sliceEnd}).`,
     lineNotes: [],
     goal,
-    whyHere,
-    tradeoffs,
     isWalkthrough: false,
   }];
 }

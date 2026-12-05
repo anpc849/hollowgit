@@ -17,19 +17,24 @@ from hollowgit.core import gitio
 from hollowgit.core.hydrate import hydrate_plan_from_clone
 from hollowgit.core.manifest import build_manifest, build_teaching_excerpts, find_readme_path, sha256_hex
 from hollowgit.core.milestones import run_milestone
+from hollowgit.core.practice import PRACTICE_FORMATS
 from hollowgit.core.sample import build_sample_repo
 from hollowgit.core.validate import run_checks, validate_plan
+from hollowgit.server.cli_llm import TEACHING_BATCH_SIZE
+from hollowgit.server.llm_teaching import has_mentor_guide
 
 from .storage import (
     clone_target_dir,
     default_storage_dir,
     load_session_bundle,
+    save_json_if_changed,
     save_session_bundle,
     save_session_state,
+    session_dir,
 )
 from .url_check import resolve_source, validate_http_url
 
-PREGEN_WINDOW = 10
+PREGEN_WINDOW = TEACHING_BATCH_SIZE
 PREFETCH_THRESHOLD = 4
 MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MB
 PROGRESS_PREFIX = "HOLLOWGIT_PROGRESS:"
@@ -182,7 +187,7 @@ def _request_plan(
     server_url: str | None,
     manifest: dict,
     *,
-    excerpts: dict[str, str] | None = None,
+    load_excerpts=None,
     options: dict | None = None,
     storage_dir: str | None = None,
     llm_config=None,
@@ -193,9 +198,7 @@ def _request_plan(
         service = _open_local_aicore_service(storage_dir=storage_dir, llm_config=llm_config)
         try:
             body_obj: dict = {"manifest": manifest, "options": options or {}}
-            if excerpts:
-                body_obj["excerpts"] = excerpts
-            status, result = service.create_plan(body_obj, on_progress=on_progress)
+            status, result = service.create_plan(body_obj, on_progress=on_progress, load_excerpts=load_excerpts)
             if status != 200:
                 raise ClientError(
                     result.get("error", f"LOCAL_{status}"),
@@ -214,6 +217,16 @@ def _request_plan(
         label="Requesting roadmap from server",
         detail=f"Waiting for planner at {server_url}...",
     )
+    excerpts = None
+    if load_excerpts is not None:
+        from hollowgit.core.plan import build_plan_from_manifest
+        from hollowgit.server.llm_teaching import teaching_window
+
+        plan = build_plan_from_manifest(manifest, enable_milestones=bool((options or {}).get("enable_milestones", True)))
+        window = teaching_window((options or {}).get("initial_window"))
+        if (options or {}).get("teaching_mode") == "deterministic":
+            window = 0
+        excerpts = load_excerpts(plan, window)
     return upload_plan_request(server_url or "", manifest, excerpts=excerpts, options=options)
 
 
@@ -406,9 +419,14 @@ def init_session(
             detail=f"Ordering {authorable_count} authorable files (from {total_files} total)...",
             meta={"total_files": total_files, "authorable": authorable_count},
         )
-        excerpts = build_teaching_excerpts(extraction) if include_excerpts else None
+        from hollowgit.server.llm_teaching import teaching_paths
+
+        def load_excerpts(plan, window):
+            return build_teaching_excerpts(extraction, paths=teaching_paths(plan["tasks"], window))
+
         plan_options: dict = {
             "teaching_mode": teaching_mode,
+            "include_excerpts": include_excerpts,
             "language_llm": language_llm,
             "enable_milestones": enable_milestones,
         }
@@ -417,7 +435,7 @@ def init_session(
         response = _request_plan(
             normalized_server,
             extraction.manifest,
-            excerpts=excerpts,
+            load_excerpts=load_excerpts if include_excerpts else None,
             options=plan_options,
             storage_dir=storage,
             llm_config=llm_config,
@@ -508,6 +526,7 @@ def init_session(
         session = {
             "version": "1",
             "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "include_excerpts": include_excerpts,
             "source": spec.raw,
             "source_kind": spec.kind,
             "server_url": normalized_server,
@@ -584,11 +603,7 @@ def _compute_task_statuses(session: dict, plan: dict) -> list[dict]:
         else:
             status = "locked"
         tf = task["target"]["files"][0]
-        teaching_enriched = (
-            bool(task["teaching_enriched"])
-            if "teaching_enriched" in task
-            else float((task.get("confidence") or {}).get("teaching") or 0) > 0
-        )
+        teaching_enriched = has_mentor_guide(task)
         out.append({
             "id": tid,
             "order": task["order"],
@@ -650,12 +665,10 @@ def get_roadmap_state(workspace_dir: str) -> dict:
             ahead_enriched += 1
         else:
             break
-    llm_active = bool(
-        plan.get("teaching_status") in {"enriched", "degraded"}
-        or (session.get("llm_stats") or {}).get("enabled")
-    )
+    llm_stats = plan.get("mentor_guide_stats") or session.get("llm_stats") or {}
+    llm_active = bool(plan.get("teaching_status") in {"enriched", "degraded"} or llm_stats.get("enabled"))
     rolling_enrichment = {
-        "window_size": int((plan.get("rolling_enrichment") or {}).get("window_size", PREGEN_WINDOW)),
+        "window_size": PREGEN_WINDOW,
         "enriched_count": enriched_count,
         "total_tasks": len(tasks),
         "pending_count": pending_count,
@@ -674,7 +687,7 @@ def get_roadmap_state(workspace_dir: str) -> dict:
             "graduated_at": session.get("graduated_at"),
             "cached_from_server": session.get("cached_from_server", False),
             "verification": session.get("verification", {}),
-            "llm_stats": session.get("llm_stats", {}),
+            "llm_stats": llm_stats,
             "repo_env": session.get("repo_env", {}),
             "provisioned_count": session.get("provisioned_count", 0),
         },
@@ -736,11 +749,16 @@ def get_task_detail(workspace_dir: str, task_id: str | None = None) -> dict:
     if mid:
         milestone = next((m for m in plan.get("milestones", []) if m["id"] == mid), None)
 
+    from .practice import existing_practice
+
     file_entry = next((f for f in manifest["files"] if f["path"] == path), {})
+    language = file_entry.get("language", "text")
     return {
         "task": task,
+        "practice_path": existing_practice(session["workspace_dir"], path, language),
+        "practice_eligible": file_entry.get("class") == "source" and language in PRACTICE_FORMATS and bool(raw.strip()),
         "status": status_by_id.get(task["id"], "locked"),
-        "language": file_entry.get("language", "text"),
+        "language": language,
         "target_code": target_slice,
         "expected_prefix": expected_prefix,
         "learner_exists": learner_exists,
@@ -1003,36 +1021,26 @@ def refresh_session_language(
     target_server = "local" if is_local_server_url(raw_server) else raw_server
     storage = storage_dir or session.get("storage_dir") or default_storage_dir()
 
-    excerpts: dict[str, str] | None = None
-    if include_excerpts:
-        blobs = _load_target_blobs(old_plan, session["clone_dir"])
-        excerpts = {}
-        used = 0
-        # Always include root README first so LLM keeps full project context on language switch.
+    from hollowgit.server.llm_teaching import teaching_paths
+
+    def load_excerpts(_plan, window):
+        paths = set(teaching_paths(old_plan["tasks"], window))
+        blobs = _load_target_blobs(old_plan, session["clone_dir"], paths) if paths else {}
+        excerpts = {path: raw.decode("utf-8", "replace") for path, raw in blobs.items()}
         readme_path = find_readme_path(f["path"] for f in manifest.get("files", []))
         if readme_path:
-            readme_entry = next((f for f in manifest.get("files", []) if f["path"] == readme_path), None)
-            if readme_entry and readme_entry.get("blob_oid"):
+            entry = next(f for f in manifest["files"] if f["path"] == readme_path)
+            if entry.get("blob_oid"):
                 try:
-                    raw_readme = gitio.blob(session["clone_dir"], readme_entry["blob_oid"])[:12_000]
+                    raw_readme = gitio.blob(session["clone_dir"], entry["blob_oid"])[:12_000]
                     excerpts[readme_path] = raw_readme.decode("utf-8", "replace")
-                    used += len(raw_readme)
                 except OSError:
                     pass
-        for rel_path in sorted(blobs):
-            if rel_path in excerpts:
-                continue
-            snippet = blobs[rel_path][:32_000]
-            if used + len(snippet) > 240_000:
-                remaining = 240_000 - used
-                if remaining < 256:
-                    break
-                snippet = snippet[:remaining]
-            excerpts[rel_path] = snippet.decode("utf-8", "replace")
-            used += len(snippet)
+        return excerpts
 
     plan_options: dict = {
         "teaching_mode": "auto",
+        "include_excerpts": include_excerpts,
         "language_llm": language_llm,
         "enable_milestones": True,
         "force_refresh": force_refresh,
@@ -1042,7 +1050,7 @@ def refresh_session_language(
     response = _request_plan(
         target_server,
         manifest,
-        excerpts=excerpts,
+        load_excerpts=load_excerpts if include_excerpts else None,
         options=plan_options,
         storage_dir=storage,
         llm_config=llm_config,
@@ -1057,7 +1065,12 @@ def refresh_session_language(
             {"issues": [i.as_dict() for i in issues]},
         )
 
+    latest_session, _, _ = load_session_bundle(ws)
+    if latest_session["plan_id"] != session["plan_id"]:
+        return get_roadmap_state(ws)
+    session = latest_session
     session["server_url"] = target_server
+    session["include_excerpts"] = include_excerpts
     session["storage_dir"] = storage
     session["plan_id"] = new_plan["plan_id"]
     session["language_llm"] = new_plan.get("teaching_language", language_llm)
@@ -1077,8 +1090,9 @@ def enrich_next_session_window(
     storage_dir: str | None = None,
     llm_config=None,
     force_refresh: bool = False,
+    include_excerpts: bool | None = None,
 ) -> dict:
-    """Enrich the next rolling window (up to 10 unenriched tasks) with full per-batch excerpts.
+    """Enrich the next rolling window (up to eight unenriched tasks) with full per-batch excerpts.
 
     Works seamlessly in both Local-First zero-server mode and HTTP server mode, merging
     newly enriched prose into local ``.hollowgit/plan.json`` (and server/local SQLite cache)
@@ -1095,11 +1109,6 @@ def enrich_next_session_window(
     tasks = plan.get("tasks") or []
     limit = max(1, min(MAX_BATCH_WINDOW, int(window_size or PREGEN_WINDOW)))
 
-    def _is_enriched(t: dict) -> bool:
-        if "teaching_enriched" in t:
-            return bool(t["teaching_enriched"])
-        return float((t.get("confidence") or {}).get("teaching") or 0) > 0
-
     anchor_id = start_task_id
     if anchor_id is None:
         statuses = _compute_task_statuses(session, plan)
@@ -1110,9 +1119,9 @@ def enrich_next_session_window(
     start_idx = next((idx for idx, t in enumerate(tasks) if t["id"] == anchor_id), 0)
 
     # Pick up to `limit` unenriched tasks at or after `start_idx` (wrapping to earlier unenriched if none ahead).
-    candidates = [t for t in tasks[start_idx:] if force_refresh or not _is_enriched(t)]
+    candidates = [t for t in tasks[start_idx:] if force_refresh or not has_mentor_guide(t)]
     if not candidates:
-        candidates = [t for t in tasks[:start_idx] if force_refresh or not _is_enriched(t)]
+        candidates = [t for t in tasks[:start_idx] if force_refresh or not has_mentor_guide(t)]
     batch_tasks = candidates[:limit]
 
     if not batch_tasks:
@@ -1124,14 +1133,13 @@ def enrich_next_session_window(
             "roadmap": get_roadmap_state(ws),
         }
 
-    # Extract full per-file excerpts (up to 32 KB/file) strictly for files in this rolling batch.
-    batch_paths = {t["target"]["files"][0]["path"] for t in batch_tasks}
-    blobs = _load_target_blobs(plan, session["clone_dir"], batch_paths)
-    batch_excerpts: dict[str, str] = {}
-    for rel_path in sorted(batch_paths):
-        raw = blobs.get(rel_path)
-        if raw is not None:
-            batch_excerpts[rel_path] = raw[:32_000].decode("utf-8", "replace")
+    if include_excerpts is None:
+        include_excerpts = bool(session.get("include_excerpts", True))
+    batch_excerpts = {}
+    if include_excerpts:
+        batch_paths = {t["target"]["files"][0]["path"] for t in batch_tasks}
+        blobs = _load_target_blobs(plan, session["clone_dir"], batch_paths)
+        batch_excerpts = {path: raw.decode("utf-8", "replace") for path, raw in blobs.items()}
 
     dep_paths_by_id = {t["id"]: t["target"]["files"][0]["path"] for t in tasks}
     language_llm = session.get("language_llm") or plan.get("teaching_language") or "en"
@@ -1143,6 +1151,7 @@ def enrich_next_session_window(
         "readme_context": plan.get("readme_context"),
         "tasks": batch_tasks,
         "excerpts": batch_excerpts,
+        "include_excerpts": include_excerpts,
         "dep_paths_by_id": dep_paths_by_id,
         "force_refresh": force_refresh,
     }
@@ -1153,10 +1162,14 @@ def enrich_next_session_window(
         llm_config=llm_config,
     )
     updates = response.get("updates") or {}
-    applied_ids = apply_task_enrichment_updates(plan, updates)
-    if applied_ids:
-        session["llm_stats"] = response.get("llm_stats", session.get("llm_stats", {}))
-        save_session_bundle(ws, session, plan, manifest)
+    # A background provider response must not write an earlier copy of learner progress.
+    latest_session, latest_plan, _ = load_session_bundle(ws)
+    applied_ids = []
+    if latest_plan["plan_id"] == plan["plan_id"] and latest_session.get("language_llm") == session.get("language_llm"):
+        applied_ids = apply_task_enrichment_updates(latest_plan, updates)
+        if applied_ids:
+            latest_plan["mentor_guide_stats"] = response.get("llm_stats", {})
+            save_json_if_changed(session_dir(ws) / "plan.json", latest_plan)
 
     return {
         "ok": True,

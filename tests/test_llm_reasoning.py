@@ -77,7 +77,7 @@ class LlmReasoningTests(unittest.TestCase):
                         enricher._call_chat("system", "user")
                 self.assertEqual(post.call_count, 2 if retries else 1)
 
-    def test_fixed_eight_tasks_per_call_keeps_ten_task_rolling_window(self):
+    def test_window_and_single_request_are_both_eight_tasks(self):
         tasks = [{
             "id": f"t_{i}",
             "target": {"files": [{"path": f"f{i}.py", "source_ref": {"start_line": 1, "end_line": 3}}]},
@@ -89,14 +89,19 @@ class LlmReasoningTests(unittest.TestCase):
 
             def reply(_system, user_payload):
                 items = json.loads(user_payload)["tasks"]
-                return json.dumps({"tasks": [{"id": item["id"], "goal": "Build a function."} for item in items]}), 10, 10
+                return json.dumps({"tasks": [
+                    {"id": item["id"], "goal": "Build a function.", "walkthrough": [
+                        {"start_line": 1, "end_line": 3, "text": "Implement its behavior."},
+                    ]}
+                    for item in items
+                ]}), 10, 10
 
             with self.subTest(provider=provider), mock.patch.object(enricher, "_call_chat", side_effect=reply) as chat:
                 updates, stats = enricher.enrich_task_batch(tasks)
-                self.assertEqual([len(json.loads(call.args[1])["tasks"]) for call in chat.call_args_list], [8, 2])
+                self.assertEqual([len(json.loads(call.args[1])["tasks"]) for call in chat.call_args_list], [8])
                 self.assertIsNone(config.timeout_s)
-                self.assertEqual(len(updates), 10)
-                self.assertEqual(stats.calls, 2)
+                self.assertEqual(len(updates), 8)
+                self.assertEqual(stats.calls, 1)
                 explicit = resolve_llm_config(provider=provider, api_key="test", timeout_s=42)
                 self.assertEqual(explicit.timeout_s, 42)
 

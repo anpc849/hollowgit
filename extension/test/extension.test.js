@@ -368,9 +368,10 @@ test("Unified sidebar keeps main view clean and moves Env + Projects + language_
   const settingsAiHtml = renderSidebarHtml({ ...baseState, settingsOpen: true, settingsTab: "ai" });
   assert.equal(LLM_LANGUAGES.length, 10);
   assert.deepEqual(LLM_PROVIDERS.map((p) => p.id), ["vscode-lm", "antigravity", "codex", "opencode", "custom"]);
-  assert.ok(settingsAiHtml.includes("AI Teaching"));
+  assert.ok(settingsAiHtml.includes("Mentor Guide"));
   assert.ok(settingsAiHtml.includes("Required"));
-  assert.ok(settingsAiHtml.includes("language_llm"));
+  assert.equal(settingsAiHtml.includes("Auto-create practice files"), false);
+  assert.ok(settingsAiHtml.includes("Mentor Guide Language"));
   assert.equal(settingsAiHtml.includes("Ghost Code Mode"), false);
   assert.equal(settingsAiHtml.includes("Ghost Preview Lines"), false);
   assert.equal(settingsAiHtml.includes("Editor Block Teaching"), false);
@@ -608,7 +609,7 @@ test("openRepo creates project subfolder (never nested) and reloads VS Code into
     assert.equal(blockedNoLlm, null);
     assert.equal(ctrl.sidebarProvider.state.settingsOpen, true);
     assert.equal(ctrl.sidebarProvider.state.settingsTab, "ai");
-    assert.ok(ctrl.sidebarProvider.state.notices.some((n) => n.title.includes("LLM Teaching is required")));
+    assert.ok(ctrl.sidebarProvider.state.notices.some((n) => n.title.includes("Mentor Guide requires a model")));
 
     // Once a valid LLM provider is ready (e.g. Custom OpenAI-compatible endpoint with Base URL), openRepo proceeds cleanly
     await ctrl.setLlmProvider("custom");
@@ -828,220 +829,288 @@ test("Workspace settings isolate Python interpreter + Copilot, and empty file sh
   }
 });
 
-test("File completion celebrates once, respects the sound preference, and auto-opens the next file", async () => {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-next-"));
-  try {
-    fs.writeFileSync(path.join(ws, "spinner.py"), "pass\n", "utf8");
-    const openedDocs = [];
-    const vscode = makeMockVscode();
-    delete vscode.configStore.fileCompletionSound;
-    vscode.workspace.workspaceFolders = [{ uri: { fsPath: ws } }];
-    vscode.workspace.openTextDocument = async (uri) => makeMockDocument(uri.fsPath, [""]);
-    vscode.window.showTextDocument = async (doc) => {
-      openedDocs.push(doc.uri.fsPath);
-      const ed = {
-        document: doc,
-        selection: { active: new vscode.Position(0, 0) },
-        setDecorations() {},
+for (const choice of ["explore", "skip", "cancel"]) {
+  test("File completion offers the " + choice + " flow", async () => {
+    const explore = choice === "explore";
+    const requested = choice !== "skip";
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-next-"));
+    try {
+      fs.writeFileSync(path.join(ws, "spinner.py"), "pass\n", "utf8");
+      const openedDocs = [];
+      const vscode = makeMockVscode();
+      delete vscode.configStore.fileCompletionSound;
+      vscode.workspace.workspaceFolders = [{ uri: { fsPath: ws } }];
+      vscode.workspace.openTextDocument = async (uri) => makeMockDocument(uri.fsPath, [""]);
+      vscode.window.showTextDocument = async (doc) => {
+        openedDocs.push(doc.uri.fsPath);
+        const ed = {
+          document: doc,
+          selection: { active: new vscode.Position(0, 0) },
+          setDecorations() {},
+        };
+        vscode.window.activeTextEditor = ed;
+        return ed;
       };
-      vscode.window.activeTextEditor = ed;
-      return ed;
-    };
 
-    const roadmapBefore = {
-      repo: { owner: "acme", name: "mini-agi", head_sha: "f012aa4" },
-      history_trust: "verified",
-      teaching_status: "enriched",
-      session: { repo_env: { kind: "none", ready: true } },
-      phases: [{ id: "p0", order: 1, name: "Core", summary: "" }],
-      tasks: [
-        { id: "t_1", order: 1, title: "Spinner", path: "spinner.py", start_line: 1, end_line: 5, status: "unlocked", tier: "standard", phase: { id: "p0", name: "Core" } },
-        { id: "t_2", order: 2, title: "Exceptions", path: "exceptions.py", start_line: 1, end_line: 10, status: "locked", tier: "standard", phase: { id: "p0", name: "Core" } },
-      ],
-      provisioning: [],
-      progress: { passed: 0, total: 2, percent: 0, active_task_id: "t_1", complete: false },
-    };
-    const otherTask = roadmapBefore.tasks.pop();
-    const finalSlice = { ...roadmapBefore.tasks[0], id: "t_1_final", order: 2, status: "locked" };
-    roadmapBefore.tasks.push(finalSlice, { ...otherTask, order: 3 });
-    roadmapBefore.progress.total = 3;
-    const roadmapPartial = {
-      ...roadmapBefore,
-      tasks: [
-        { ...roadmapBefore.tasks[0], status: "passed" },
-        { ...finalSlice, status: "unlocked" },
-        roadmapBefore.tasks[2],
-      ],
-      progress: { passed: 1, total: 3, percent: 33, active_task_id: "t_1_final", complete: false },
-    };
-    const roadmapAfter = {
-      ...roadmapPartial,
-      tasks: [
-        roadmapPartial.tasks[0],
-        { ...finalSlice, status: "passed" },
-        { ...roadmapBefore.tasks[2], status: "unlocked" },
-      ],
-      progress: { passed: 2, total: 3, percent: 67, active_task_id: "t_2", complete: false },
-    };
-    const details = {
-      t_1: {
-        task: { id: "t_1", order: 1, title: "Spinner", phase: { id: "p0", name: "Core" }, target: { files: [{ path: "spinner.py", mode: "create", source_ref: { start_line: 1, end_line: 5 } }] }, teaching: { goal: "", why_here: "", history_note: "" }, pass: { tier: "standard", checks: [] } },
-        status: "unlocked", expected_prefix: "pass\n", directives: [], last_checks: [],
-      },
-      t_2: {
-        task: { id: "t_2", order: 2, title: "Exceptions", phase: { id: "p0", name: "Core" }, target: { files: [{ path: "exceptions.py", mode: "create", source_ref: { start_line: 1, end_line: 10 } }] }, teaching: { goal: "", why_here: "", history_note: "" }, pass: { tier: "standard", checks: [] } },
-        status: "unlocked", expected_prefix: "class Err(Exception):\n    pass\n", directives: [], last_checks: [],
-      },
-    };
+      const roadmapBefore = {
+        repo: { owner: "acme", name: "mini-agi", head_sha: "f012aa4" },
+        history_trust: "verified",
+        teaching_status: "enriched",
+        session: { repo_env: { kind: "none", ready: true } },
+        phases: [{ id: "p0", order: 1, name: "Core", summary: "" }],
+        tasks: [
+          { id: "t_1", order: 1, title: "Spinner", path: "spinner.py", start_line: 1, end_line: 5, status: "unlocked", tier: "standard", phase: { id: "p0", name: "Core" } },
+          { id: "t_2", order: 2, title: "Exceptions", path: "exceptions.py", start_line: 1, end_line: 10, status: "locked", tier: "standard", phase: { id: "p0", name: "Core" } },
+        ],
+        provisioning: [],
+        progress: { passed: 0, total: 2, percent: 0, active_task_id: "t_1", complete: false },
+      };
+      const otherTask = roadmapBefore.tasks.pop();
+      const finalSlice = { ...roadmapBefore.tasks[0], id: "t_1_final", order: 2, status: "locked" };
+      roadmapBefore.tasks.push(finalSlice, { ...otherTask, order: 3 });
+      roadmapBefore.progress.total = 3;
+      const roadmapPartial = {
+        ...roadmapBefore,
+        tasks: [
+          { ...roadmapBefore.tasks[0], status: "passed" },
+          { ...finalSlice, status: "unlocked" },
+          roadmapBefore.tasks[2],
+        ],
+        progress: { passed: 1, total: 3, percent: 33, active_task_id: "t_1_final", complete: false },
+      };
+      const roadmapAfter = {
+        ...roadmapPartial,
+        tasks: [
+          roadmapPartial.tasks[0],
+          { ...finalSlice, status: "passed" },
+          { ...roadmapBefore.tasks[2], status: "unlocked" },
+        ],
+        progress: { passed: 2, total: 3, percent: 67, active_task_id: "t_2", complete: false },
+      };
+      const details = {
+        t_1: {
+          task: { id: "t_1", order: 1, title: "Spinner", phase: { id: "p0", name: "Core" }, target: { files: [{ path: "spinner.py", mode: "create", source_ref: { start_line: 1, end_line: 5 } }] }, teaching: { goal: "", why_here: "", history_note: "" }, pass: { tier: "standard", checks: [] } },
+          status: "unlocked", expected_prefix: "pass\n", directives: [], last_checks: [], practice_eligible: true,
+        },
+        t_2: {
+          task: { id: "t_2", order: 2, title: "Exceptions", phase: { id: "p0", name: "Core" }, target: { files: [{ path: "exceptions.py", mode: "create", source_ref: { start_line: 1, end_line: 10 } }] }, teaching: { goal: "", why_here: "", history_note: "" }, pass: { tier: "standard", checks: [] } },
+          status: "unlocked", expected_prefix: "class Err(Exception):\n    pass\n", directives: [], last_checks: [], practice_eligible: true,
+        },
+      };
 
-    details.t_1_final = {
-      ...details.t_1,
-      task: { ...details.t_1.task, id: "t_1_final", order: 2 },
-    };
-    details.t_2.task.order = 3;
-    const completedDoc = makeMockDocument(path.join(ws, "spinner.py"), [
-      "def spin():", "    return next_frame()", "frames = make_frames()",
-    ]);
-    const revealUpdates = new Map();
-    let revealFrames = 0;
-    let signalFirstFrame;
-    const firstFrame = new Promise((resolve) => { signalFirstFrame = resolve; });
-    const completedEditor = {
-      document: completedDoc,
-      selection: { active: new vscode.Position(1, 8) },
-      visibleRanges: [new vscode.Range(new vscode.Position(0, 0), new vscode.Position(2, 22))],
-      setDecorations(decoration, ranges) {
-        if (!decoration.opts.light?.backgroundColor) return;
-        revealUpdates.set(decoration, ranges);
-        if (ranges.length) {
-          revealFrames += 1;
-          signalFirstFrame();
-        }
-      },
-    };
-    vscode.window.activeTextEditor = completedEditor;
-    vscode.window.visibleTextEditors = [completedEditor];
-    let saveCount = 0;
-    let soundCount = 0;
-    const ctrl = createController(vscode, null, {
-      preflightRunner: readyPreflight,
-      async playFileCompletionSound() { soundCount += 1; return true; },
-      bridge: {
-        async getRoadmap() { return { ok: true, roadmap: roadmapBefore }; },
-        async getTaskDetail(_ws, tid) { return { ok: true, detail: details[tid || "t_1"] }; },
-        async onSave(_ws, relativePath) {
-          if (relativePath === "exceptions.py") {
+      details.t_1_final = {
+        ...details.t_1,
+        task: { ...details.t_1.task, id: "t_1_final", order: 2 },
+      };
+      details.t_2.task.order = 3;
+      const completedDoc = makeMockDocument(path.join(ws, "spinner.py"), [
+        "def spin():", "    return next_frame()", "frames = make_frames()",
+      ]);
+      const revealUpdates = new Map();
+      let revealFrames = 0;
+      let signalFirstFrame;
+      const firstFrame = new Promise((resolve) => { signalFirstFrame = resolve; });
+      const completedEditor = {
+        document: completedDoc,
+        selection: { active: new vscode.Position(1, 8) },
+        visibleRanges: [new vscode.Range(new vscode.Position(0, 0), new vscode.Position(2, 22))],
+        setDecorations(decoration, ranges) {
+          if (!decoration.opts.light?.backgroundColor) return;
+          revealUpdates.set(decoration, ranges);
+          if (ranges.length) {
+            revealFrames += 1;
+            signalFirstFrame();
+          }
+        },
+      };
+      vscode.window.activeTextEditor = completedEditor;
+      vscode.window.visibleTextEditors = [completedEditor];
+      let saveCount = 0;
+      let soundCount = 0;
+      const practiceCalls = [];
+      let practiceToken;
+      let finishPractice;
+      const pendingPractice = new Promise((resolve) => { finishPractice = resolve; });
+      const ctrl = createController(vscode, null, {
+        preflightRunner: readyPreflight,
+        async playFileCompletionSound() { soundCount += 1; return true; },
+        bridge: {
+          async createPractice(input) {
+            practiceCalls.push(input.path);
+            practiceToken = input.cancelToken;
+            return pendingPractice;
+          },
+          async getRoadmap() { return { ok: true, roadmap: roadmapBefore }; },
+          async getTaskDetail(_ws, tid) { return { ok: true, detail: details[tid || "t_1"] }; },
+          async onSave(_ws, relativePath) {
+            if (relativePath === "exceptions.py") {
+              return {
+                ok: true,
+                task_id: "t_2",
+                task_passed: true,
+                roadmap: {
+                  ...roadmapAfter,
+                  tasks: roadmapAfter.tasks.map((task) => ({ ...task, status: "passed" })),
+                  progress: { passed: 3, total: 3, percent: 100, complete: true, graduated: true },
+                },
+              };
+            }
+            const partial = ++saveCount === 1;
             return {
               ok: true,
-              task_id: "t_2",
+              task_id: partial ? "t_1" : "t_1_final",
               task_passed: true,
-              roadmap: {
-                ...roadmapAfter,
-                tasks: roadmapAfter.tasks.map((task) => ({ ...task, status: "passed" })),
-                progress: { passed: 3, total: 3, percent: 100, complete: true, graduated: true },
-              },
+              checks: [{ type: "ast_match", ok: true, detail: "AST match" }],
+              regressed: [],
+              relocked: [],
+              roadmap: partial ? roadmapPartial : roadmapAfter,
             };
-          }
-          const partial = ++saveCount === 1;
-          return {
-            ok: true,
-            task_id: partial ? "t_1" : "t_1_final",
-            task_passed: true,
-            checks: [{ type: "ast_match", ok: true, detail: "AST match" }],
-            regressed: [],
-            relocked: [],
-            roadmap: partial ? roadmapPartial : roadmapAfter,
-          };
+          },
         },
-      },
-    });
-    await ctrl.refreshRoadmap();
-    assert.equal(ctrl.sidebarProvider.state.fileCompletionSound, true);
+      });
+      ctrl.sidebarProvider.view = { visible: true };
+      await ctrl.refreshRoadmap();
+      assert.equal(ctrl.sidebarProvider.state.fileCompletionSound, true);
+      assert.equal(ctrl.sidebarProvider.state.fileCompletion, null);
 
-    // A partial pass continues in the same file without celebrating.
-    await ctrl.handleDocumentSaved(completedDoc);
-    assert.equal(revealFrames, 0);
-    assert.equal(soundCount, 0);
-    assert.equal(openedDocs.length, 0);
+      // A partial pass continues in the same file without celebrating.
+      await ctrl.handleDocumentSaved(completedDoc);
+      assert.equal(revealFrames, 0);
+      assert.equal(soundCount, 0);
+      assert.equal(openedDocs.length, 0);
+      assert.deepEqual(practiceCalls, []);
 
-    // The entire file passes. Keep it on screen until its reveal has cleared.
-    const completing = ctrl.handleDocumentSaved(completedDoc);
-    await Promise.race([firstFrame, completing]);
-    assert.ok(revealFrames > 0);
-    assert.equal(soundCount, 1);
-    assert.equal(openedDocs.length, 0);
-    await completing;
-    assert.ok(revealFrames > 3);
-    assert.ok([...revealUpdates.values()].every((ranges) => ranges.length === 0));
-    assert.equal(openedDocs.length, 1);
-    assert.equal(openedDocs[0], path.join(ws, "exceptions.py"));
-    assert.ok(fs.existsSync(path.join(ws, "exceptions.py")));
-    assert.equal(vscode.messages.info.length, 0);
-    assert.ok(ctrl.sidebarProvider.state.notices.some((n) => n.title.includes("Opened #3: exceptions.py")));
+      // The entire file passes. Keep it on screen until its reveal has cleared.
+      const completing = ctrl.handleDocumentSaved(completedDoc);
+      await Promise.race([firstFrame, completing]);
+      assert.ok(revealFrames > 0);
+      assert.equal(soundCount, 1);
+      assert.equal(openedDocs.length, 0);
+      await completing;
+      assert.equal(ctrl.sidebarProvider.state.fileCompletion.path, "spinner.py");
+      assert.deepEqual(practiceCalls, []);
+      assert.equal(openedDocs.length, 0);
+      const choiceHtml = renderSidebarHtml(ctrl.sidebarProvider.state);
+      assert.ok(choiceHtml.includes("Create &amp; Explore"));
+      assert.ok(choiceHtml.includes("Next File"));
 
-    const finishedFrames = revealFrames;
-    vscode.window.activeTextEditor = completedEditor;
-    delete vscode.workspace.openTextDocument;
-    const repeatedSave = await ctrl.handleDocumentSaved(completedDoc);
-    assert.equal(repeatedSave?.task_passed, true);
-    assert.equal(openedDocs.length, 1);
-    assert.equal(revealFrames, finishedFrames);
-    assert.equal(soundCount, 1);
+      // A second save while deciding neither advances nor generates a playground.
+      const repeated = await ctrl.handleDocumentSaved(completedDoc);
+      assert.equal(repeated.task_passed, true);
+      assert.equal(ctrl.sidebarProvider.state.fileCompletion.path, "spinner.py");
+      assert.deepEqual(practiceCalls, []);
+      assert.equal(openedDocs.length, 0);
+      assert.equal(soundCount, 1);
 
-    // 2. Viewing the old passed spinner.py displays a CodeLens banner to jump back to active exceptions.py
-    const passedDoc = makeMockDocument(path.join(ws, "spinner.py"), ["pass"]);
-    const passedLenses = ctrl.codeLensProvider.provideCodeLenses(passedDoc);
-    assert.equal(passedLenses.length, 2);
-    assert.ok(passedLenses[0].command.title.includes("Passed"));
-    assert.ok(passedLenses[1].command.title.includes("Open Active Task #3: exceptions.py"));
-    assert.equal(passedLenses[1].command.command, "hollowgit.openTaskFile");
+      let previousOpens = 0;
+      let creating;
+      if (requested) {
+        const practicePath = ".hollowgit/practice/spinner_playground.py";
+        const artifact = path.join(ws, practicePath);
+        fs.mkdirSync(path.dirname(artifact), { recursive: true });
+        fs.writeFileSync(artifact, "# Playground", "utf8");
+        creating = ctrl.sidebarProvider.onMessage({ type: "exploreCompletedFile" });
+        assert.equal(ctrl.sidebarProvider.state.fileCompletion.generating, true);
+        assert.deepEqual(practiceCalls, ["spinner.py"]);
+        await ctrl.sidebarProvider.onMessage({ type: "exploreCompletedFile" });
+        assert.deepEqual(practiceCalls, ["spinner.py"]);
+        if (explore) {
+          finishPractice({ created: true, path: practicePath });
+          await creating;
+          assert.equal(openedDocs[0], artifact);
+          assert.equal(ctrl.sidebarProvider.state.fileCompletion.practicePath, practicePath);
+          // Reopening the same playground skips the provider.
+          await ctrl.sidebarProvider.onMessage({ type: "exploreCompletedFile" });
+          assert.deepEqual(practiceCalls, ["spinner.py"]);
+          previousOpens = 2;
+        }
+      }
 
-    await ctrl.sidebarProvider.onMessage({ type: "setFileCompletionSound", value: false });
-    assert.equal(vscode.configStore.fileCompletionSound, false);
-    assert.equal(ctrl.sidebarProvider.state.fileCompletionSound, false);
-    const mutedDoc = makeMockDocument(path.join(ws, "exceptions.py"), ["class Err(Exception): pass"]);
-    const mutedEditor = {
-      ...completedEditor,
-      document: mutedDoc,
-      selection: { active: new vscode.Position(0, 10) },
-      visibleRanges: [new vscode.Range(new vscode.Position(0, 0), new vscode.Position(0, 26))],
-    };
-    vscode.window.activeTextEditor = mutedEditor;
-    vscode.window.visibleTextEditors = [mutedEditor];
-    const mutedPass = await ctrl.handleDocumentSaved(mutedDoc);
-    assert.equal(mutedPass.roadmap.progress.graduated, true);
-    assert.equal(soundCount, 1);
-    assert.ok(revealFrames > finishedFrames);
-    ctrl.fileCompletionReveal.dispose();
-    await ctrl.sidebarProvider.onMessage({ type: "setFileCompletionSound", value: true });
-    assert.equal(ctrl.sidebarProvider.state.fileCompletionSound, true);
+      await ctrl.sidebarProvider.onMessage({ type: "continueAfterFile" });
+      if (choice === "cancel") {
+        assert.equal(practiceToken.aborted, true);
+        finishPractice({ created: true, path: ".hollowgit/practice/spinner_playground.py" });
+        await creating;
+      }
+      assert.equal(ctrl.sidebarProvider.state.fileCompletion, null);
+      assert.ok(revealFrames > 3);
+      assert.ok([...revealUpdates.values()].every((ranges) => ranges.length === 0));
+      assert.equal(openedDocs.length, previousOpens + 1);
+      assert.equal(openedDocs.at(-1), path.join(ws, "exceptions.py"));
+      assert.deepEqual(practiceCalls, requested ? ["spinner.py"] : []);
+      assert.ok(fs.existsSync(path.join(ws, "exceptions.py")));
+      assert.equal(vscode.messages.info.length, 0);
+      assert.ok(ctrl.sidebarProvider.state.notices.some((n) => n.title.includes("Opened #3: exceptions.py")));
 
-    // 3. In-extension Activity progress & Notice Center render inside Astryx sidebar (and dismiss works)
-    const activityHtml = renderSidebarHtml({
-      settingsOpen: true,
-      activity: { id: 1, title: "Preparing Dice_Rolling_Stimulator", detail: "Cloning repo & building plan..." },
-      notices: [
-        {
-          id: 99,
-          level: "success",
-          title: "Environment check passed",
-          detail: "All required tools are ready.",
-        },
-      ],
-    });
-    assert.ok(activityHtml.includes("Preparing Dice_Rolling_Stimulator"));
-    assert.ok(activityHtml.includes("hg-indeterminate-bar"));
-    assert.ok(activityHtml.includes("Environment check passed"));
-    const firstNoticeId = ctrl.sidebarProvider.state.notices[0].id;
-    ctrl.dismissNotice(firstNoticeId);
-    assert.equal(ctrl.sidebarProvider.state.notices.some((n) => n.id === firstNoticeId), false);
-    ctrl.clearNoticeTimers();
+      const finishedFrames = revealFrames;
+      vscode.window.activeTextEditor = completedEditor;
+      delete vscode.workspace.openTextDocument;
+      const repeatedSave = await ctrl.handleDocumentSaved(completedDoc);
+      assert.equal(repeatedSave?.task_passed, true);
+      assert.equal(openedDocs.length, previousOpens + 1);
+      assert.equal(revealFrames, finishedFrames);
+      assert.equal(soundCount, 1);
 
-    ctrl.ghostController.dispose();
-  } finally {
-    fs.rmSync(ws, { recursive: true, force: true });
-  }
-});
+      // 2. Viewing the old passed spinner.py displays a CodeLens banner to jump back to active exceptions.py
+      const passedDoc = makeMockDocument(path.join(ws, "spinner.py"), ["pass"]);
+      const passedLenses = ctrl.codeLensProvider.provideCodeLenses(passedDoc);
+      assert.equal(passedLenses.length, 2);
+      assert.ok(passedLenses[0].command.title.includes("Passed"));
+      assert.ok(passedLenses[1].command.title.includes("Open Active Task #3: exceptions.py"));
+      assert.equal(passedLenses[1].command.command, "hollowgit.openTaskFile");
+
+      await ctrl.sidebarProvider.onMessage({ type: "setFileCompletionSound", value: false });
+      assert.equal(vscode.configStore.fileCompletionSound, false);
+      assert.equal(ctrl.sidebarProvider.state.fileCompletionSound, false);
+      const mutedDoc = makeMockDocument(path.join(ws, "exceptions.py"), ["class Err(Exception): pass"]);
+      const mutedEditor = {
+        ...completedEditor,
+        document: mutedDoc,
+        selection: { active: new vscode.Position(0, 10) },
+        visibleRanges: [new vscode.Range(new vscode.Position(0, 0), new vscode.Position(0, 26))],
+      };
+      vscode.window.activeTextEditor = mutedEditor;
+      vscode.window.visibleTextEditors = [mutedEditor];
+      const mutedPass = await ctrl.handleDocumentSaved(mutedDoc);
+      assert.equal(mutedPass.roadmap.progress.graduated, true);
+      assert.equal(ctrl.sidebarProvider.state.fileCompletion.finished, true);
+      assert.ok(renderSidebarHtml(ctrl.sidebarProvider.state).includes("Finish"));
+      await ctrl.sidebarProvider.onMessage({ type: "continueAfterFile" });
+      assert.equal(ctrl.sidebarProvider.state.fileCompletion, null);
+      assert.deepEqual(practiceCalls, requested ? ["spinner.py"] : []);
+      assert.equal(soundCount, 1);
+      assert.ok(revealFrames > finishedFrames);
+      ctrl.fileCompletionReveal.dispose();
+      await ctrl.sidebarProvider.onMessage({ type: "setFileCompletionSound", value: true });
+      assert.equal(ctrl.sidebarProvider.state.fileCompletionSound, true);
+
+      // 3. In-extension Activity progress & Notice Center render inside Astryx sidebar (and dismiss works)
+      const activityHtml = renderSidebarHtml({
+        settingsOpen: true,
+        activity: { id: 1, title: "Preparing Dice_Rolling_Stimulator", detail: "Cloning repo & building plan..." },
+        notices: [
+          {
+            id: 99,
+            level: "success",
+            title: "Environment check passed",
+            detail: "All required tools are ready.",
+          },
+        ],
+      });
+      assert.ok(activityHtml.includes("Preparing Dice_Rolling_Stimulator"));
+      assert.ok(activityHtml.includes("hg-indeterminate-bar"));
+      assert.ok(activityHtml.includes("Environment check passed"));
+      const firstNoticeId = ctrl.sidebarProvider.state.notices[0].id;
+      ctrl.dismissNotice(firstNoticeId);
+      assert.equal(ctrl.sidebarProvider.state.notices.some((n) => n.id === firstNoticeId), false);
+      ctrl.clearNoticeTimers();
+
+      ctrl.ghostController.dispose();
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+}
 
 test("Graduated / Free-Edit Mode pauses AST checks, clears Ghost/CodeLens, and re-enables Copilot", async () => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "hollowgit-grad-"));
@@ -1117,7 +1186,7 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
   assert.equal(localProbe.ok, true);
   assert.ok(localProbe.detail.includes("Local-First"));
 
-  // 2. Settings view renders AI Teaching (Required) with streamlined vscode-lm + custom providers
+  // 2. Settings view renders Mentor Guide (Required) with streamlined vscode-lm + custom providers
   assert.deepEqual(LLM_PROVIDERS.map((p) => p.id), ["vscode-lm", "antigravity", "codex", "opencode", "custom"]);
   const settingsAiHtml = renderSidebarHtml({
     settingsOpen: true,
@@ -1127,7 +1196,7 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
     hasApiKey: false,
     serverUrl: "local",
   });
-  assert.ok(settingsAiHtml.includes("AI Teaching"));
+  assert.ok(settingsAiHtml.includes("Mentor Guide"));
   assert.ok(settingsAiHtml.includes("Required"));
   assert.ok(settingsAiHtml.includes("Custom OpenAI-Compatible"));
   assert.ok(settingsAiHtml.includes("configured"));
@@ -1249,7 +1318,7 @@ test("Local-First preflight, BYOK/Ollama SecretStorage settings, and non-blockin
   await prefetchPromise;
   assert.equal(enrichCalls.length, 1);
   assert.equal(enrichCalls[0].startTaskId, "t_8");
-  assert.equal(enrichCalls[0].windowSize, 10);
+  assert.equal(enrichCalls[0].uploadExcerpts, true);
   assert.equal(enrichCalls[0].serverUrl, "local");
 
   // Once all 12 tasks are enriched -> does NOT trigger again!
@@ -1495,7 +1564,7 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
     });
     assert.equal(fallbackBlocks.length, 1);
     assert.equal(fallbackBlocks[0].isWalkthrough, false);
-    assert.equal(fallbackBlocks[0].explanation, "Fallback goal");
+    assert.equal(fallbackBlocks[0].explanation, "Fallback goal Why");
 
     // Empty 1-line file clamps block 1 to [0, 0]; 3-line file grows to [0, 2]
     const rEmpty = resolveActiveBlock(blocks, 1, 1);
@@ -1754,7 +1823,7 @@ test("3-Layer Editor Block Teaching: growing rounded wrapper, compact/card/off m
         detail: sampleDetail,
         settingsOpen: false,
       });
-      assert.ok(degradedHtml.includes("2 task(s) missing AI Mentor Guide"));
+      assert.ok(degradedHtml.includes("2 task(s) missing Mentor Guide"));
       assert.ok(degradedHtml.includes("Retry Missing"));
     } finally {
       ctrl.blockTeachingController.dispose();

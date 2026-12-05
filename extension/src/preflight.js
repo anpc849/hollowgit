@@ -79,7 +79,7 @@ function formatOptionalCliCheck(providerId, probeRes) {
     required: false,
     ok: false,
     status: "optional",
-    detail: `optional (install '${spec ? spec.binary : providerId}' for ${label} LLM teaching)`,
+    detail: `optional (install '${spec ? spec.binary : providerId}' for ${label} Mentor Guide)`,
   };
 }
 

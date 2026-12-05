@@ -179,7 +179,7 @@
             "Custom OpenAI-Compatible endpoint (works with OpenAI, OpenRouter, Ollama, LM Studio, etc.)"
           ],
           "default": "vscode-lm",
-          "description": "Required LLM provider for HollowGit architecture and task teaching walkthroughs."
+          "description": "Model provider for Mentor Guide."
         },
         "hollowgit.llmModel": {
           "type": "string",
@@ -192,7 +192,7 @@
           "scope": "application",
           "enum": ["default", "off", "on", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
           "default": "medium",
-          "description": "Thinking effort for AI teaching. For models without the chosen level, HollowGit uses the provider default."
+          "description": "Thinking effort for Mentor Guide. For models without the chosen level, HollowGit uses the provider default."
         },
         "hollowgit.llmCustomReasoningFormat": {
           "type": "string",
@@ -227,8 +227,9 @@
         },
         "hollowgit.uploadExcerpts": {
           "type": "boolean",
+          "scope": "application",
           "default": true,
-          "description": "Upload bounded source excerpts for server-side LLM teaching when enabled on the server."
+          "description": "Share reference source excerpts with the configured Mentor Guide provider or server."
         },
         "hollowgit.languageLlm": {
           "type": "string",
@@ -257,7 +258,7 @@
             "हिन्दी / Hindi (hi)"
           ],
           "default": "en",
-          "description": "Target language for LLM-generated phase labels, task explanations, walkthroughs, and senior tradeoffs."
+          "description": "Language for Mentor Guide goals, steps, phase labels, and practice exercises."
         },
         "hollowgit.fileCompletionSound": {
           "type": "boolean",

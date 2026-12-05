@@ -39,7 +39,6 @@ const { ensureWorkspaceVscodeSettings } = require("./workspaceSettings");
 const SECRET_API_KEY = "hollowgit.llmApiKey";
 const PROVIDER_PREFS_STATE_KEY = "hollowgit.llmProviderPrefs";
 const PREFETCH_THRESHOLD = 4;
-const PREGEN_WINDOW = 10;
 const DEFAULT_PREFETCH_BACKOFF_MS = [30_000, 120_000, 600_000];
 const MAX_PREFETCH_FAILURES = 3;
 
@@ -47,7 +46,7 @@ const OPEN_REPO_STAGES = [
   { id: "clone", label: "Clone" },
   { id: "manifest", label: "Analyze" },
   { id: "plan", label: "Roadmap" },
-  { id: "teaching", label: "Teaching" },
+  { id: "teaching", label: "Mentor Guide" },
   { id: "workspace", label: "Workspace" },
 ];
 
@@ -147,6 +146,7 @@ function createController(vscode, context, overrides = {}) {
   let vscodeLmModels = [];
   let lmWarnedMissing = false;
   let prefetchInFlight = null;
+  let fileCompletion = null;
   let prefetchCancelToken = null;
   let prefetchFailureCount = 0;
   let prefetchCooldownUntil = 0;
@@ -281,6 +281,10 @@ function createController(vscode, context, overrides = {}) {
     return String(getTrustedConfig(conf, "serverUrl", "local") || "local").trim() || "local";
   }
 
+  function canShareExcerpts() {
+    return getTrustedConfig(vscode.workspace.getConfiguration("hollowgit"), "uploadExcerpts", true) === true;
+  }
+
   async function checkLlmReady() {
     const conf = vscode.workspace.getConfiguration("hollowgit");
     const provider = currentLlmProvider();
@@ -288,13 +292,14 @@ function createController(vscode, context, overrides = {}) {
     const apiKey = (await secrets.get(SECRET_API_KEY)) || "";
     hasApiKey = Boolean(apiKey);
 
+    if (/^https?:/i.test(currentServerUrl())) return { ok: true, provider: "server" };
     if (provider === "vscode-lm") {
       const models = await refreshVscodeLmModels();
       if (!models.length) {
         return {
           ok: false,
           provider,
-          reason: "No VS Code Built-in AI model detected. Sign in to GitHub Copilot (Free or Pro) or switch to a CLI or Custom provider in Settings -> AI.",
+          reason: "No VS Code Built-in AI model detected. Sign in to GitHub Copilot (Free or Pro) or switch to a CLI or Custom provider in Settings -> Mentor Guide.",
         };
       }
       return { ok: true, provider, models };
@@ -307,7 +312,7 @@ function createController(vscode, context, overrides = {}) {
           ok: false,
           provider,
           status,
-          reason: (status && status.detail) || `CLI provider '${provider}' is not ready. Check Settings -> AI.`,
+          reason: (status && status.detail) || `CLI provider '${provider}' is not ready. Check Settings -> Mentor Guide.`,
         };
       }
       return { ok: true, provider, status };
@@ -318,7 +323,7 @@ function createController(vscode, context, overrides = {}) {
       return {
         ok: false,
         provider,
-        reason: "Custom LLM provider requires a Base URL in Settings -> AI.",
+        reason: "Custom LLM provider requires a Base URL in Settings -> Mentor Guide.",
       };
     }
     const checkedUrl = validateHttpEndpointUrl(effectiveBase, { allowEmpty: false });
@@ -351,11 +356,11 @@ function createController(vscode, context, overrides = {}) {
         lmWarnedMissing = true;
         pushNotice({
           level: "error",
-          title: "LLM Teaching is required",
+          title: "Mentor Guide requires a model",
           detail: `${lmRes.reason} Sign in to Copilot or choose another LLM provider in Settings.`,
         });
       }
-      throw new Error(`LLM teaching is required: ${lmRes.reason}`);
+      throw new Error(`Mentor Guide requires a model: ${lmRes.reason}`);
     }
 
     if (isCliProvider(provider)) {
@@ -363,7 +368,7 @@ function createController(vscode, context, overrides = {}) {
       if (!status || !status.ok) {
         const reason = (status && status.detail) || `CLI provider '${provider}' is not ready.`;
         outputChannel.appendLine(`[HollowGit ${provider}] ${reason}`);
-        throw new Error(`LLM teaching is required: ${reason}`);
+        throw new Error(`Mentor Guide requires a model: ${reason}`);
       }
       env.HOLLOWGIT_LLM_PROVIDER = provider;
       if (model) env.HOLLOWGIT_LLM_MODEL = model;
@@ -633,6 +638,8 @@ function createController(vscode, context, overrides = {}) {
         prefetchCancelToken?.cancel();
       }
       else if (msg.type === "openRelativeFile") await openRelativeFileInEditor(msg.path);
+      else if (msg.type === "exploreCompletedFile") await exploreCompletedFile();
+      else if (msg.type === "continueAfterFile") await continueAfterFile();
       else if (msg.type === "applyLanguageToRepo") await applyLanguageToRepo();
       else if (msg.type === "retryMissingTeaching") await retryMissingTeaching();
       else if (msg.type === "resumeStrictMode") await setSessionMode("strict");
@@ -726,6 +733,13 @@ function createController(vscode, context, overrides = {}) {
       settingsOpen,
       settingsTab,
       fileCompletionSound: getTrustedConfig(conf, "fileCompletionSound", true) === true,
+      fileCompletion: fileCompletion && fileCompletion.workspace === ws ? {
+        path: fileCompletion.path,
+        practicePath: fileCompletion.practicePath,
+        generating: Boolean(fileCompletion.cancelToken),
+        error: fileCompletion.error,
+        finished: Boolean(lastRoadmap?.progress?.complete || lastRoadmap?.progress?.graduated),
+      } : null,
       ...extra,
     });
     updateStatusBars();
@@ -1075,7 +1089,7 @@ function createController(vscode, context, overrides = {}) {
         const res = await bridge.enrichNext({
           workspace: ws,
           startTaskId: anchorId,
-          windowSize: PREGEN_WINDOW,
+          uploadExcerpts: canShareExcerpts(),
           serverUrl,
           cancelToken,
         });
@@ -1092,8 +1106,12 @@ function createController(vscode, context, overrides = {}) {
         }
         if (currentTaskId && enrichedIds.includes(currentTaskId) && typeof bridge.getTaskDetail === "function") {
           const detailRes = await bridge.getTaskDetail(ws, currentTaskId);
-          if (detailRes && detailRes.detail) {
+          if (detailRes?.detail?.task?.id === currentTaskId) {
             activeDetail = detailRes.detail;
+            ghostController.setTaskTarget(activeDetail);
+            if (!isGraduated()) {
+              blockTeachingController.setTaskTarget(activeDetail, { editor: vscode.window.activeTextEditor, preserveState: true });
+            }
           }
         }
         return res;
@@ -1190,7 +1208,7 @@ function createController(vscode, context, overrides = {}) {
       });
     } catch (error) {
       if (error?.code !== "E_CANCELLED") throw error;
-      pushNotice({ level: "info", title: "AI teaching cancelled" });
+      pushNotice({ level: "info", title: "Mentor Guide generation cancelled" });
       return null;
     }
   }
@@ -1206,7 +1224,7 @@ function createController(vscode, context, overrides = {}) {
         settingsTab = "ai";
         pushNotice({
           level: "error",
-          title: "LLM Teaching is required",
+          title: "Mentor Guide requires a model",
           detail: llmReady.reason,
         });
         return null;
@@ -1215,13 +1233,13 @@ function createController(vscode, context, overrides = {}) {
       const taskFn = (cancelToken) => bridge.enrichNext({
         workspace: ws,
         startTaskId: currentTaskId,
-        windowSize: PREGEN_WINDOW,
+        uploadExcerpts: canShareExcerpts(),
         serverUrl,
         forceRefresh: false,
         cancelToken,
       });
       const res = await withTeachingActivity(
-        "Retrying missing LLM tasks",
+        "Generating missing Mentor Guides",
         "Enriching only tasks that failed or are still pending (keeping completed tasks)...",
         taskFn,
       );
@@ -1245,7 +1263,7 @@ function createController(vscode, context, overrides = {}) {
         pushNotice({
           level: "success",
           title: `Enriched ${enrichedCount} missing task(s)`,
-          detail: "All tasks now have LLM Mentor Guides.",
+          detail: "All tasks now have Mentor Guides.",
         });
       } else if (enrichedCount > 0) {
         pushNotice({
@@ -1278,15 +1296,14 @@ function createController(vscode, context, overrides = {}) {
         settingsTab = "ai";
         pushNotice({
           level: "error",
-          title: "LLM Teaching is required",
+          title: "Mentor Guide requires a model",
           detail: llmReady.reason,
         });
         return null;
       }
-      const conf = vscode.workspace.getConfiguration("hollowgit");
       const languageLlm = currentLanguageLlm();
       const serverUrl = currentServerUrl();
-      const uploadExcerpts = conf.get("uploadExcerpts", true);
+      const uploadExcerpts = canShareExcerpts();
       const taskFn = (cancelToken) => bridge.refreshLanguage({
         workspace: ws,
         languageLlm,
@@ -1296,7 +1313,7 @@ function createController(vscode, context, overrides = {}) {
         cancelToken,
       });
       const res = await withTeachingActivity(
-        `Updating teaching language to "${languageLlm}"`,
+        `Updating Mentor Guide language to "${languageLlm}"`,
         "Re-enriching task walkthroughs while keeping your progress...",
         taskFn,
       );
@@ -1316,7 +1333,7 @@ function createController(vscode, context, overrides = {}) {
         const hasPending = !roll || Number(roll.pending_count) > 0;
         pushNotice({
           level: "warning",
-          title: `LLM teaching degraded (${lastRoadmap.teaching_status || "deterministic"})`,
+          title: `Mentor Guide is incomplete (${lastRoadmap.teaching_status || "deterministic"})`,
           detail: formatDegradedTeachingDetail(lastRoadmap),
           action: hasPending
             ? { label: "Retry Missing Tasks", payload: { type: "retryMissingTeaching" } }
@@ -1325,7 +1342,7 @@ function createController(vscode, context, overrides = {}) {
       } else {
         pushNotice({
           level: "success",
-          title: `Teaching language updated to "${languageLlm}"`,
+          title: `Mentor Guide language updated to "${languageLlm}"`,
         });
       }
       return lastRoadmap;
@@ -1398,7 +1415,7 @@ function createController(vscode, context, overrides = {}) {
     return lastPreflight;
   }
 
-  async function selectTask(taskId, openFile = false, { preserveVisualState = false } = {}) {
+  async function selectTask(taskId, openFile = false, { preserveVisualState = false, prefetch = true } = {}) {
     const ws = workspaceRoot();
     if (!ws) return null;
     const tid = taskId || currentTaskId;
@@ -1418,7 +1435,7 @@ function createController(vscode, context, overrides = {}) {
       });
     }
     syncSidebar();
-    if (lastRoadmap) {
+    if (prefetch && lastRoadmap) {
       maybePrefetchNextWindow(ws, lastRoadmap, currentTaskId);
     }
     if (openFile) {
@@ -1508,6 +1525,9 @@ function createController(vscode, context, overrides = {}) {
     try {
       const res = await bridge.getRoadmap(ws);
       lastRoadmap = res.roadmap;
+      if (fileCompletion && (fileCompletion.workspace !== ws || !filePassed(lastRoadmap, fileCompletion.path))) {
+        clearFileCompletion();
+      }
       await syncWorkspaceIsolation(ws, lastRoadmap);
       if (!currentTaskId && lastRoadmap.progress) {
         currentTaskId = lastRoadmap.progress.active_task_id;
@@ -1708,7 +1728,7 @@ function createController(vscode, context, overrides = {}) {
         settingsTab = "ai";
         pushNotice({
           level: "error",
-          title: "LLM Teaching is required",
+          title: "Mentor Guide requires a model",
           detail: llmReady.reason,
         });
         return null;
@@ -1761,7 +1781,7 @@ function createController(vscode, context, overrides = {}) {
 
       const conf = vscode.workspace.getConfiguration("hollowgit");
       const serverUrl = currentServerUrl();
-      const uploadExcerpts = conf.get("uploadExcerpts", true);
+      const uploadExcerpts = canShareExcerpts();
       const languageLlm = currentLanguageLlm();
       resetPrefetchCircuit();
       const folderLabel = path.basename(targetDir);
@@ -1855,7 +1875,7 @@ function createController(vscode, context, overrides = {}) {
         const hasPending = !roll || Number(roll.pending_count) > 0;
         pushNotice({
           level: "warning",
-          title: `Opened ${path.basename(targetDir)} (LLM teaching degraded)`,
+          title: `Opened ${path.basename(targetDir)} (Mentor Guide is incomplete)`,
           detail: formatDegradedTeachingDetail(lastRoadmap),
           action: hasPending
             ? { label: "Retry Missing Tasks", payload: { type: "retryMissingTeaching" } }
@@ -2115,27 +2135,98 @@ function createController(vscode, context, overrides = {}) {
     return next;
   }
 
-  async function openRelativeFileInEditor(relPath) {
+  async function openRelativeFileInEditor(relPath, canOpen = () => true) {
     const ws = workspaceRoot();
     if (!ws || !relPath) return null;
     const safePath = safeResolveUnder(ws, relPath);
     if (!safePath.ok || !fs.existsSync(safePath.fullPath)) return null;
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(safePath.fullPath));
+    if (!canOpen() || workspaceRoot() !== ws) return null;
     return vscode.window.showTextDocument(doc, {
       viewColumn: vscode.ViewColumn.One,
       preview: false,
     });
   }
 
-  function celebrateCompletedFile(passedPath, previousRoadmap, roadmap) {
-    const ws = workspaceRoot();
-    if (!ws || !passedPath || !previousRoadmap?.tasks) return null;
-    const fileTasks = roadmap.tasks?.filter((task) => task.path === passedPath);
-    if (!fileTasks?.length || fileTasks.some((task) => task.status !== "passed")) return null;
-    if (!previousRoadmap.tasks.some((task) => task.path === passedPath && task.status !== "passed")) {
-      return null;
+  function clearFileCompletion() {
+    fileCompletion?.cancelToken?.cancel();
+    fileCompletion = null;
+  }
+
+  function filePassed(roadmap, source) {
+    const tasks = roadmap?.tasks?.filter((task) => task.path === source);
+    return Boolean(tasks?.length && tasks.every((task) => task.status === "passed"));
+  }
+
+  async function exploreCompletedFile() {
+    const completion = fileCompletion;
+    if (!completion || completion.workspace !== workspaceRoot() || completion.cancelToken) return;
+    if (!filePassed(lastRoadmap, completion.path)) {
+      clearFileCompletion();
+      syncSidebar();
+      return;
     }
 
+    const cancelToken = createCancelToken();
+    completion.cancelToken = cancelToken;
+    completion.error = "";
+    const stillExploring = () =>
+      !cancelToken.aborted && fileCompletion === completion && workspaceRoot() === completion.workspace;
+    async function openPlayground() {
+      if (completion.reveal && completion.reveal.editor === vscode.window.activeTextEditor) await completion.reveal.finished;
+      return stillExploring() ? openRelativeFileInEditor(completion.practicePath, stillExploring) : null;
+    }
+
+    syncSidebar();
+    try {
+      if (completion.practicePath) {
+        if (await openPlayground() || !stillExploring()) return;
+        completion.practicePath = null;
+      }
+      if (!canShareExcerpts() || typeof bridge.createPractice !== "function") {
+        completion.error = "A playground is unavailable. Check your Mentor Guide and Upload Excerpts settings.";
+        return;
+      }
+
+      if (prefetchInFlight) await prefetchInFlight;
+      if (!stillExploring()) return;
+      const result = await bridge.createPractice({
+        workspace: completion.workspace, path: completion.path, serverUrl: currentServerUrl(), cancelToken,
+      });
+      if (!stillExploring()) return;
+      if (!result?.path) {
+        completion.error = "A playground is unavailable for this file. You can retry or continue.";
+        return;
+      }
+
+      completion.practicePath = result.path;
+      if (activeDetail?.task?.target?.files?.[0]?.path === completion.path) {
+        activeDetail = { ...activeDetail, practice_path: result.path };
+      }
+      await openPlayground();
+    } catch (err) {
+      if (!cancelToken.aborted && fileCompletion === completion) {
+        completion.error = "Mentor Guide could not create a playground. You can retry or continue.";
+        outputChannel.appendLine("[HollowGit Mentor Guide] " + (err?.message || String(err)));
+      }
+    } finally {
+      if (fileCompletion === completion) {
+        completion.cancelToken = null;
+        syncSidebar();
+      }
+    }
+  }
+
+  async function continueAfterFile() {
+    const completion = fileCompletion;
+    if (!completion || completion.workspace !== workspaceRoot()) return;
+    clearFileCompletion();
+    syncSidebar();
+    if (lastRoadmap?.progress?.complete || lastRoadmap?.progress?.graduated) return;
+    await continueRoadmap(completion.taskId, completion.path, lastRoadmap, completion.reveal);
+  }
+
+  function celebrateCompletedFile(ws, passedPath) {
     const conf = vscode.workspace.getConfiguration("hollowgit");
     if (getTrustedConfig(conf, "fileCompletionSound", true) === true) {
       void playCompletionSound().catch(() => false).then((played) => {
@@ -2153,27 +2244,53 @@ function createController(vscode, context, overrides = {}) {
   }
 
   async function advanceAfterTaskPass(passedTaskId, passedPath, roadmap, previousRoadmap) {
-    if (!roadmap || !roadmap.progress) return;
-    const tasks = roadmap.tasks || [];
-    const passedTask = tasks.find((t) => t.id === passedTaskId);
-    const passedLabel = passedTask ? `#${passedTask.order} (${passedTask.path})` : (passedPath || "task");
-    const nextId = roadmap.progress.active_task_id;
-    const nextTask = tasks.find((t) => t.id === nextId);
-    const reveal = celebrateCompletedFile(passedPath, previousRoadmap, roadmap);
+    if (!roadmap?.progress) return;
+    const ws = workspaceRoot();
+    const justCompleted = ws && passedPath && filePassed(roadmap, passedPath)
+      && previousRoadmap?.tasks?.some((task) => task.path === passedPath && task.status !== "passed");
+    const reveal = justCompleted ? celebrateCompletedFile(ws, passedPath) : null;
+    const finished = Boolean(roadmap.progress.complete || roadmap.progress.graduated);
 
-    if (roadmap.progress.complete || roadmap.progress.graduated) {
-      currentTaskId = nextId || passedTaskId;
-      if (currentTaskId) {
-        await selectTask(currentTaskId, false, { preserveVisualState: true });
-      } else {
+    if (fileCompletion?.workspace === ws && !filePassed(roadmap, fileCompletion.path)) clearFileCompletion();
+    if (!justCompleted && fileCompletion?.workspace === ws && fileCompletion.path === passedPath) {
+      syncSidebar();
+      return;
+    }
+
+    if (justCompleted) {
+      const detail = await selectTask(passedTaskId, false, { preserveVisualState: true, prefetch: false });
+      if (workspaceRoot() !== ws || !filePassed(lastRoadmap, passedPath)) return;
+      const canCreate = detail?.practice_eligible && canShareExcerpts() && typeof bridge.createPractice === "function";
+      if (detail?.practice_path || canCreate) {
+        clearFileCompletion();
+        const completion = { workspace: ws, taskId: passedTaskId, path: passedPath, practicePath: detail.practice_path || "", reveal };
+        fileCompletion = completion;
         syncSidebar();
+        if ((settingsOpen || sidebarProvider.view?.visible !== true) && typeof vscode.window.showInformationMessage === "function") {
+          const explore = completion.practicePath ? "Open Playground" : "Create & Explore";
+          const next = finished ? "Finish" : "Next File";
+          void Promise.resolve(vscode.window.showInformationMessage(passedPath + " is complete.", explore, next))
+            .then((choice) => {
+              if (fileCompletion !== completion) return;
+              if (choice === explore) return exploreCompletedFile();
+              if (choice === next) return continueAfterFile();
+            })
+            .catch((err) => outputChannel.appendLine("[HollowGit Playground] " + String(err)));
+        }
+        if (!finished) return;
+      }
+    }
+
+    if (finished) {
+      if (!justCompleted) {
+        const taskId = roadmap.progress.active_task_id || passedTaskId;
+        if (taskId) await selectTask(taskId, false, { preserveVisualState: true, prefetch: false });
       }
       if (roadmap.progress.graduated) {
         ghostController.clear();
         blockTeachingController.clear();
         diagnostics.clear();
-        await syncWorkspaceIsolation(workspaceRoot(), roadmap);
-        syncSidebar();
+        await syncWorkspaceIsolation(ws, roadmap);
       }
       const repoLabel = roadmap.repo ? `${roadmap.repo.owner}/${roadmap.repo.name}` : "repository";
       pushNotice({
@@ -2184,6 +2301,14 @@ function createController(vscode, context, overrides = {}) {
       return;
     }
 
+    await continueRoadmap(passedTaskId, passedPath, roadmap, reveal);
+  }
+
+  async function continueRoadmap(passedTaskId, passedPath, roadmap, reveal = null) {
+    const tasks = roadmap?.tasks || [];
+    const passedTask = tasks.find((task) => task.id === passedTaskId);
+    const passedLabel = passedTask ? `#${passedTask.order} (${passedTask.path})` : (passedPath || "task");
+    const nextTask = tasks.find((task) => task.id === roadmap?.progress?.active_task_id);
     if (!nextTask || nextTask.id === passedTaskId) {
       if (currentTaskId) await selectTask(currentTaskId, false);
       else syncSidebar();
@@ -2278,6 +2403,7 @@ function createController(vscode, context, overrides = {}) {
       );
 
       if (res.regressed && res.regressed.length) {
+        if (fileCompletion && !filePassed(lastRoadmap, fileCompletion.path)) clearFileCompletion();
         blockTeachingController.setErrorState(
           vscode.window.activeTextEditor,
           res.checks || [],
@@ -2474,6 +2600,7 @@ function createController(vscode, context, overrides = {}) {
     const res = await bridge.setMode(ws, mode);
     if (res.roadmap) lastRoadmap = res.roadmap;
     if (mode === "reset" && lastRoadmap && lastRoadmap.progress) {
+      clearFileCompletion();
       currentTaskId = lastRoadmap.progress.active_task_id;
     }
     await syncWorkspaceIsolation(ws, lastRoadmap);
