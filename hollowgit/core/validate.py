@@ -504,6 +504,20 @@ def run_checks(
                         )
                     if ok:
                         detail = "AST match"
+                    elif language == parsers.PYTHON and parsers.python_ast_dump(expected) is None:
+                        # A checked-in fragment can be impossible to parse even when copied correctly.
+                        # Compare its source without discarding whitespace or comments inside a line.
+                        actual_source, expected_source = (
+                            content.replace(b"\r\n", b"\n").replace(b"\r", b"\n").rstrip(b"\n")
+                            for content in (data, expected)
+                        )
+                        ok = actual_source == expected_source or (
+                            allow_prefix_suffix and actual_source.startswith(expected_source + b"\n")
+                        )
+                        detail = (
+                            "Python reference has no AST; source matches"
+                            if ok else f"Python reference has no AST; source differs ({_first_diff_line(data, expected)})"
+                        )
                     else:
                         ast_detail = parsers.ast_diff_detail(
                             language, data, expected, allow_container_closure=allow_closure,
