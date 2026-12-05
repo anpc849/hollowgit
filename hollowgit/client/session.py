@@ -97,7 +97,7 @@ def _safe_join(workspace: str, rel_path: str) -> str:
     return full
 
 
-def _post_gzip_json(url: str, body_obj: dict, *, timeout_s: float = 130.0) -> dict:
+def _post_gzip_json(url: str, body_obj: dict, *, timeout_s: float | None = None) -> dict:
     try:
         safe_url = validate_http_url(url, label="aicore server URL")
     except ValueError as err:
@@ -141,7 +141,7 @@ def upload_plan_request(
     *,
     excerpts: dict[str, str] | None = None,
     options: dict | None = None,
-    timeout_s: float = 130.0,
+    timeout_s: float | None = None,
 ) -> dict:
     """Send gzipped POST /v1/plans to the aicore server."""
     url = server_url.rstrip("/") + "/v1/plans"
@@ -155,7 +155,7 @@ def upload_enrich_batch_request(
     server_url: str,
     payload: dict,
     *,
-    timeout_s: float = 90.0,
+    timeout_s: float | None = None,
 ) -> dict:
     """Send gzipped POST /v1/plans/enrich-batch to the aicore server."""
     url = server_url.rstrip("/") + "/v1/plans/enrich-batch"
@@ -334,178 +334,223 @@ def init_session(
         sample_root = os.path.join(storage, "samples")
         clone_source_url = build_sample_repo(sample_root, spec.sample_variant or "good")
 
+    workspace_abs = os.path.abspath(workspace_dir)
+    workspace_existed_before = os.path.exists(workspace_abs)
     staging_clone = clone_target_dir(
         storage, spec.owner, spec.name, f"staging-{os.getpid()}-{secrets.token_hex(4)}",
     )
+    final_clone: str | None = None
+    final_clone_created = False
+    completed = False
+
+    def _prune_empty_clone_parents(clone_path: str) -> None:
+        clones_root = os.path.abspath(os.path.join(storage, "clones"))
+        cur = os.path.dirname(os.path.abspath(clone_path))
+        while cur and cur != clones_root:
+            try:
+                if os.path.commonpath([clones_root, cur]) != clones_root:
+                    break
+                os.rmdir(cur)
+            except (OSError, ValueError):
+                break
+            cur = os.path.dirname(cur)
+
     try:
-        clone_res = gitio.clone_no_checkout(
-            clone_source_url,
-            staging_clone,
-            try_partial_filter=(spec.kind == "github"),
-            branch=spec.ref,
-        )
-        final_clone = clone_target_dir(storage, spec.owner, spec.name, clone_res.head_sha)
-        if os.path.abspath(staging_clone) != os.path.abspath(final_clone):
-            if os.path.exists(final_clone):
-                gitio.rmtree_force(final_clone)
-            os.makedirs(os.path.dirname(final_clone), exist_ok=True)
-            shutil.move(staging_clone, final_clone)
-    finally:
-        if os.path.exists(staging_clone):
-            gitio.rmtree_force(staging_clone)
+        try:
+            clone_res = gitio.clone_no_checkout(
+                clone_source_url,
+                staging_clone,
+                try_partial_filter=(spec.kind == "github"),
+                branch=spec.ref,
+            )
+            final_clone = clone_target_dir(storage, spec.owner, spec.name, clone_res.head_sha)
+            if os.path.abspath(staging_clone) != os.path.abspath(final_clone):
+                existed_before = os.path.exists(final_clone)
+                if existed_before:
+                    gitio.rmtree_force(final_clone)
+                os.makedirs(os.path.dirname(final_clone), exist_ok=True)
+                shutil.move(staging_clone, final_clone)
+                final_clone_created = not existed_before
+            else:
+                final_clone_created = True
+        finally:
+            if os.path.exists(staging_clone):
+                gitio.rmtree_force(staging_clone)
 
-    _notify_progress(
-        on_progress,
-        stage="clone",
-        step=1,
-        total_steps=5,
-        percent=20,
-        label="Cloning repository",
-        detail=f"Cloned {repo_label} @ {clone_res.head_sha[:7]}",
-    )
-
-    extraction = build_manifest(
-        final_clone,
-        repo_meta=spec.repo_meta(),
-        clone_info={"mode": clone_res.mode, "filter_used": clone_res.filter_used},
-        subpath=spec.subpath,
-        on_progress=on_progress,
-    )
-    total_files = len(extraction.manifest.get("files", []))
-    authorable_count = len(extraction.authorable)
-    _notify_progress(
-        on_progress,
-        stage="plan",
-        step=3,
-        total_steps=5,
-        percent=48,
-        label="Building roadmap",
-        detail=f"Ordering {authorable_count} authorable files (from {total_files} total)...",
-        meta={"total_files": total_files, "authorable": authorable_count},
-    )
-    excerpts = build_teaching_excerpts(extraction) if include_excerpts else None
-    plan_options: dict = {
-        "teaching_mode": teaching_mode,
-        "language_llm": language_llm,
-        "enable_milestones": enable_milestones,
-    }
-    if initial_window is not None:
-        plan_options["initial_window"] = int(initial_window)
-    response = _request_plan(
-        normalized_server,
-        extraction.manifest,
-        excerpts=excerpts,
-        options=plan_options,
-        storage_dir=storage,
-        llm_config=llm_config,
-        on_progress=on_progress,
-    )
-    plan = response["plan"]
-    task_count = len(plan.get("tasks", []))
-
-    _notify_progress(
-        on_progress,
-        stage="workspace",
-        step=5,
-        total_steps=5,
-        percent=86,
-        label="Preparing workspace",
-        detail=f"Verifying hashes & hydrating {task_count} tasks...",
-        meta={"total_files": total_files, "authorable": authorable_count, "tasks": task_count},
-    )
-
-    # Defence in depth: hydrate & verify plan against our own local git clone.
-    blobs = hydrate_plan_from_clone(plan, final_clone, extraction.manifest)
-    issues = validate_plan(plan, extraction.manifest, blobs=blobs)
-    if issues:
-        raise ClientError(
-            issues[0].code,
-            f"local plan validation failed: {issues[0].message}",
-            {"issues": [i.as_dict() for i in issues]},
+        _notify_progress(
+            on_progress,
+            stage="clone",
+            step=1,
+            total_steps=5,
+            percent=20,
+            label="Cloning repository",
+            detail=f"Cloned {repo_label} @ {clone_res.head_sha[:7]}",
         )
 
-    workspace_abs = os.path.abspath(workspace_dir)
-    os.makedirs(workspace_abs, exist_ok=True)
-    prov_count = len(plan.get("provisioning", []))
-    if materialize_now and prov_count:
+        extraction = build_manifest(
+            final_clone,
+            repo_meta=spec.repo_meta(),
+            clone_info={"mode": clone_res.mode, "filter_used": clone_res.filter_used},
+            subpath=spec.subpath,
+            on_progress=on_progress,
+        )
+        total_files = len(extraction.manifest.get("files", []))
+        authorable_count = len(extraction.authorable)
+        _notify_progress(
+            on_progress,
+            stage="plan",
+            step=3,
+            total_steps=5,
+            percent=48,
+            label="Building roadmap",
+            detail=f"Ordering {authorable_count} authorable files (from {total_files} total)...",
+            meta={"total_files": total_files, "authorable": authorable_count},
+        )
+        excerpts = build_teaching_excerpts(extraction) if include_excerpts else None
+        plan_options: dict = {
+            "teaching_mode": teaching_mode,
+            "language_llm": language_llm,
+            "enable_milestones": enable_milestones,
+        }
+        if initial_window is not None:
+            plan_options["initial_window"] = int(initial_window)
+        response = _request_plan(
+            normalized_server,
+            extraction.manifest,
+            excerpts=excerpts,
+            options=plan_options,
+            storage_dir=storage,
+            llm_config=llm_config,
+            on_progress=on_progress,
+        )
+        plan = response["plan"]
+        task_count = len(plan.get("tasks", []))
+
         _notify_progress(
             on_progress,
             stage="workspace",
             step=5,
             total_steps=5,
-            percent=90,
+            percent=86,
             label="Preparing workspace",
-            detail=f"Materializing {prov_count} support files...",
+            detail=f"Verifying hashes & hydrating {task_count} tasks...",
             meta={"total_files": total_files, "authorable": authorable_count, "tasks": task_count},
         )
-    provisioned = materialize_provisioning(workspace_abs, plan, final_clone) if materialize_now else []
-    if setup_venv:
-        active_langs = env_mgr.detect_repo_languages(extraction.manifest, workspace_abs)
-        if active_langs:
-            env_detail = (
-                "Setting up isolated Python virtual environment..."
-                if active_langs == ["python"]
-                else "Checking language toolchains & repo environment..."
+
+        # Defence in depth: hydrate & verify plan against our own local git clone.
+        blobs = hydrate_plan_from_clone(plan, final_clone, extraction.manifest)
+        issues = validate_plan(plan, extraction.manifest, blobs=blobs)
+        if issues:
+            raise ClientError(
+                issues[0].code,
+                f"local plan validation failed: {issues[0].message}",
+                {"issues": [i.as_dict() for i in issues]},
             )
+
+        os.makedirs(workspace_abs, exist_ok=True)
+        prov_count = len(plan.get("provisioning", []))
+        if materialize_now and prov_count:
             _notify_progress(
                 on_progress,
                 stage="workspace",
                 step=5,
                 total_steps=5,
-                percent=94,
+                percent=90,
                 label="Preparing workspace",
-                detail=env_detail,
+                detail=f"Materializing {prov_count} support files...",
                 meta={"total_files": total_files, "authorable": authorable_count, "tasks": task_count},
             )
-    repo_env = (
-        env_mgr.ensure_repo_env(
-            workspace_abs,
-            manifest=extraction.manifest,
-            clone_blobs=extraction.blobs,
-            readme_context=plan.get("readme_context"),
+        provisioned = materialize_provisioning(workspace_abs, plan, final_clone) if materialize_now else []
+        if setup_venv:
+            active_langs = env_mgr.detect_repo_languages(extraction.manifest, workspace_abs)
+            if active_langs:
+                env_detail = (
+                    "Setting up isolated Python virtual environment..."
+                    if active_langs == ["python"]
+                    else "Checking language toolchains & repo environment..."
+                )
+                _notify_progress(
+                    on_progress,
+                    stage="workspace",
+                    step=5,
+                    total_steps=5,
+                    percent=94,
+                    label="Preparing workspace",
+                    detail=env_detail,
+                    meta={"total_files": total_files, "authorable": authorable_count, "tasks": task_count},
+                )
+        repo_env = (
+            env_mgr.ensure_repo_env(
+                workspace_abs,
+                manifest=extraction.manifest,
+                clone_blobs=extraction.blobs,
+                readme_context=plan.get("readme_context"),
+            )
+            if setup_venv
+            else {
+                "kind": "none",
+                "languages": env_mgr.detect_repo_languages(extraction.manifest, workspace_abs),
+                "environments": [],
+                "ready": True,
+                "path": None,
+                "python_bin": None,
+                "python_version": None,
+                "required_python": None,
+                "required_source": None,
+                "version_match": True,
+                "creator": None,
+                "dep_files": env_mgr.detect_dependency_files(workspace_abs, extraction.manifest),
+                "deps_installed": False,
+            }
         )
-        if setup_venv
-        else {
-            "kind": "none",
-            "languages": env_mgr.detect_repo_languages(extraction.manifest, workspace_abs),
-            "environments": [],
-            "ready": True,
-            "path": None,
-            "python_bin": None,
-            "python_version": None,
-            "required_python": None,
-            "required_source": None,
-            "version_match": True,
-            "creator": None,
-            "dep_files": env_mgr.detect_dependency_files(workspace_abs, extraction.manifest),
-            "deps_installed": False,
-        }
-    )
-    env_mgr.ensure_workspace_vscode_settings(workspace_abs, repo_env)
+        env_mgr.ensure_workspace_vscode_settings(workspace_abs, repo_env)
 
-    session = {
-        "version": "1",
-        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source": spec.raw,
-        "source_kind": spec.kind,
-        "server_url": normalized_server,
-        "storage_dir": storage,
-        "clone_dir": final_clone,
-        "workspace_dir": workspace_abs,
-        "plan_id": plan["plan_id"],
-        "language_llm": plan.get("teaching_language", language_llm),
-        "cached_from_server": bool(response.get("cached", False)),
-        "verification": response.get("verification", {}),
-        "llm_stats": response.get("llm_stats", {}),
-        "repo_env": repo_env,
-        "completed_task_ids": [],
-        "code_passed_task_ids": [],
-        "regressed_task_ids": [],
-        "milestone_results": {},
-        "last_checks": {},
-        "provisioned_count": len(provisioned),
-    }
-    save_session_bundle(workspace_abs, session, plan, extraction.manifest)
+        session = {
+            "version": "1",
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source": spec.raw,
+            "source_kind": spec.kind,
+            "server_url": normalized_server,
+            "storage_dir": storage,
+            "clone_dir": final_clone,
+            "workspace_dir": workspace_abs,
+            "plan_id": plan["plan_id"],
+            "language_llm": plan.get("teaching_language", language_llm),
+            "cached_from_server": bool(response.get("cached", False)),
+            "verification": response.get("verification", {}),
+            "llm_stats": response.get("llm_stats", {}),
+            "repo_env": repo_env,
+            "completed_task_ids": [],
+            "code_passed_task_ids": [],
+            "regressed_task_ids": [],
+            "milestone_results": {},
+            "last_checks": {},
+            "provisioned_count": len(provisioned),
+        }
+        save_session_bundle(workspace_abs, session, plan, extraction.manifest)
+        completed = True
+    finally:
+        if os.path.exists(staging_clone):
+            try:
+                gitio.rmtree_force(staging_clone)
+            except OSError:
+                pass
+        if not completed:
+            if final_clone and final_clone_created and os.path.exists(final_clone):
+                try:
+                    gitio.rmtree_force(final_clone)
+                    _prune_empty_clone_parents(final_clone)
+                except OSError:
+                    pass
+            if (
+                not workspace_existed_before
+                and os.path.exists(workspace_abs)
+                and not os.path.exists(os.path.join(workspace_abs, ".hollowgit", "session.json"))
+            ):
+                try:
+                    gitio.rmtree_force(workspace_abs)
+                except OSError:
+                    pass
     _notify_progress(
         on_progress,
         stage="ready",

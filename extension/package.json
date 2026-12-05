@@ -166,10 +166,16 @@
           "scope": "application",
           "enum": [
             "vscode-lm",
+            "antigravity",
+            "codex",
+            "opencode",
             "custom"
           ],
           "enumDescriptions": [
             "VS Code Built-in AI (GitHub Copilot / vscode.lm — default, no API key required)",
+            "Antigravity CLI (local official agy headless mode — single-user, no API key required)",
+            "OpenAI Codex CLI (local official codex exec — single-user, uses codex login or OPENAI_API_KEY)",
+            "OpenCode CLI (local opencode run with tools disabled — uses your configured OpenCode provider)",
             "Custom OpenAI-Compatible endpoint (works with OpenAI, OpenRouter, Ollama, LM Studio, etc.)"
           ],
           "default": "vscode-lm",
@@ -180,6 +186,26 @@
           "scope": "application",
           "default": "",
           "description": "Optional model override for the chosen LLM provider (leave empty to use the provider default)."
+        },
+        "hollowgit.llmReasoningEffort": {
+          "type": "string",
+          "scope": "application",
+          "enum": ["default", "off", "on", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+          "default": "medium",
+          "description": "Thinking effort for AI teaching. For models without the chosen level, HollowGit uses the provider default."
+        },
+        "hollowgit.llmCustomReasoningFormat": {
+          "type": "string",
+          "scope": "application",
+          "enum": ["auto", "chat-completions", "openrouter", "ollama", "lmstudio"],
+          "default": "auto",
+          "description": "Thinking API for the Custom endpoint. Choose a format only if your API supports it. Auto recognizes official API hosts and default local ports."
+        },
+        "hollowgit.llmCliPath": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Optional custom executable path for local CLI LLM providers (agy, codex, opencode). Leave empty to auto-detect on PATH."
         },
         "hollowgit.llmBaseUrl": {
           "type": "string",

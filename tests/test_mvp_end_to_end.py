@@ -63,6 +63,39 @@ class CoreAndValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parsers.compare_code("python", b"x = 1\n", b"x = 1\n", mode="token")
 
+    def test_python_check_matches_unparseable_reference_as_source(self):
+        path = "fragment.py"
+        reference = b"if value < 0:\n    # Handle a negative value"
+        extended = reference + b"\n    pass\n"
+        valid_reference = b"if value < 0:\n    raise ValueError('negative')\n"
+        manifest_data = {"files": [{"path": path, "language": "python"}]}
+
+        cases = (
+            (reference, reference, False, True, "source matches"),
+            (reference, reference.replace(b"\n", b"\r\n") + b"\r\n", False, True, "source matches"),
+            (reference, reference.replace(b"0", b"1"), False, False, "first difference at line 1"),
+            (reference, reference.replace(b"    #", b" #"), False, False, "first difference at line 2"),
+            (reference, extended, False, False, "source differs"),
+            (reference, extended, True, True, "source matches"),
+            (reference, reference + b" now", True, False, "first difference at line 2"),
+            (valid_reference, reference, False, False, "AST differs"),
+            (valid_reference, b"if value<0: raise ValueError('negative')\n", False, True, "AST match"),
+        )
+        with tempfile.TemporaryDirectory() as workspace:
+            for original, learner, allow_suffix, expected_ok, expected_detail in cases:
+                with self.subTest(learner=learner, allow_suffix=allow_suffix):
+                    with open(os.path.join(workspace, path), "wb") as handle:
+                        handle.write(learner)
+                    task = {
+                        "target": {"files": [{"path": path, "source_ref": {"end_byte": len(original)}}]},
+                        "pass": {"checks": [{"type": "ast_match", "path": path}]},
+                    }
+                    check, = validate.run_checks(
+                        task, workspace, {path: original}, manifest_data, allow_prefix_suffix=allow_suffix,
+                    )
+                    self.assertEqual(check["ok"], expected_ok)
+                    self.assertIn(expected_detail, check["detail"])
+
     def test_hostile_manifest_rejections(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = sample.build_sample_repo(tmp, "good")

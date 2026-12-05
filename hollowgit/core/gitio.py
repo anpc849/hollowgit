@@ -52,12 +52,44 @@ def _safe_git_config_args() -> list[str]:
     ]
 
 
+def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_popen(cmd: list[str], *, env: dict[str, str], timeout_s: float) -> subprocess.CompletedProcess[bytes]:
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    try:
+        stdout_b, stderr_b = proc.communicate(timeout=timeout_s)
+    except BaseException:
+        _terminate_proc(proc)
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout_b, stderr_b)
+
+
 def _run(repo: str, *args: str, timeout_s: float = DEFAULT_GIT_TIMEOUT_S) -> bytes:
     cmd = ["git", *_safe_git_config_args(), "-C", repo, "--no-optional-locks", *args]
     try:
-        proc = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_safe_git_env(), timeout=timeout_s,
-        )
+        proc = _run_popen(cmd, env=_safe_git_env(), timeout_s=timeout_s)
     except subprocess.TimeoutExpired as exc:
         raise GitError(f"git command timed out after {timeout_s}s: {' '.join(args[:3])}") from exc
     if proc.returncode != 0:
@@ -160,12 +192,13 @@ def clone_no_checkout(
         cmd.extend(extra_args)
         cmd.extend(["--", source_url, dest_dir])
         try:
-            return subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout_s,
-            )
+            return _run_popen(cmd, env=env, timeout_s=timeout_s)
         except subprocess.TimeoutExpired as exc:
             rmtree_force(dest_dir)
             raise GitError(f"git clone timed out after {timeout_s}s") from exc
+        except BaseException:
+            rmtree_force(dest_dir)
+            raise
 
     used_filter: str | None = None
     if try_partial_filter and source_url.startswith("https://"):

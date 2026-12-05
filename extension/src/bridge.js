@@ -1,12 +1,13 @@
 "use strict";
 
-const { spawn } = require("child_process");
+const { execFile, spawn } = require("child_process");
 const path = require("path");
 const { defaultPythonBinary } = require("./pathUtils");
 
 const MAX_STDOUT_BYTES = 32 * 1024 * 1024; // 32 MB
 const MAX_STDERR_BYTES = 4 * 1024 * 1024;  // 4 MB
 const PROGRESS_PREFIX = "HOLLOWGIT_PROGRESS:";
+const LOG_PREFIX = "HOLLOWGIT_LOG:";
 
 function parseProgressLine(line) {
   if (typeof line !== "string" || !line.startsWith(PROGRESS_PREFIX)) {
@@ -23,9 +24,9 @@ function parseProgressLine(line) {
 }
 
 function defaultTimeoutForCommand(cmd) {
-  if (cmd === "init" || cmd === "install-deps" || cmd === "setup-env") return 600_000;
+  if (cmd === "init" || cmd === "enrich-next" || cmd === "refresh-language") return null;
+  if (cmd === "install-deps" || cmd === "setup-env") return 600_000;
   if (cmd === "run-milestone") return 720_000;
-  if (cmd === "enrich-next" || cmd === "refresh-language") return 180_000;
   return 45_000;
 }
 
@@ -36,6 +37,7 @@ class ClientBridge {
     this.storageDir = options.storageDir || "";
     this.getExtraEnv = typeof options.getExtraEnv === "function" ? options.getExtraEnv : null;
     this.getConfig = typeof options.getConfig === "function" ? options.getConfig : null;
+    this.onLog = typeof options.onLog === "function" ? options.onLog : null;
     this._activeChildren = new Set();
   }
 
@@ -69,8 +71,18 @@ class ClientBridge {
         ...process.env,
         PYTHONUTF8: "1",
         PYTHONIOENCODING: "utf-8",
-        ...(extraEnv || {}),
       };
+      if (needsLlm) {
+        // Prevent stale shell HOLLOWGIT_LLM_* vars from leaking across provider switches.
+        delete env.HOLLOWGIT_LLM_PROVIDER;
+        delete env.HOLLOWGIT_LLM_MODEL;
+        delete env.HOLLOWGIT_LLM_BASE_URL;
+        delete env.HOLLOWGIT_LLM_API_KEY;
+        delete env.HOLLOWGIT_LLM_CLI_PATH;
+        delete env.HOLLOWGIT_LLM_REASONING_EFFORT;
+        delete env.HOLLOWGIT_LLM_CUSTOM_REASONING_FORMAT;
+      }
+      Object.assign(env, extraEnv || {});
       if (projectRoot) {
         env.PYTHONPATH = env.PYTHONPATH
           ? `${projectRoot}${path.delimiter}${env.PYTHONPATH}`
@@ -89,7 +101,9 @@ class ClientBridge {
       let stderr = "";
       let stderrLineBuf = "";
       let settled = false;
+      let cancelled = false;
       let timer = null;
+      let cancelGraceTimer = null;
       let cancelHandler = null;
 
       const finish = (fn, value) => {
@@ -98,6 +112,10 @@ class ClientBridge {
         if (timer) {
           clearTimeout(timer);
           timer = null;
+        }
+        if (cancelGraceTimer) {
+          clearTimeout(cancelGraceTimer);
+          cancelGraceTimer = null;
         }
         if (cancelHandler && cancelToken && typeof cancelToken.offCancel === "function") {
           try {
@@ -112,6 +130,16 @@ class ClientBridge {
 
       const handleStderrLine = (rawLine) => {
         const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (line.startsWith(LOG_PREFIX)) {
+          if (this.onLog) {
+            try {
+              this.onLog(line.slice(LOG_PREFIX.length));
+            } catch {
+              // Ignore log callback failures.
+            }
+          }
+          return;
+        }
         const progress = parseProgressLine(line);
         if (progress) {
           if (typeof onProgress === "function") {
@@ -130,18 +158,37 @@ class ClientBridge {
 
       if (cancelToken && typeof cancelToken.onCancel === "function") {
         cancelHandler = () => {
-          try {
-            child.kill("SIGTERM");
-          } catch {
+          if (cancelled) return;
+          cancelled = true;
+          if (process.platform === "win32" && child.pid) {
+            // Windows does not deliver SIGTERM to Python. Stop its CLI descendants too.
+            execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
+              if (error && !settled) child.kill();
+            });
+          } else {
             try {
-              child.kill();
+              child.kill("SIGTERM");
             } catch {
-              // Ignore kill errors on exited child.
+              // The child may already have exited.
             }
           }
-          const err = new Error("Repository setup cancelled.");
-          err.code = "E_CANCELLED";
-          finish(reject, err);
+          // Give the Python bridge a short grace window to run SIGTERM cleanup (kill sub-CLIs,
+          // remove /tmp dirs and newly cloned repos) before force-killing and rejecting.
+          cancelGraceTimer = setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              try {
+                child.kill();
+              } catch {
+                // Ignore kill errors on exited child.
+              }
+            }
+            const err = new Error("Repository setup cancelled.");
+            err.code = "E_CANCELLED";
+            finish(reject, err);
+          }, 1500);
+          if (typeof cancelGraceTimer.unref === "function") cancelGraceTimer.unref();
         };
         cancelToken.onCancel(cancelHandler);
       }
@@ -177,6 +224,12 @@ class ClientBridge {
       });
       child.on("error", (err) => finish(reject, err));
       child.on("close", (exitCode) => {
+        if (cancelled) {
+          const err = new Error("Repository setup cancelled.");
+          err.code = "E_CANCELLED";
+          finish(reject, err);
+          return;
+        }
         if (stderrLineBuf) {
           handleStderrLine(stderrLineBuf);
           stderrLineBuf = "";
@@ -217,22 +270,26 @@ class ClientBridge {
     return this.run(args, { needsLlm: true, onProgress, cancelToken });
   }
 
-  refreshLanguage({ workspace, languageLlm, serverUrl, uploadExcerpts = true, forceRefresh = false }) {
+  refreshLanguage({ workspace, languageLlm, serverUrl, uploadExcerpts = true, forceRefresh = false, cancelToken = null }) {
     const args = ["refresh-language", "--workspace", workspace, "--language-llm", languageLlm || "en"];
     if (serverUrl !== undefined && serverUrl !== null) args.push("--server-url", serverUrl || "local");
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (!uploadExcerpts) args.push("--no-excerpts");
     if (forceRefresh) args.push("--force-refresh");
-    return this.run(args, { needsLlm: true });
+    return this.run(args, { needsLlm: true, cancelToken });
   }
 
-  enrichNext({ workspace, startTaskId = null, windowSize = 10, serverUrl, forceRefresh = false }) {
+  enrichNext({ workspace, startTaskId = null, windowSize = 10, serverUrl, forceRefresh = false, cancelToken = null }) {
     const args = ["enrich-next", "--workspace", workspace, "--window-size", String(windowSize || 10)];
     if (startTaskId) args.push("--start-task-id", startTaskId);
     if (serverUrl !== undefined && serverUrl !== null) args.push("--server-url", serverUrl || "local");
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (forceRefresh) args.push("--force-refresh");
-    return this.run(args, { needsLlm: true });
+    return this.run(args, { needsLlm: true, cancelToken });
+  }
+
+  localEffortOptions() {
+    return this.run(["local-effort-options"], { needsLlm: true, timeoutMs: 5000 });
   }
 
   getRoadmap(workspace) {
@@ -282,6 +339,14 @@ class ClientBridge {
   setMode(workspace, mode) {
     return this.run(["set-mode", "--workspace", workspace, "--mode", mode]);
   }
+
+  deleteCachedPlan({ planId, storageDir } = {}) {
+    if (!planId) return Promise.resolve({ ok: true, deleted: 0 });
+    const args = ["delete-cached-plan", "--plan-id", String(planId)];
+    const effectiveStorage = storageDir || this.storageDir;
+    if (effectiveStorage) args.push("--storage-dir", String(effectiveStorage));
+    return this.run(args);
+  }
 }
 
-module.exports = { ClientBridge, PROGRESS_PREFIX, parseProgressLine };
+module.exports = { ClientBridge, PROGRESS_PREFIX, LOG_PREFIX, parseProgressLine };

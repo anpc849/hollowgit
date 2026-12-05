@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 
 from hollowgit.core import env as env_mgr
@@ -25,11 +26,20 @@ from .session import (
     set_session_mode,
     setup_session_env,
 )
-from .storage import load_session_bundle
+from .storage import default_storage_dir, load_session_bundle
 from .url_check import resolve_source
 
 
+def _handle_sigterm(_signum: int, _frame) -> None:
+    raise SystemExit(130)
+
+
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGTERM"):
+        try:
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+        except (OSError, ValueError):
+            pass
     # Ensure UTF-8 stdout/stderr on Windows (prevents UnicodeEncodeError on cp1252 with vi/zh/ja/ko prose).
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -92,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mile.add_argument("--timeout", type=float)
 
     sub.add_parser("preflight")
+    sub.add_parser("local-effort-options")
 
     p_env = sub.add_parser("setup-env")
     p_env.add_argument("--workspace", required=True)
@@ -108,6 +119,10 @@ def main(argv: list[str] | None = None) -> int:
     p_mode = sub.add_parser("set-mode")
     p_mode.add_argument("--workspace", required=True)
     p_mode.add_argument("--mode", required=True, choices=["free-edit", "strict", "reset"])
+
+    p_del_cache = sub.add_parser("delete-cached-plan")
+    p_del_cache.add_argument("--plan-id", required=True)
+    p_del_cache.add_argument("--storage-dir")
 
     args = parser.parse_args(argv)
     default_env_storage = os.environ.get("HOLLOWGIT_STORAGE_DIR") or None
@@ -177,6 +192,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "preflight":
             out = {"ok": True, **env_mgr.detect_environment()}
+        elif args.cmd == "local-effort-options":
+            from hollowgit.server.llm_teaching import OpenAICompatibleEnricher, resolve_llm_config_from_env
+
+            enricher = OpenAICompatibleEnricher.from_config(resolve_llm_config_from_env())
+            out = {"ok": True, "options": enricher.local_effort_options}
         elif args.cmd == "setup-env":
             out = setup_session_env(
                 args.workspace,
@@ -193,6 +213,19 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "set-mode":
             out = set_session_mode(args.workspace, args.mode)
+        elif args.cmd == "delete-cached-plan":
+            from hollowgit.server.cache import PlanCache
+
+            storage = args.storage_dir or default_env_storage or default_storage_dir()
+            cache_path = os.path.join(storage, "local-cache.sqlite3")
+            deleted = 0
+            if os.path.isfile(cache_path):
+                cache = PlanCache(cache_path)
+                try:
+                    deleted = cache.delete_plan(args.plan_id)
+                finally:
+                    cache.close()
+            out = {"ok": True, "deleted": deleted, "plan_id": args.plan_id}
         else:
             out = {"ok": False, "error": "E_CMD", "message": f"unknown command {args.cmd}"}
         print(json.dumps(out, ensure_ascii=False))

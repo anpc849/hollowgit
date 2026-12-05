@@ -108,7 +108,9 @@ Create a dedicated folder such as `hollowgit-repos` and select it when opening a
 3. When a milestone is ready, review the command before approving it. HollowGit runs it in the learner workspace with a timeout and an output limit.
 4. To mute completion sounds, open **HollowGit → Settings → System → File completion sound**.
 
-The extension uses local planning by default. For AI teaching, choose **VS Code Built-in AI** or **Custom OpenAI-Compatible** in the sidebar's **Settings → AI** tab. A custom endpoint can be local, such as Ollama or LM Studio, or a hosted provider. Optional API keys entered in VS Code are stored in SecretStorage.
+The extension uses local planning by default. Choose a provider in **Settings → AI**. HollowGit supports VS Code Built-in AI, the Antigravity, Codex, and OpenCode CLIs, and Custom OpenAI-compatible endpoints such as OpenRouter, Ollama, and LM Studio. Optional API keys entered in VS Code are stored in SecretStorage.
+
+**Thinking Effort** defaults to **Medium** when the provider and model support that level. **Provider default** lets the model use its own setting. Select an explicit model in OpenCode to use a thinking variant. HollowGit sends up to eight teaching tasks in a model request and retries missing walkthroughs in smaller groups when needed.
 
 The CLI also supports `show` and `check` for a practice workspace. Run `python -m hollowgit --help` with the installed interpreter for the full command list. An optional self-hosted planner is available through `python -m hollowgit server --port 8787`.
 

@@ -157,6 +157,14 @@ class PlanCache:
             )
             self._conn.commit()
 
+    def delete_plan(self, plan_id: str) -> int:
+        if not plan_id:
+            return 0
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM plans WHERE plan_id = ?", (plan_id,))
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
     def count(self) -> int:
         with self._lock:
             row = self._conn.execute("SELECT COUNT(*) FROM plans").fetchone()
