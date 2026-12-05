@@ -92,18 +92,7 @@ function buildBlockMarkdown(block, taskOrder) {
   }
   if (block.isWalkthrough && block.goal) {
     lines.push("");
-    lines.push(`**Goal:** ${block.goal}`);
-  }
-  if (block.whyHere) {
-    lines.push("");
-    lines.push(`**Why here:** ${block.whyHere}`);
-  }
-  if (Array.isArray(block.tradeoffs) && block.tradeoffs.length > 0) {
-    lines.push("");
-    lines.push("**Senior Tradeoffs:**");
-    for (const note of block.tradeoffs) {
-      lines.push(`- ${note}`);
-    }
+    lines.push(`**Goal** ${block.goal}`);
   }
   return lines.join("\n");
 }

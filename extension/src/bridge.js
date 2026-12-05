@@ -24,7 +24,7 @@ function parseProgressLine(line) {
 }
 
 function defaultTimeoutForCommand(cmd) {
-  if (cmd === "init" || cmd === "enrich-next" || cmd === "refresh-language") return null;
+  if (["init", "enrich-next", "refresh-language", "create-practice"].includes(cmd)) return null;
   if (cmd === "install-deps" || cmd === "setup-env") return 600_000;
   if (cmd === "run-milestone") return 720_000;
   return 45_000;
@@ -267,7 +267,7 @@ class ClientBridge {
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (languageLlm) args.push("--language-llm", languageLlm);
     if (!uploadExcerpts) args.push("--no-excerpts");
-    return this.run(args, { needsLlm: true, onProgress, cancelToken });
+    return this.run(args, { needsLlm: !/^https?:/i.test(serverUrl), onProgress, cancelToken });
   }
 
   refreshLanguage({ workspace, languageLlm, serverUrl, uploadExcerpts = true, forceRefresh = false, cancelToken = null }) {
@@ -276,16 +276,23 @@ class ClientBridge {
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
     if (!uploadExcerpts) args.push("--no-excerpts");
     if (forceRefresh) args.push("--force-refresh");
-    return this.run(args, { needsLlm: true, cancelToken });
+    return this.run(args, { needsLlm: !/^https?:/i.test(serverUrl || ""), cancelToken });
   }
 
-  enrichNext({ workspace, startTaskId = null, windowSize = 10, serverUrl, forceRefresh = false, cancelToken = null }) {
-    const args = ["enrich-next", "--workspace", workspace, "--window-size", String(windowSize || 10)];
+  enrichNext({ workspace, startTaskId = null, windowSize = null, serverUrl, uploadExcerpts = true, forceRefresh = false, cancelToken = null }) {
+    const args = ["enrich-next", "--workspace", workspace];
+    if (windowSize !== null) args.push("--window-size", String(windowSize));
     if (startTaskId) args.push("--start-task-id", startTaskId);
     if (serverUrl !== undefined && serverUrl !== null) args.push("--server-url", serverUrl || "local");
     if (this.storageDir) args.push("--storage-dir", this.storageDir);
+    args.push(uploadExcerpts ? "--include-excerpts" : "--no-excerpts");
     if (forceRefresh) args.push("--force-refresh");
-    return this.run(args, { needsLlm: true, cancelToken });
+    return this.run(args, { needsLlm: !/^https?:/i.test(serverUrl || ""), cancelToken });
+  }
+
+  createPractice({ workspace, path: source, serverUrl, cancelToken = null }) {
+    const args = ["create-practice", "--workspace", workspace, "--path", source, "--server-url", serverUrl];
+    return this.run(args, { needsLlm: !/^https?:/i.test(serverUrl), cancelToken });
   }
 
   localEffortOptions() {

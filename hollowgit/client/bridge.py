@@ -26,6 +26,7 @@ from .session import (
     set_session_mode,
     setup_session_env,
 )
+from .practice import create_session_practice
 from .storage import default_storage_dir, load_session_bundle
 from .url_check import resolve_source
 
@@ -78,6 +79,16 @@ def main(argv: list[str] | None = None) -> int:
     p_enrich.add_argument("--server-url")
     p_enrich.add_argument("--storage-dir")
     p_enrich.add_argument("--force-refresh", action="store_true")
+    excerpt_options = p_enrich.add_mutually_exclusive_group()
+    excerpt_options.add_argument("--no-excerpts", dest="include_excerpts", action="store_false")
+    excerpt_options.add_argument("--include-excerpts", dest="include_excerpts", action="store_true")
+    p_enrich.set_defaults(include_excerpts=None)
+
+    p_practice = sub.add_parser("create-practice")
+    p_practice.add_argument("--workspace", required=True)
+    p_practice.add_argument("--path", required=True)
+    p_practice.add_argument("--server-url")
+    p_practice.add_argument("--no-excerpts", action="store_true")
 
     p_road = sub.add_parser("roadmap")
     p_road.add_argument("--workspace", required=True)
@@ -171,6 +182,12 @@ def main(argv: list[str] | None = None) -> int:
                 server_url=args.server_url,
                 storage_dir=args.storage_dir or default_env_storage,
                 force_refresh=args.force_refresh,
+                include_excerpts=args.include_excerpts,
+            )
+        elif args.cmd == "create-practice":
+            out = create_session_practice(
+                args.workspace, args.path, server_url=args.server_url,
+                include_excerpts=not args.no_excerpts, storage_dir=default_env_storage,
             )
         elif args.cmd == "roadmap":
             out = {"ok": True, "roadmap": get_roadmap_state(args.workspace)}

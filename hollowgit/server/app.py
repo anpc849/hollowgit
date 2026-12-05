@@ -2,9 +2,10 @@
 
 Routes:
 - ``GET  /health``
-- ``POST /v1/plans``             (initial plan + first PREGEN_WINDOW=10 tasks)
-- ``POST /v1/plans/enrich-batch`` (on-demand rolling 10-task enrichment + cache merge)
+- ``POST /v1/plans``             (initial plan + first PREGEN_WINDOW=8 tasks)
+- ``POST /v1/plans/enrich-batch`` (on-demand rolling eight-task enrichment + cache merge)
 - ``GET  /v1/plans/<id>``
+- ``POST /v1/practice`` (generate a playground without executing it)
 
 The server NEVER clones a repository and NEVER runs a git binary on user input.
 """
@@ -30,6 +31,7 @@ from .cli_llm import is_cli_provider, is_loopback_host
 from .github_verify import GitHubVerifier
 from .llm_teaching import (
     MAX_BATCH_WINDOW,
+    MENTOR_GUIDE_VERSION,
     PREGEN_WINDOW,
     SUPPORTED_LANGUAGES,
     LLMConfig,
@@ -37,9 +39,13 @@ from .llm_teaching import (
     apply_task_enrichment_updates,
     compute_rolling_summary,
     extract_readme_context_deterministic,
+    has_mentor_guide,
     normalize_language,
     resolve_llm_config,
+    teaching_window,
 )
+
+from .practice import generate_practice
 
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MB
 
@@ -96,10 +102,11 @@ class AicoreService:
                 endpoint_url=config.openrouter_url,
             )
 
-    def _llm_cache_mode(self, language: str) -> str:
+    def _llm_cache_mode(self, language: str, include_excerpts: bool = True) -> str:
         # The VS Code proxy chooses a fresh loopback port on each extension activation.
         endpoint = "" if self.enricher.provider == "vscode-lm" else self.enricher.endpoint_url
         identity = json.dumps((
+            MENTOR_GUIDE_VERSION, include_excerpts,
             self.enricher.provider, self.enricher.model, endpoint, self.enricher.reasoning_effort,
             self.enricher.custom_reasoning_format,
         ))
@@ -122,7 +129,7 @@ class AicoreService:
             "cached_plans": self.cache.count(),
         }
 
-    def create_plan(self, payload: dict, *, on_progress=None) -> tuple[int, dict]:
+    def create_plan(self, payload: dict, *, on_progress=None, load_excerpts=None) -> tuple[int, dict]:
         if not isinstance(payload, dict):
             return 400, {"error": "E_SCHEMA", "message": "request body must be a JSON object"}
         manifest = payload.get("manifest")
@@ -161,17 +168,13 @@ class AicoreService:
         requested_llm = options.get("teaching_mode", "auto") != "deterministic"
         use_llm = self.enricher.configured and requested_llm
         language_llm = normalize_language(options.get("language_llm"))
-        cache_mode = self._llm_cache_mode(language_llm) if use_llm else "deterministic"
+        include_excerpts = bool(options.get("include_excerpts", True))
+        cache_mode = self._llm_cache_mode(language_llm, include_excerpts) if use_llm else "deterministic"
         include_docs_raw = options.get("include_docs") or []
         include_docs = set(include_docs_raw) if include_docs_raw else None
         enable_milestones = bool(options.get("enable_milestones", True))
         force_refresh = bool(options.get("force_refresh", False))
-        initial_window = options.get("initial_window", self.config.initial_enrichment_window)
-        if initial_window is not None:
-            try:
-                initial_window = max(0, int(initial_window))
-            except (TypeError, ValueError):
-                initial_window = self.config.initial_enrichment_window
+        initial_window = teaching_window(options.get("initial_window", self.config.initial_enrichment_window))
 
         if not force_refresh and not include_docs and enable_milestones:
             cached_plan = self.cache.get_by_key(
@@ -234,6 +237,10 @@ class AicoreService:
                 })
             except Exception:
                 pass
+        if not include_excerpts:
+            excerpts = None
+        elif load_excerpts is not None:
+            excerpts = load_excerpts(det_plan, initial_window if use_llm else 0)
         if isinstance(excerpts, dict):
             readme_path = find_readme_path(excerpts.keys())
             if readme_path and isinstance(excerpts.get(readme_path), str):
@@ -315,9 +322,11 @@ class AicoreService:
                 return 400, {"error": "E_SCHEMA", "message": "each task must include id and target.files"}
 
         language_llm = normalize_language(payload.get("language_llm"))
-        cache_mode = self._llm_cache_mode(language_llm)
+        include_excerpts = bool(payload.get("include_excerpts", True))
+        cache_mode = self._llm_cache_mode(language_llm, include_excerpts)
         force_refresh = bool(payload.get("force_refresh", False))
-        excerpts = payload.get("excerpts") if isinstance(payload.get("excerpts"), dict) else {}
+        raw_excerpts = payload.get("excerpts")
+        excerpts = raw_excerpts if include_excerpts and isinstance(raw_excerpts, dict) else {}
         readme_context = payload.get("readme_context") if isinstance(payload.get("readme_context"), dict) else None
         dep_paths = payload.get("dep_paths_by_id") if isinstance(payload.get("dep_paths_by_id"), dict) else None
 
@@ -332,7 +341,7 @@ class AicoreService:
             cached_by_id = {t["id"]: t for t in cached_plan.get("tasks") or []}
             for req_t in raw_tasks:
                 ct = cached_by_id.get(req_t["id"])
-                if ct and ct.get("teaching_enriched") is True:
+                if ct and has_mentor_guide(ct):
                     cached_updates[req_t["id"]] = {
                         "title": ct.get("title", ""),
                         "teaching": ct.get("teaching", {}),
@@ -399,6 +408,9 @@ class AicoreService:
             "llm_stats": llm_stats.as_dict(),
         }
 
+    def create_practice(self, payload: dict) -> tuple[int, dict]:
+        return generate_practice(self.enricher, payload)
+
     def get_plan(self, plan_id: str) -> dict | None:
         return self.cache.get_by_id(plan_id)
 
@@ -456,7 +468,7 @@ def _make_handler(service: AicoreService):
         def do_POST(self) -> None:
             try:
                 parsed = urllib.parse.urlparse(self.path)
-                if parsed.path not in {"/v1/plans", "/v1/plans/enrich-batch"}:
+                if parsed.path not in {"/v1/plans", "/v1/plans/enrich-batch", "/v1/practice"}:
                     self._send_json(404, {"error": "E_NOT_FOUND", "message": f"unknown route {parsed.path}"})
                     return
                 try:
@@ -484,6 +496,8 @@ def _make_handler(service: AicoreService):
                     return
                 if parsed.path == "/v1/plans/enrich-batch":
                     status, result = service.enrich_batch(payload)
+                elif parsed.path == "/v1/practice":
+                    status, result = service.create_practice(payload)
                 else:
                     status, result = service.create_plan(payload)
                 self._send_json(status, result)

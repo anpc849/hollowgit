@@ -8,7 +8,7 @@ Supports:
 
 Design invariants:
 - Uses client-supplied bounded excerpts (never fetches source from GitHub).
-- Enriches only README context, phase labels, and the initial PREGEN_WINDOW=10 tasks on
+- Enriches only README context, phase labels, and the initial eight tasks on
   plan creation (up to 8 tasks per model request); remaining tasks are enriched on demand
   in 10-task rolling windows with full per-batch excerpts.
 - Strict JSON-only output, prompt-injection delimiters, Markdown sanitisation.
@@ -54,15 +54,12 @@ from hollowgit.server.llm_reasoning import (
     rejected_http_effort,
 )
 
-PREGEN_WINDOW = 10
+PREGEN_WINDOW = TEACHING_BATCH_SIZE
 PREFETCH_THRESHOLD = 4
 BATCH_SIZE = TEACHING_BATCH_SIZE
-MAX_BATCH_WINDOW = 10
+MAX_BATCH_WINDOW = PREGEN_WINDOW
+MENTOR_GUIDE_VERSION = 2
 MAX_LLM_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MB cap on single LLM HTTP response
-MAX_EXCERPT_TOTAL_BYTES = 260_000
-MAX_EXCERPT_PER_FILE_BYTES = 32_000
-MAX_README_EXCERPT_BYTES = 12_000
-MAX_TASK_SLICE_EXCERPT_CHARS = 6_000
 
 LLM_PROVIDERS: dict[str, dict] = {
     "openrouter": {
@@ -426,141 +423,22 @@ def _estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-_STRUCT_DEF_RE = re.compile(
-    r"^\s*(?:async\s+def|def|class|struct|union|enum|namespace|template\s*<|typedef|using\s+\w+\s*=|#\s*define|"
-    r"export\s+(?:default\s+)?(?:async\s+)?(?:function|class)|function|if\s+__name__\s*==)\b"
-)
+def extract_task_slice_excerpt(file_text: str, start_line: int, end_line: int) -> str:
+    """Number every line in the task slice without truncating its source."""
+    lines = file_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lo = max(1, start_line)
+    return "\n".join(f"{line}: {lines[line - 1]}" for line in range(lo, min(end_line, len(lines)) + 1))
 
 
-def extract_task_slice_excerpt(
-    file_text: str,
-    start_line: int,
-    end_line: int,
-    max_chars: int = MAX_TASK_SLICE_EXCERPT_CHARS,
-) -> str:
-    """Return a line-numbered excerpt strictly from ``start_line..end_line`` of ``file_text``.
-
-    For large multi-slice tasks (e.g., a 350-line class slice), compacts oversized multi-line
-    string/prompt blocks first and, if still over budget, preserves every class/function
-    definition with surrounding context so the LLM sees the true architecture of the slice
-    instead of only the top of the file.
-    """
-    all_lines = file_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    lo = max(1, int(start_line or 1))
-    hi = min(len(all_lines), max(lo, int(end_line or len(all_lines))))
-    if lo > len(all_lines):
-        return ""
-
-    numbered = [(i, all_lines[i - 1]) for i in range(lo, hi + 1)]
-    full = "\n".join(f"{ln}: {txt}" for ln, txt in numbered)
-    if len(full) <= max_chars:
-        return full
-
-    # Pass 1: compact long triple-quoted blocks (> 10 lines, e.g. large prompt templates)
-    compacted: list[tuple[int | None, str]] = []
-    in_triple: str | None = None
-    triple_buf: list[tuple[int, str]] = []
-    for ln, txt in numbered:
-        if in_triple is None:
-            found_delim = None
-            for delim in ('"""', "'''"):
-                if txt.count(delim) % 2 == 1:
-                    found_delim = delim
-                    break
-            if found_delim:
-                in_triple = found_delim
-                triple_buf = [(ln, txt)]
-            else:
-                compacted.append((ln, txt))
-        else:
-            triple_buf.append((ln, txt))
-            if txt.count(in_triple) % 2 == 1:
-                if len(triple_buf) > 10:
-                    compacted.extend(triple_buf[:4])
-                    omitted = len(triple_buf) - 5
-                    compacted.append((None, f"... ({omitted} string/prompt lines omitted) ..."))
-                    compacted.append(triple_buf[-1])
-                else:
-                    compacted.extend(triple_buf)
-                in_triple = None
-                triple_buf = []
-    if triple_buf:
-        if len(triple_buf) > 10:
-            compacted.extend(triple_buf[:4])
-            compacted.append((None, f"... ({len(triple_buf) - 5} string/prompt lines omitted) ..."))
-            compacted.append(triple_buf[-1])
-        else:
-            compacted.extend(triple_buf)
-
-    rendered = "\n".join(f"{ln}: {txt}" if ln is not None else txt for ln, txt in compacted)
-    if len(rendered) <= max_chars:
-        return rendered
-
-    # Pass 2: preserve structural anchors (every class/def/if __name__) + head/tail context
-    keep_indices: set[int] = set()
-    total = len(compacted)
-    for idx in range(min(15, total)):
-        keep_indices.add(idx)
-    for idx in range(max(0, total - 12), total):
-        keep_indices.add(idx)
-    for idx, (_ln, txt) in enumerate(compacted):
-        if _STRUCT_DEF_RE.match(txt):
-            for offset in range(0, 7):
-                if idx + offset < total:
-                    keep_indices.add(idx + offset)
-
-    out_lines: list[str] = []
-    used_chars = 0
-    prev_kept = -1
-    for idx in sorted(keep_indices):
-        if prev_kept >= 0 and idx > prev_kept + 1:
-            gap_lo = compacted[prev_kept + 1][0]
-            gap_hi = compacted[idx - 1][0]
-            marker = (
-                f"... (lines {gap_lo}-{gap_hi} omitted) ..."
-                if gap_lo is not None and gap_hi is not None
-                else "... (omitted) ..."
-            )
-            if used_chars + len(marker) + 1 <= max_chars:
-                out_lines.append(marker)
-                used_chars += len(marker) + 1
-        ln, txt = compacted[idx]
-        line_str = f"{ln}: {txt}" if ln is not None else txt
-        if used_chars + len(line_str) + 1 > max_chars:
-            out_lines.append("... (truncated to excerpt budget) ...")
-            break
-        out_lines.append(line_str)
-        used_chars += len(line_str) + 1
-        prev_kept = idx
-    return "\n".join(out_lines)
+def teaching_window(value: object) -> int:
+    try:
+        return max(0, min(PREGEN_WINDOW, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return PREGEN_WINDOW
 
 
-def _bound_excerpts(
-    excerpts: dict[str, str] | None,
-    *,
-    max_total_bytes: int = MAX_EXCERPT_TOTAL_BYTES,
-    max_per_file_bytes: int = MAX_EXCERPT_PER_FILE_BYTES,
-) -> dict[str, str]:
-    if not isinstance(excerpts, dict):
-        return {}
-    bounded: dict[str, str] = {}
-    used = 0
-    readme_path = find_readme_path(excerpts.keys())
-    ordered_keys = ([readme_path] if readme_path else []) + [k for k in excerpts if k != readme_path]
-    for path in ordered_keys:
-        content = excerpts.get(path)
-        if not isinstance(path, str) or not isinstance(content, str):
-            continue
-        limit = MAX_README_EXCERPT_BYTES if path == readme_path else max_per_file_bytes
-        raw = content.encode("utf-8", "replace")[:limit]
-        if used + len(raw) > max_total_bytes:
-            remaining = max_total_bytes - used
-            if remaining < 256:
-                break
-            raw = raw[:remaining]
-        bounded[path] = raw.decode("utf-8", "replace")
-        used += len(raw)
-    return bounded
+def teaching_paths(tasks: list[dict], window: int) -> list[str]:
+    return list(dict.fromkeys(task["target"]["files"][0]["path"] for task in tasks[:window]))
 
 
 _README_PY_PATTERNS = (
@@ -835,12 +713,12 @@ def _build_system_prompt(lang_code: str, lang_name: str, *, output_schema: str =
         "(roughly 1-8 lines each: imports/setup, data structures/state, each helper function/method, "
         "control flow/loops, error handling, entry point) so the whole slice is covered. "
         "Every step's end_line MUST be strictly less than the next step's start_line and exclude blank separator lines. "
+        "For a genuinely empty task with range 0..0, use one step at 0..0 to explain the file's role. "
         "Use natural mentor transitions connecting steps (e.g., starting with, next we declare, then we build, finally) "
         "explaining WHAT each block/function/variable is and WHY it is needed, and populate 'line_notes' to clarify "
         "the role of each key line, variable, or function inside that step. "
         f"Write ALL human-facing teaching prose (README summary, architecture notes, prerequisites, "
-        f"phase names, phase summaries, task titles, goals, why_here explanations, walkthrough titles/narratives/line_notes, "
-        f"and senior_tradeoffs) clearly and naturally in {lang_name} (language code: {lang_code}), using idiomatic "
+        f"phase names, phase summaries, task titles, goals and walkthrough titles/narratives/line_notes) clearly and naturally in {lang_name} (language code: {lang_code}), using idiomatic "
         "software engineering phrasing (keep common programming terms like import, API, try-except, loop natural instead of awkward literal translations). "
         "Keep JSON keys, file paths, symbol names, shell commands, version specifiers, and code "
         "identifiers exact and untranslated."
@@ -939,7 +817,7 @@ def _sanitise_walkthrough_list(
         elif we is None:
             we = ws
         wt = _sanitise_prose(w.get("text") or w.get("guide") or w.get("explanation") or "", 600)
-        if ws is not None and we is not None and ws >= 0 and we >= 0 and wt:
+        if ws is not None and we is not None and 0 <= ws <= we and wt:
             # Clamp minor out-of-bounds line estimates (e.g. 1..2 on a 1-line file) safely into [lo, hi].
             if ws <= hi and we >= lo:
                 clamped_s = max(lo, min(hi, ws))
@@ -1017,7 +895,7 @@ def _sanitise_walkthrough_list(
                     n["line"] = max(s_ln, min(e_ln, n["line"]))
         deduped.append(step)
 
-    return deduped[:16]
+    return deduped
 
 
 def _sanitise_task_update(task: dict, item: dict, bounded_excerpts: dict[str, str]) -> dict | None:
@@ -1039,33 +917,22 @@ def _sanitise_task_update(task: dict, item: dict, bounded_excerpts: dict[str, st
     raw_goal = item.get("goal") if isinstance(item.get("goal"), str) else nested.get("goal", "")
     raw_why = item.get("why_here") if isinstance(item.get("why_here"), str) else nested.get("why_here", "")
     raw_walkthrough = item.get("walkthrough") if isinstance(item.get("walkthrough"), list) else nested.get("walkthrough")
-    raw_tradeoffs = item.get("senior_tradeoffs") if isinstance(item.get("senior_tradeoffs"), list) else nested.get("senior_tradeoffs")
 
     title = _sanitise_prose(raw_title, 120) or task.get("title", "")
     goal = _sanitise_prose(raw_goal, 400)
     why_here = _sanitise_prose(raw_why, 400)
-    if goal:
-        teaching["goal"] = goal
-    if why_here:
-        teaching["why_here"] = why_here
+    if goal or why_here:
+        teaching["goal"] = " ".join(dict.fromkeys(part for part in (goal, why_here) if part))[:400]
+    teaching.pop("why_here", None)
+    teaching.pop("senior_tradeoffs", None)
+    teaching["guide_version"] = MENTOR_GUIDE_VERSION
 
     walkthrough = _sanitise_walkthrough_list(
         raw_walkthrough, path, lo, hi, file_text=bounded_excerpts.get(path),
     )
-    if walkthrough:
-        teaching["walkthrough"] = walkthrough
-
-    tradeoffs = [
-        _sanitise_prose(t, 240)
-        for t in (raw_tradeoffs or [])
-        if isinstance(t, str) and t.strip()
-    ][:4]
-    if tradeoffs:
-        teaching["senior_tradeoffs"] = tradeoffs
-
-    # Reject no-op/echoed items that contributed no actual teaching prose.
-    if not (goal or why_here or walkthrough):
+    if not walkthrough:
         return None
+    teaching["walkthrough"] = walkthrough
 
     confidence["teaching"] = 0.75 if path in bounded_excerpts else 0.55
     return {
@@ -1076,14 +943,16 @@ def _sanitise_task_update(task: dict, item: dict, bounded_excerpts: dict[str, st
     }
 
 
+def has_mentor_guide(task: dict) -> bool:
+    return bool((task.get("teaching") or {}).get("walkthrough")) and bool(
+        task.get("teaching_enriched", (task.get("confidence") or {}).get("teaching", 0))
+    )
+
+
 def compute_rolling_summary(plan: dict, *, window_size: int = PREGEN_WINDOW) -> dict:
     """Compute rolling enrichment counts for a plan."""
     tasks = plan.get("tasks") or []
-    enriched_count = sum(
-        1 for t in tasks
-        if t.get("teaching_enriched") is True
-        or (t.get("teaching_enriched") is None and float((t.get("confidence") or {}).get("teaching") or 0) > 0)
-    )
+    enriched_count = sum(has_mentor_guide(task) for task in tasks)
     total = len(tasks)
     return {
         "window_size": int(window_size),
@@ -1101,39 +970,31 @@ def apply_task_enrichment_updates(plan: dict, updates: dict[str, dict]) -> list[
     for task in plan.get("tasks") or []:
         tid = task.get("id")
         upd = updates.get(tid)
-        if not isinstance(upd, dict):
+        t_new = upd.get("teaching") if isinstance(upd, dict) else None
+        if not isinstance(t_new, dict):
+            continue
+        tf = task["target"]["files"][0]
+        ref = tf["source_ref"]
+        valid_w = _sanitise_walkthrough_list(t_new.get("walkthrough"), tf["path"], ref["start_line"], ref["end_line"])
+        if not valid_w:
             continue
         if isinstance(upd.get("title"), str) and upd["title"].strip():
             task["title"] = _sanitise_prose(upd["title"], 120)
-        if isinstance(upd.get("teaching"), dict):
-            t_cur = task.setdefault("teaching", {})
-            t_new = upd["teaching"]
-            for field, limit in (("goal", 400), ("why_here", 400)):
-                if isinstance(t_new.get(field), str) and t_new[field].strip():
-                    t_cur[field] = _sanitise_prose(t_new[field], limit)
-            if isinstance(t_new.get("walkthrough"), list):
-                tf = task["target"]["files"][0]
-                path = tf["path"]
-                lo = tf["source_ref"]["start_line"]
-                hi = tf["source_ref"]["end_line"]
-                valid_w = _sanitise_walkthrough_list(t_new["walkthrough"], path, lo, hi)
-                if valid_w:
-                    t_cur["walkthrough"] = valid_w
-            if isinstance(t_new.get("senior_tradeoffs"), list):
-                tradeoffs = [
-                    _sanitise_prose(x, 240)
-                    for x in t_new["senior_tradeoffs"]
-                    if isinstance(x, str) and x.strip()
-                ][:4]
-                if tradeoffs:
-                    t_cur["senior_tradeoffs"] = tradeoffs
+        t_cur = task.setdefault("teaching", {})
+        t_cur["walkthrough"] = valid_w
+        if isinstance(t_new.get("goal"), str) and t_new["goal"].strip():
+            t_cur["goal"] = _sanitise_prose(t_new["goal"], 400)
+        if t_new.get("guide_version") == MENTOR_GUIDE_VERSION:
+            t_cur.pop("why_here", None)
+            t_cur.pop("senior_tradeoffs", None)
+            t_cur["guide_version"] = MENTOR_GUIDE_VERSION
         if isinstance(upd.get("confidence"), dict) and "teaching" in upd["confidence"]:
             task.setdefault("confidence", {})["teaching"] = float(upd["confidence"]["teaching"])
         task["teaching_enriched"] = True
         applied.append(tid)
 
     if applied:
-        prev_window = (plan.get("rolling_enrichment") or {}).get("window_size", PREGEN_WINDOW)
+        prev_window = teaching_window((plan.get("rolling_enrichment") or {}).get("window_size", PREGEN_WINDOW))
         rolling = compute_rolling_summary(plan, window_size=prev_window)
         plan["rolling_enrichment"] = rolling
         if plan.get("teaching_status") == "deterministic":
@@ -1147,6 +1008,23 @@ def apply_task_enrichment_updates(plan: dict, updates: dict[str, dict]) -> list[
                     if isinstance(w, dict) and w.get("code") not in {"W_TEACHING_DEGRADED", "W_LLM_FALLBACK"}
                 ]
     return applied
+
+
+def _is_context_limit(exc: Exception) -> bool:
+    message = str(exc)
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 413:
+            return True
+        if exc.code not in {400, 422}:
+            return False
+        try:
+            message += " " + exc.read(8192).decode("utf-8", "replace")
+        except OSError:
+            pass
+    return bool(re.search(
+        r"context[_ -](?:length|window|limit)|too many (?:input )?tokens|(?:input|prompt).{0,35}too (?:large|long)",
+        message, re.IGNORECASE,
+    ))
 
 
 def _is_fatal_llm_error(exc: Exception | None) -> bool:
@@ -1399,8 +1277,7 @@ class OpenAICompatibleEnricher:
             "tasks": [{
                 "id": f"EXACT id string from input tasks, e.g. '{example_tid}'",
                 "title": "short action title",
-                "goal": "1-2 sentence goal",
-                "why_here": "why this task comes at this point in the roadmap",
+                "goal": "1-2 sentences on what the learner builds and how it fits into this project",
                 "walkthrough": [{
                     "path": example_path,
                     "start_line": 1,
@@ -1411,7 +1288,6 @@ class OpenAICompatibleEnricher:
                         {"line": 1, "symbol": "var_or_func_name", "meaning": "1 concise sentence explaining what this line/symbol does and why"}
                     ],
                 }],
-                "senior_tradeoffs": ["concise tradeoff note"],
             }]
         }, ensure_ascii=False)
         task_sys_prompt = _build_system_prompt(lang_code, lang_name, output_schema=task_schema_str)
@@ -1429,6 +1305,7 @@ class OpenAICompatibleEnricher:
         warnings: list[str] = []
         updates: dict[str, dict] = {}
         last_exc: Exception | None = None
+        last_response_valid = False
 
         by_tid = {t["id"]: t for t in subbatch}
         # Map unique file path -> task id for models that echo path instead of opaque task id.
@@ -1457,41 +1334,89 @@ class OpenAICompatibleEnricher:
                     return candidate
             return None
 
-        def _collect(items_list: list, expected_order: list[str]) -> int:
+        def _collect(items_list: list, subset: list[dict], destination: dict) -> int:
             added = 0
+            scope = {item["id"]: item for item in subset}
             valid_dicts = [it for it in items_list if isinstance(it, dict)]
             for idx, item in enumerate(valid_dicts):
-                tid = _resolve_tid(item, idx, len(valid_dicts), expected_order)
-                if tid is None or tid not in by_tid:
+                tid = _resolve_tid(item, idx, len(valid_dicts), list(scope))
+                if tid not in scope:
                     continue
-                sanitised = _sanitise_task_update(by_tid[tid], item, bounded_excerpts)
-                if sanitised is not None:
-                    if tid not in updates:
-                        added += 1
-                    updates[tid] = sanitised
+                original = by_tid[tid]
+                part = scope[tid]
+                task = original
+                tf = original["target"]["files"][0]
+                source = tf["source_ref"]
+                if (part["start_line"], part["end_line"]) != (source["start_line"], source["end_line"]):
+                    task = {
+                        **original,
+                        "target": {"files": [{**tf, "source_ref": {
+                            **source, "start_line": part["start_line"], "end_line": part["end_line"],
+                        }}]},
+                    }
+                sanitised = _sanitise_task_update(task, item, bounded_excerpts)
+                if sanitised is not None and tid not in destination:
+                    added += 1
+                    destination[tid] = sanitised
             return added
 
-        def _attempt(items_subset: list[dict], *, repair_note: str = "") -> int:
-            nonlocal calls, in_tokens, out_tokens, last_exc
+        def _attempt(items_subset: list[dict], *, repair_note: str = "", destination: dict | None = None) -> int:
+            nonlocal calls, in_tokens, out_tokens, last_exc, last_response_valid, repairs
+            if destination is None:
+                destination = updates
             if not items_subset:
                 return 0
             payload_obj = {**task_req_obj, "tasks": items_subset}
             if repair_note:
                 payload_obj["repair"] = repair_note
+            calls += 1
+            last_response_valid = False
             try:
                 resp_content, ci, co = self._call_chat(task_sys_prompt, json.dumps(payload_obj, ensure_ascii=False))
                 last_exc = None
-                calls += 1
                 in_tokens += ci
                 out_tokens += co
                 parsed = _extract_json_object(resp_content)
+                last_response_valid = parsed is not None
                 t_list = _extract_items_list(parsed, "tasks")
                 if not t_list:
                     return 0
-                return _collect(t_list, [bi["id"] for bi in items_subset])
-            except (CliProviderError, urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
+                return _collect(t_list, items_subset, destination)
+            except (CliProviderError, urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                 last_exc = exc
+                if not _is_context_limit(exc):
+                    return 0
+
+            # Split only after the selected provider rejects the actual request.
+            if len(items_subset) > 1:
+                mid = len(items_subset) // 2
+                repairs += 1
+                added = _attempt(items_subset[:mid], repair_note=repair_note, destination=destination)
+                if _is_fatal_llm_error(last_exc):
+                    return added
+                repairs += 1
+                return added + _attempt(items_subset[mid:], repair_note=repair_note, destination=destination)
+
+            item = items_subset[0]
+            lines = item.get("excerpt", "").split("\n")
+            if len(lines) < 2:
                 return 0
+            mid = len(lines) // 2
+            cut = item["start_line"] + mid
+            first = {**item, "end_line": cut - 1, "excerpt": "\n".join(lines[:mid])}
+            second = {**item, "start_line": cut, "excerpt": "\n".join(lines[mid:])}
+            results: list[dict] = []
+            for part in (first, second):
+                repairs += 1
+                piece: dict = {}
+                if not _attempt([part], repair_note=repair_note, destination=piece):
+                    return 0
+                results.append(piece[item["id"]])
+            update = results[0]
+            update["teaching"]["walkthrough"] += results[1]["teaching"]["walkthrough"]
+            destination[item["id"]] = update
+            last_exc = None
+            return 1
 
         def _can_repair() -> bool:
             return not isinstance(last_exc, TimeoutError) and not _is_fatal_llm_error(last_exc)
@@ -1508,7 +1433,7 @@ class OpenAICompatibleEnricher:
         # 2. Surgical retry ONLY for missing tasks — never regenerate tasks that already succeeded!
         missing_items = [bi for bi in batch_items if bi["id"] not in updates]
         if missing_items and _can_repair():
-            if not updates and len(missing_items) > 1:
+            if not updates and len(missing_items) > 1 and not last_response_valid:
                 # Full batch failed or truncated before task 1 finished -> split into smaller halves
                 # so each response stays well within model output-token limits.
                 mid = len(missing_items) // 2
@@ -1521,8 +1446,8 @@ class OpenAICompatibleEnricher:
                     _attempt(
                         half,
                         repair_note=(
-                            "Return ONLY compact valid JSON {\"tasks\": [...]} with title, goal, why_here, "
-                            "walkthrough, and senior_tradeoffs for ONLY these requested task id(s). "
+                            "Return ONLY compact valid JSON {\"tasks\": [...]} with title, goal, "
+                            "and walkthrough for ONLY these requested task id(s). "
                             "Keep walkthrough steps concise so the JSON is never truncated."
                         ),
                     )
@@ -1539,7 +1464,7 @@ class OpenAICompatibleEnricher:
                     missing_items,
                     repair_note=(
                         "Return ONLY compact valid JSON {\"tasks\": [...]} for these remaining task id(s) "
-                        "with title, goal, why_here, walkthrough, and senior_tradeoffs. Do NOT echo input fields."
+                        "with title, goal, and walkthrough. Do NOT echo input fields."
                     ),
                 )
                 fatal_error = _is_fatal_llm_error(last_exc)
@@ -1549,7 +1474,7 @@ class OpenAICompatibleEnricher:
             bi for bi in batch_items
             if bi["id"] not in updates and bi["id"] not in tried_single_ids
         ]
-        if still_missing and len(batch_items) > 1 and not fatal_error and last_exc is None:
+        if still_missing and len(batch_items) > 1 and not fatal_error and last_exc is None and not last_response_valid:
             for single in still_missing:
                 if not _can_repair():
                     break
@@ -1620,9 +1545,7 @@ class OpenAICompatibleEnricher:
                 language=lang_code,
             )
 
-        # Allow full 32 KB per file referenced by this rolling batch (no 240 KB whole-repo starvation).
-        per_batch_budget = max(MAX_EXCERPT_TOTAL_BYTES, MAX_EXCERPT_PER_FILE_BYTES * max(len(batch_tasks), 10))
-        bounded_excerpts = _bound_excerpts(excerpts, max_total_bytes=per_batch_budget)
+        bounded_excerpts = excerpts or {}
         system_prompt = _build_system_prompt(lang_code, lang_name)
         compact_readme = _compact_readme_context(readme_context)
         dep_map = dict(dep_paths_by_id or {})
@@ -1741,7 +1664,7 @@ class OpenAICompatibleEnricher:
                     "step": 4,
                     "total_steps": 5,
                     "percent": percent,
-                    "label": "Generating AI teaching",
+                    "label": "Generating Mentor Guide",
                     "detail": detail,
                     "meta": {
                         "tasks": len(plan.get("tasks", [])),
@@ -1766,7 +1689,7 @@ class OpenAICompatibleEnricher:
         started = time.monotonic()
         enriched = copy.deepcopy(plan)
         enriched["teaching_language"] = lang_code
-        bounded_excerpts = _bound_excerpts(excerpts)
+        bounded_excerpts = excerpts or {}
         warnings: list[str] = []
         calls = 0
         in_tokens = 0
@@ -1780,7 +1703,7 @@ class OpenAICompatibleEnricher:
         readme_ctx: dict | None = None
         if readme_path and bounded_excerpts.get(readme_path):
             _emit(58, f"Extracting project context from {readme_path} via {provider_tag}...")
-            readme_text = bounded_excerpts[readme_path]
+            readme_text = bounded_excerpts[readme_path][:12_000]
             readme_schema_str = json.dumps({
                 "readme_context": {
                     "summary": "1-2 sentence overview of what this repository builds",
@@ -1919,7 +1842,7 @@ class OpenAICompatibleEnricher:
         for task in tasks:
             task["teaching_enriched"] = False
 
-        window = len(tasks) if initial_window is None else max(0, min(len(tasks), int(initial_window)))
+        window = min(len(tasks), teaching_window(initial_window))
         dep_paths_by_id = {t["id"]: t["target"]["files"][0]["path"] for t in tasks}
         if window > 0 and not fatal_error:
             initial_tasks = tasks[:window]
@@ -1958,7 +1881,7 @@ class OpenAICompatibleEnricher:
 
         enriched["rolling_enrichment"] = compute_rolling_summary(
             enriched,
-            window_size=PREGEN_WINDOW if initial_window is None else max(1, int(initial_window)),
+            window_size=teaching_window(initial_window),
         )
         tasks_enriched_count = int(enriched["rolling_enrichment"].get("enriched_count", 0))
         if window > 0 and tasks_enriched_count == 0 and not warnings:

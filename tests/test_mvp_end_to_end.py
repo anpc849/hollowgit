@@ -483,10 +483,10 @@ class CoreAndValidationTests(unittest.TestCase):
         lines.append("    print('run cli')")
         full_text = "\n".join(lines)
 
-        # Slice 2 excerpt must start at line 104, compact huge prompt, include class MiniAGI + methods,
-        # and NEVER show slice 1 header lines!
-        s2 = extract_task_slice_excerpt(full_text, 104, slice2_end, max_chars=4_000)
-        self.assertLessEqual(len(s2), 4_100)
+        # The long slice includes its complete source and original line numbers.
+        s2 = extract_task_slice_excerpt(full_text, 104, slice2_end)
+        self.assertGreater(len(s2), 6_000)
+        self.assertIn(f"{slice2_end}: {lines[slice2_end - 1]}", s2)
         self.assertIn("104: CRITIC_PROMPT", s2)
         self.assertIn("class MiniAGI:", s2)
         self.assertIn("def method_0", s2)
@@ -494,7 +494,7 @@ class CoreAndValidationTests(unittest.TestCase):
         self.assertNotIn("# header line 1", s2)
 
         # Slice 3 excerpt must strictly show lines slice2_end+1..end (get_bool_env + __main__)!
-        s3 = extract_task_slice_excerpt(full_text, slice2_end + 1, len(lines), max_chars=4_000)
+        s3 = extract_task_slice_excerpt(full_text, slice2_end + 1, len(lines))
         self.assertIn("def get_bool_env", s3)
         self.assertIn('if __name__ == "__main__":', s3)
         self.assertNotIn("class MiniAGI:", s3)
@@ -1217,7 +1217,10 @@ class FullClientServerTests(unittest.TestCase):
                                     "title": f"[{lang}] Build {t['path']}",
                                     "goal": f"Goal in {lang} for {t['path']}",
                                     "why_here": f"Order note in {lang}",
-                                    "walkthrough": [],
+                                    "walkthrough": [{
+                                        "start_line": t["start_line"], "end_line": t["end_line"],
+                                        "text": "Implement the source block.", "path": t["path"],
+                                    }],
                                     "senior_tradeoffs": [f"Tradeoff ({lang})"],
                                 }
                                 for t in user_msg.get("tasks", [])
@@ -1283,10 +1286,10 @@ class FullClientServerTests(unittest.TestCase):
                 llm_srv.shutdown()
                 llm_srv.server_close()
 
-    def test_rolling_pregen_10_task_window_and_incremental_cache_merge(self):
-        """Verify 10-task initial concurrent window, on-demand enrich-batch, and SQLite cache merge."""
+    def test_rolling_pregen_eight_task_window_and_incremental_cache_merge(self):
+        """Verify eight-task initial concurrent window, on-demand enrich-batch, and SQLite cache merge."""
         with tempfile.TemporaryDirectory() as tmp:
-            # Build a 14-module local git repo (> PREGEN_WINDOW=10 tasks).
+            # Build a 14-module local git repo (> PREGEN_WINDOW=8 tasks).
             repo_dir = os.path.join(tmp, "bigrepo")
             os.makedirs(os.path.join(repo_dir, "pkg"), exist_ok=True)
             with open(os.path.join(repo_dir, "README.md"), "w", encoding="utf-8") as fh:
@@ -1353,7 +1356,10 @@ class FullClientServerTests(unittest.TestCase):
                                     "title": f"[AI] {t['path']}",
                                     "goal": f"Implement {t['path']}",
                                     "why_here": "Fits dependency order.",
-                                    "walkthrough": [],
+                                    "walkthrough": [{
+                                        "start_line": t["start_line"], "end_line": t["end_line"],
+                                        "text": "Implement the source block.", "path": t["path"],
+                                    }],
                                     "senior_tradeoffs": ["Keep functions small."],
                                 }
                                 for t in items
@@ -1393,27 +1399,28 @@ class FullClientServerTests(unittest.TestCase):
                 total = roadmap["progress"]["total"]
                 self.assertEqual(total, 15)  # pkg/__init__.py + 14 modules
                 roll = roadmap["rolling_enrichment"]
-                self.assertEqual(roll["enriched_count"], 10)
-                self.assertEqual(roll["pending_count"], 5)
-                self.assertFalse(roll["needs_prefetch"])  # 10 ahead >= threshold 4
+                self.assertEqual(roll["enriched_count"], 8)
+                self.assertEqual(roll["pending_count"], 7)
+                self.assertFalse(roll["needs_prefetch"])  # 8 ahead >= threshold 4
+                self.assertEqual(set(seen_task_excerpts), {t["id"] for t in roadmap["tasks"][:8]})
                 for idx, t in enumerate(roadmap["tasks"]):
-                    if idx < 10:
+                    if idx < 8:
                         self.assertTrue(t["teaching_enriched"])
                         self.assertTrue(t["title"].startswith("[AI] "))
                     else:
                         self.assertFalse(t["teaching_enriched"])
 
-                # Trigger on-demand rolling enrichment for tasks 11..15
-                task_11 = roadmap["tasks"][10]
-                batch_res = enrich_next_session_window(ws, start_task_id=task_11["id"], window_size=10)
+                # Trigger on-demand rolling enrichment for tasks 9..15
+                task_9 = roadmap["tasks"][8]
+                batch_res = enrich_next_session_window(ws, start_task_id=task_9["id"], window_size=8)
                 self.assertTrue(batch_res["ok"])
-                self.assertEqual(batch_res["enriched_count"], 5)
+                self.assertEqual(batch_res["enriched_count"], 7)
                 self.assertFalse(batch_res["cached"])
                 roll_after = batch_res["roadmap"]["rolling_enrichment"]
                 self.assertEqual(roll_after["enriched_count"], 15)
                 self.assertEqual(roll_after["pending_count"], 0)
                 # Verify every single late task received its own full source excerpt!
-                for t in batch_res["roadmap"]["tasks"][10:]:
+                for t in batch_res["roadmap"]["tasks"][8:]:
                     self.assertTrue(t["teaching_enriched"])
                     self.assertTrue(t["title"].startswith("[AI] "))
                     self.assertTrue(seen_task_excerpts.get(t["id"], ""), f"missing excerpt for {t['path']}")
@@ -1490,7 +1497,10 @@ class FullClientServerTests(unittest.TestCase):
                                     "title": f"[Ollama] {t['path']}",
                                     "goal": "Generated locally by Ollama.",
                                     "why_here": "Dependency order.",
-                                    "walkthrough": [],
+                                    "walkthrough": [{
+                                        "start_line": t["start_line"], "end_line": t["end_line"],
+                                        "text": "Implement the source block.", "path": t["path"],
+                                    }],
                                     "senior_tradeoffs": [],
                                 }
                                 for t in user_msg.get("tasks", [])

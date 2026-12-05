@@ -805,17 +805,12 @@ def find_readme_path(paths) -> str | None:
 
 def build_teaching_excerpts(
     extraction: Extraction,
-    max_total_bytes: int = 240_000,
-    max_per_file_bytes: int = 32_000,
+    *,
+    paths: list[str] | None = None,
     max_readme_bytes: int = 12_000,
 ) -> dict[str, str]:
-    """Build bounded client-uploaded excerpts for server-side LLM teaching (10.3 #6).
-
-    Always includes the root README (if present) first so the server LLM can extract
-    structured project context and runtime prerequisites for every repository.
-    """
+    """Collect the root README and complete source for the requested roadmap files."""
     excerpts: dict[str, str] = {}
-    used = 0
 
     readme_path = find_readme_path(extraction.blobs.keys())
     if readme_path:
@@ -823,20 +818,12 @@ def build_teaching_excerpts(
         if raw_readme:
             snippet = raw_readme[:max_readme_bytes]
             excerpts[readme_path] = snippet.decode("utf-8", "replace")
-            used += len(snippet)
 
-    for path in extraction.authorable:
+    for path in extraction.authorable if paths is None else paths:
         if path in excerpts:
             continue
         blob = extraction.blobs.get(path)
         if not blob:
             continue
-        snippet = blob[:max_per_file_bytes]
-        if used + len(snippet) > max_total_bytes:
-            remaining = max_total_bytes - used
-            if remaining < 256:
-                break
-            snippet = snippet[:remaining]
-        excerpts[path] = snippet.decode("utf-8", "replace")
-        used += len(snippet)
+        excerpts[path] = blob.decode("utf-8", "replace")
     return excerpts

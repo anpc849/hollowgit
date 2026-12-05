@@ -14,6 +14,7 @@ import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import { Theme } from "@astryxdesign/core/theme";
 import { neutralTheme } from "@astryxdesign/theme-neutral/built";
+import { mentorGoal } from "../src/mentorGuide";
 
 export const LLM_LANGUAGES = [
   { code: "en", label: "English (en)" },
@@ -245,6 +246,39 @@ function NoticeCenter({ notices = [], onAction }) {
   );
 }
 
+function FileCompletionChoice({ completion, onAction }) {
+  if (!completion) return null;
+  const exploreLabel = completion.generating
+    ? "Preparing Playground…"
+    : completion.practicePath ? "Open Playground" : "Create & Explore";
+  return (
+    <Card padding={3} elevation="low">
+      <VStack gap={1.5}>
+        <div>
+          <Text as="div" size="base" weight="semibold">File completed</Text>
+          <Code>{completion.path}</Code>
+        </div>
+        {completion.error ? <Text size="sm" role="alert">{completion.error}</Text> : null}
+        <div className="hg-wrap">
+          <Button
+            variant="primary"
+            size="sm"
+            label={exploreLabel}
+            isDisabled={completion.generating}
+            onClick={() => onAction({ type: "exploreCompletedFile" })}
+          />
+          <Button
+            variant="secondary"
+            size="sm"
+            label={completion.finished ? "Finish" : "Next File"}
+            onClick={() => onAction({ type: "continueAfterFile" })}
+          />
+        </div>
+      </VStack>
+    </Card>
+  );
+}
+
 function RepoHeader({ roadmap, prefetching, onAction }) {
   if (!roadmap) return null;
   const teachingLang = roadmap.teaching_language || (roadmap.session && roadmap.session.language_llm) || "";
@@ -337,6 +371,7 @@ function ActiveTaskCard({ detail, activeBlockIndex = 0, onAction }) {
   const tf = task.target.files[0];
   const ref = tf.source_ref;
   const teaching = task.teaching || {};
+  const goal = mentorGoal(teaching);
   const st = statusFor(detail.status);
   const milestone = detail.milestone || null;
   const milestoneRes = detail.milestone_result || null;
@@ -374,18 +409,12 @@ function ActiveTaskCard({ detail, activeBlockIndex = 0, onAction }) {
         <Divider variant="subtle" />
 
         <VStack gap={1.5}>
-          {teaching.goal ? (
-            <Text as="div" size="base">
-              <Text weight="semibold">Goal: </Text>
-              {teaching.goal}
-            </Text>
-          ) : null}
-
-          {teaching.why_here ? (
-            <Text as="div" size="base">
-              <Text weight="semibold">Why here: </Text>
-              {teaching.why_here}
-            </Text>
+          <Text as="div" size="base" weight="semibold">Mentor Guide</Text>
+          {goal ? (
+            <VStack gap={0.5}>
+              <Text size="base" weight="semibold">Goal</Text>
+              <Text size="base">{goal}</Text>
+            </VStack>
           ) : null}
 
           {Array.isArray(teaching.walkthrough) && teaching.walkthrough.length > 0 ? (
@@ -410,7 +439,7 @@ function ActiveTaskCard({ detail, activeBlockIndex = 0, onAction }) {
                   <>
                     <div className="hg-row-between">
                       <div className="hg-row">
-                        <Text as="div" size="base" weight="semibold">Mentor Guide</Text>
+                        <Text as="div" size="base" weight="semibold">Steps</Text>
                         <Text size="sm" color="secondary" hasTabularNumbers>
                           · Block {safeActive + 1}/{steps.length}
                         </Text>
@@ -519,17 +548,13 @@ function ActiveTaskCard({ detail, activeBlockIndex = 0, onAction }) {
             </VStack>
           ) : null}
 
-          {Array.isArray(teaching.senior_tradeoffs) && teaching.senior_tradeoffs.length > 0 ? (
-            <div>
-              <Text as="div" size="base" weight="semibold">Tradeoffs:</Text>
-              <ul className="hg-teach-list">
-                {teaching.senior_tradeoffs.map((note, idx) => (
-                  <li key={idx}>
-                    <Text size="base">{note}</Text>
-                  </li>
-                ))}
-              </ul>
-            </div>
+          {detail.practice_path ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              label="Open Playground"
+              onClick={() => onAction({ type: "openRelativeFile", path: detail.practice_path })}
+            />
           ) : null}
         </VStack>
 
@@ -1137,7 +1162,7 @@ function SettingsView(props) {
           size="sm"
           layout="fill"
         >
-          <SegmentedControlItem value="ai" label="AI" />
+          <SegmentedControlItem value="ai" label="Mentor Guide" />
           <SegmentedControlItem value="projects" label={`Projects (${projects.length})`} />
           <SegmentedControlItem value="system" label="System" />
         </SegmentedControl>
@@ -1147,7 +1172,7 @@ function SettingsView(props) {
         <Card padding={3} elevation="low">
           <VStack gap={2}>
             <div className="hg-row-between">
-              <span className="hg-kicker">AI Teaching</span>
+              <span className="hg-kicker">Mentor Guide</span>
               <Badge variant="info" label="Required" />
             </div>
 
@@ -1234,7 +1259,7 @@ function SettingsView(props) {
             <Divider variant="subtle" />
 
             <Selector
-              label="Teaching Language (language_llm)"
+              label="Mentor Guide Language"
               size="sm"
               value={languageLlm}
               options={LLM_LANGUAGES.map((l) => ({ value: l.code, label: l.label }))}
@@ -1250,6 +1275,7 @@ function SettingsView(props) {
                 onClick={() => onAction({ type: "applyLanguageToRepo" })}
               />
             ) : null}
+
           </VStack>
         </Card>
       ) : null}
@@ -1356,6 +1382,7 @@ export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {}
     prefetching = false,
     activity = null,
     notices = [],
+    fileCompletion = null,
     settingsOpen = false,
   } = state;
 
@@ -1375,6 +1402,7 @@ export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {}
           ) : (
             <>
               <RepoHeader roadmap={roadmap} prefetching={prefetching} onAction={onAction} />
+              <FileCompletionChoice completion={fileCompletion} onAction={onAction} />
 
               {preflight && !preflight.ready ? (
                 <Banner
@@ -1394,7 +1422,7 @@ export function SidebarApp({ state = {}, colorMode = "dark", onAction = () => {}
                 && !prefetching ? (
                 <Banner
                   status="warning"
-                  title={`${roadmap.rolling_enrichment.pending_count} task(s) missing AI Mentor Guide`}
+                  title={`${roadmap.rolling_enrichment.pending_count} task(s) missing Mentor Guide`}
                   description={`${roadmap.rolling_enrichment.enriched_count}/${roadmap.rolling_enrichment.total_tasks} tasks already enriched. Retry only the missing tasks without regenerating completed ones.`}
                   endContent={(
                     <Button
